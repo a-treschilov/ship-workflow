@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.9.0 - 2026-11-29
+
 ### New Features
 
 - Persist measured agent and orchestrator token usage for new runs and show retained observations after local log rotation.
