@@ -30,7 +30,7 @@ Contract and append-only telemetry identify exact run, repo, phase, agent instan
 Phases include slicer proposals, setup validation, resumed review-fix/gate-fix, gates and checkpoint waits. Setup success only
 validates run metadata and contract; it does not prove preflight or project checks passed. Script joins actual agent transcripts
 by agent_id/tool_use_id, deduplicates request/message chunks/replays and reads usage per phase, not cumulative
-agent totals. Actual model is per phase/instance; mixed phases expose a models list. Missing metrics are
+agent totals. Actual model is per phase/instance; mixed phases expose a models list and per-model breakdown when every request has a known model and complete counters. Missing metrics are
 null, not zero. Reports without reliable correlation/completion are partial, not free work.
 When a run has `setup-replacement.json`, identify it as a replaced setup and retain its recorded telemetry.
 Use the successor's digest and completion certificate to inspect the replacement chain and inherited budgets.
@@ -83,7 +83,7 @@ come from the last turn_context at or before each real request, so inherited tur
 false multi-model phase. Phase usage sums the real requests inside `[start_at, end_at]`; a thread serving
 several phases assigns each request to at most one, overlapping windows are ambiguous, and a phase with no
 request stays incomplete with a reason. Orchestrator and coverage are window-scoped over real (post-baseline)
-requests. Tokens only, no USD.
+requests. Coverage first establishes run identity and keeps other sessions and ambiguous requests separate. For unfinished runs, the observation ends at the latest recorded phase or repository state event. Tokens only, no USD.
 
 Event validity, correlation, usage completeness, request coverage and artifact integrity are independent.
 Read their reasons, not just a single success flag. Current seal validity qualifies certification;

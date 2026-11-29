@@ -96,6 +96,14 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual("bounded-observation", result["window"]["kind"])
         self.assertEqual(120, result["timing"]["unclassified_seconds"])
 
+    def test_observation_window_includes_later_state(self):
+        self.phase("implement-1", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z")
+        self.save(self.run / "api/state-1.json", {"at": "2026-10-12T00:02:00Z", "status": "blocked"})
+        result = self.analyze()
+        self.assertEqual("2026-10-12T00:02:00+00:00", result["window"]["end"])
+        self.assertEqual(60, result["phases"][0]["duration_seconds"])
+        self.assertEqual(120, result["timing"]["observation_seconds"])
+
     def test_streaming_replay_dedup_not_cumulative_totals(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z")
         first = self.message("same", "2026-10-12T00:00:20Z", {"input_tokens": 10, "output_tokens": 1})
@@ -399,6 +407,18 @@ class TelemetryTests(unittest.TestCase):
         self.assertNotIn("session-1/unrelated", result["ocx"]["agents"])
         self.assertEqual(1, result["ocx"]["uncorrelated_agents_in_window"]["session-1/unrelated"]["requests"])
 
+    def test_conflicting_stray_request_owners_are_ambiguous(self):
+        self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z")
+        self.write_messages([self.routed()])
+        self.transcript.with_name("agent-unrelated.jsonl").write_text(json.dumps(self.routed("ocx-b")))
+        (self.project / "other.jsonl").write_text(json.dumps(self.routed("ocx-b")))
+        self.write_ocx([self.ocx_row(), self.ocx_row("ocx-b")])
+        result = self.analyze()
+        self.assertEqual(["ocx-b"], result["coverage"]["ambiguous"]["request_ids"])
+        self.assertFalse(result["ocx"]["uncorrelated_agents_in_window"])
+        self.assertFalse(result["ocx"]["other_sessions_in_window"])
+        self.assertEqual(0, result["ocx"]["unattributed_in_window"]["requests"])
+
     def test_phase_envelopes_cannot_override_run_start_or_end(self):
         for boundary, first, last, outside in (
                 ("start", "2026-10-11T23:59:00Z", "2026-10-12T00:01:00Z", "2026-10-11T23:59:30Z"),
@@ -598,6 +618,19 @@ class CodexTelemetryTests(unittest.TestCase):
         self.assertTrue(phases["a"]["usage_complete"])
         self.assertTrue(phases["b"]["usage_complete"])
 
+    def test_codex_parallel_sessions_do_not_enter_run_coverage(self):
+        self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author", session_id="root-1")
+        self.rollout("root-1", cwd=str(WORKSPACE), events=[("2026-10-12T00:00:20Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("child-1", agent_path="/root/author", parent="root-1", events=[("2026-10-12T00:00:30Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("other", cwd="/other", events=[("2026-10-12T00:00:30Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("other-child", agent_path="/root/reviewer", parent="other", events=[("2026-10-12T00:00:40Z", self.usage(), {"total_tokens": 23})])
+        coverage = self.analyze()["coverage"]
+        self.assertEqual(1, coverage["in_phase"]["requests"])
+        self.assertEqual(1, coverage["in_run_outside_phases"]["requests"])
+        self.assertEqual(2, coverage["other_sessions"]["requests"])
+        ids = [identifier for bucket in coverage.values() for identifier in bucket["request_ids"]]
+        self.assertEqual(len(ids), len(set(ids)))
+
     def test_codex_overlapping_windows_ambiguous(self):
         self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:00:30Z", agent="/root/author")
         self.phase("b", "review", "2026-10-12T00:00:20Z", "2026-10-12T00:00:50Z", agent="/root/author")
@@ -626,6 +659,18 @@ class CodexTelemetryTests(unittest.TestCase):
         self.assertEqual(["real-model"], phase["models"])
         self.assertTrue(phase["usage_complete"])
         self.assertFalse(any("Multiple models" in reason for reason in phase["usage_reasons"]))
+
+    def test_codex_mixed_phase_has_verified_model_breakdown(self):
+        self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")
+        self.rollout("root-1", cwd=str(WORKSPACE))
+        self.rollout("child-1", agent_path="/root/author", parent="root-1",
+                     turn_contexts=[("2026-10-12T00:00:00Z", "model-a"), ("2026-10-12T00:00:35Z", "model-b")],
+                     events=[("2026-10-12T00:00:30Z", self.usage(20, 5, 0, 3, 23), {"total_tokens": 23}),
+                             ("2026-10-12T00:00:40Z", self.usage(30, 10, 0, 4, 34), {"total_tokens": 57})])
+        phase = self.analyze()["phases"][0]
+        self.assertEqual(["model-a", "model-b"], [part["model"] for part in phase["model_breakdown"]])
+        self.assertEqual([15, 20], [part["usage"]["input_tokens"] for part in phase["model_breakdown"]])
+        self.assertEqual([0, 0], [part["usage"]["cache_creation_input_tokens"] for part in phase["model_breakdown"]])
 
     def test_codex_phase_without_events_is_null(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")

@@ -42,8 +42,7 @@ metrics and evidence. It binds loopback, serves bundled browser assets and does 
 open phase is an incomplete boundary, not proof that an agent is active. Artifact reads are confined to the run.
 When a JSON artifact cannot be read, the viewer identifies it as unavailable or labels its own last readable
 copy; unrelated artifacts continue to update. It never repairs or changes run files.
-The overview derives next steps from the latest recorded repository states and lists unclosed phase records
-separately. The activity view shows recorded durations and attributed usage, with raw artifacts on demand.
+The overview shows repository states, reasons, the latest event, the observation window and separate agent-phase and orchestrator token usage. The activity view shows recorded durations and attributed usage, with raw artifacts on demand.
 Context usage, when available, is a timestamped Codex orchestrator input and window snapshot.
 
 | Component | Responsibility | Must not do |

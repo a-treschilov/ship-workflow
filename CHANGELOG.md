@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Improvements
+
+- Show repository blockers, observation boundaries and separate phase and orchestrator usage in Run Explorer.
+
+### Bug Fixes
+
+- Attribute request coverage using run identity before phase timing and exclude unrelated sessions.
+- Hide service snapshots from the run catalog while retaining historical runs.
+
 ## v1.8.1 - 2026-11-27
 
 ### Improvements

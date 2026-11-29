@@ -96,6 +96,19 @@ class ViewerTests(unittest.TestCase):
         self.save('telemetry/end.json', {'event': 'phase-end', 'phase_id': 'p1', 'status': 'passed'})
         self.assertEqual('passed', self.viewer.snapshot('ship', 'example')['phases'][0]['end']['status'])
 
+    def test_catalog_excludes_snapshot_and_keeps_legacy_history(self):
+        root = self.run.parent
+        snapshot = root / 'composite-helper-baseline'
+        snapshot.mkdir()
+        (snapshot / 'baseline.json').write_text('{}')
+        legacy = root / 'legacy'
+        (legacy / 'api').mkdir(parents=True)
+        (legacy / 'api/round-1-findings.json').write_text('{}')
+        scoped = root / 'legacy-scope'
+        scoped.mkdir()
+        (scoped / 'scope.json').write_text('{}')
+        self.assertEqual({'example', 'legacy', 'legacy-scope'}, {item['id'] for item in self.viewer.runs()})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -112,6 +112,38 @@ def transcript_sums(entries, uncertain=False):
     return sums, models, len(entries), complete
 
 
+def model_breakdown(entries, source, rows_by_id=None):
+    """Return per-model usage only when every request has an identifiable model and valid counters."""
+    groups = {}
+    for entry in entries:
+        if source == "codex":
+            model, row = entry
+        elif source == "ocx":
+            row = (rows_by_id or {}).get(entry["id"])
+            model = row.get("model") if row else None
+        else:
+            models = entry["models"]
+            model = next(iter(models)) if len(models) == 1 else None
+            row = entry
+        if not isinstance(model, str) or not model:
+            return None
+        groups.setdefault(model, []).append(row)
+    result = []
+    for model, rows in sorted(groups.items()):
+        if source == "codex":
+            usage, _, count, complete, _ = codex_usage_sums(rows, [model])
+        elif source == "ocx":
+            sums = ocx_sums(rows)
+            usage = {"input_tokens": sums["fresh_input_tokens"], **{f: sums[f] for f in USAGE_FIELDS if f != "input_tokens"}}
+            count, complete = sums["requests"], sums["complete"]
+        else:
+            usage, _, count, complete = transcript_sums(rows)
+        if not complete:
+            return None
+        result.append({"model": model, "requests": count, "usage": usage})
+    return result if len(result) > 1 else None
+
+
 def request_usage(path, start_time, end_time, owner=None, seen=None):
     """Compatibility helper; callers must resolve phase ownership before summing."""
     entries, reasons = collect_requests(path)
@@ -246,7 +278,9 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
             stamp = entry["timestamp"]
             matches = [j for j in related if any(j[2] <= m <= j[3] for m in entry["timestamps"])]
             ambiguous = len(owners[identifier]) > 1 or len(matches) > 1
-            if entry["unknown_time"] or stamp is None:
+            if len(owners[identifier]) > 1:
+                bucket = "ambiguous"
+            elif entry["unknown_time"] or stamp is None:
                 bucket = "unknown_time"
             elif (wall_start and stamp < wall_start) or (wall_end and stamp > wall_end):
                 bucket = "outside_run"
@@ -295,6 +329,8 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
                      requests=count, usage_source=source, usage_complete=sums["complete"] or complete,
                      usage_reasons=[] if sums["complete"] else sums["reasons"],
                      correlation_complete=not reasons, accounting_complete=phase.get("event_valid", True) and not reasons and (sums["complete"] or complete))
+        if phase["usage_complete"]:
+            phase["model_breakdown"] = model_breakdown(entries, "ocx" if choose_ocx else "transcript", by_id)
     agents = {}
     for path, local in path_buckets.items():
         if not path.name.startswith("agent-"):
@@ -310,6 +346,12 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
                          **{k: ocx_sums(rows_of(local[k] & own), local[k] & own) for k in ("outside_run", "unknown_time", "ambiguous")}}
     orchestrator_ids = set().union(*(local["in_run_outside_phases"] for p, local in path_buckets.items() if p in orchestrator_paths))
     orchestrator_ids &= wanted
+    orchestrator = ocx_sums(rows_of(orchestrator_ids), orchestrator_ids)
+    if not orchestrator_ids:
+        orchestrator.update({field: None for field in ("fresh_input_tokens", "output_tokens",
+                                                        "cache_read_input_tokens", "cache_creation_input_tokens")})
+        orchestrator.update(requests=None, complete=False,
+                            reasons=["No correlated orchestrator requests observed in the window"])
     stray = {i: row for i, row in in_window.items() if i not in wanted}
     other, uncorrelated = {}, {}
     for path in list(project.glob("*.jsonl")) + list(project.glob("*/subagents/agent-*.jsonl")):
@@ -321,12 +363,24 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
             target = uncorrelated if path.parent != project and label in sessions else other
             key = label + "/" + path.stem.removeprefix("agent-") if target is uncorrelated else label
             target.setdefault(key, set()).update(hits)
+    ownership = {}
+    for group, sessions_by_name in (("other", other), ("uncorrelated", uncorrelated)):
+        for name, ids in sessions_by_name.items():
+            for identifier in ids:
+                ownership.setdefault(identifier, set()).add((group, name))
+    conflicts = {identifier for identifier, owners in ownership.items() if len(owners) > 1}
+    buckets["ambiguous"].update(conflicts)
+    for sessions_by_name in (other, uncorrelated):
+        for name in list(sessions_by_name):
+            sessions_by_name[name].difference_update(conflicts)
+            if not sessions_by_name[name]:
+                del sessions_by_name[name]
     other_ids = set().union(*other.values(), *uncorrelated.values())
-    unattributed = [row for i, row in stray.items() if i not in other_ids]
+    unattributed = [row for i, row in stray.items() if i not in other_ids and i not in conflicts]
     conversations = {r.get("conversationId") for r in rows_of(wanted) if r.get("conversationId")}
     return {"available": available, "reason": None if available else f"ocx usage log unreadable: {OCX_LOG}",
             "source": str(OCX_LOG), "join": "transcript requestId == ocx requestId (exact)",
-            "agents": agents, "orchestrator": ocx_sums(rows_of(orchestrator_ids), orchestrator_ids),
+            "agents": agents, "orchestrator": orchestrator,
             "coverage": {k: {"requests": len(v), "request_ids": sorted(v)} for k, v in buckets.items()},
             "other_sessions_in_window": {o: ocx_sums([stray[i] for i in ids], ids) for o, ids in other.items()},
             "uncorrelated_agents_in_window": {o: ocx_sums([stray[i] for i in ids], ids) for o, ids in uncorrelated.items()},
@@ -789,7 +843,22 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
                      usage_complete=complete, usage_reasons=reasons,
                      correlation_complete=True,
                      accounting_complete=phase.get("event_valid", True) and complete)
-    buckets = {k: set() for k in ("in_phase", "in_run_outside_phases", "outside_run", "unknown_time", "ambiguous")}
+        if complete:
+            phase["model_breakdown"] = model_breakdown(
+                [(codex_model_at(event[1], state["contexts"]),
+                  (f"{thread['thread_id']}#{event[0]}", event[1], event[2])) for event in events], "codex")
+    phase_bound_roots = [root for root in all_roots if all_subtrees[root["thread_id"]] & matched_agent_threads]
+    run_root_ids = {root["thread_id"] for root in declared_roots + phase_bound_roots}
+    run_subtrees = set().union(*(all_subtrees[tid] for tid in run_root_ids)) if run_root_ids else set()
+    other_roots = {t["thread_id"] for t in threads if t["thread_source"] == "user"
+                   and t["cwd"] and t["cwd"] != str(workspace) and t["thread_id"] not in run_root_ids}
+    other_threads = set(other_roots)
+    changed = True
+    while changed:
+        before = len(other_threads)
+        other_threads.update(t["thread_id"] for t in threads if t.get("parent_thread_id") in other_threads)
+        changed = len(other_threads) != before
+    buckets = {k: set() for k in ("in_phase", "in_run_outside_phases", "outside_run", "unknown_time", "ambiguous", "other_sessions")}
     thread_buckets = {t["thread_id"]: {k: set() for k in buckets} for t in threads}
     for t in threads:
         tid = t["thread_id"]
@@ -801,6 +870,10 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
                 bucket = "unknown_time"
             elif (wall_start and moment < wall_start) or (wall_end and moment > wall_end):
                 bucket = "outside_run"
+            elif tid in other_threads and tid not in matched_agent_threads:
+                bucket = "other_sessions"
+            elif tid not in run_root_ids and tid not in matched_agent_threads:
+                bucket = "ambiguous"
             else:
                 matches = [p for (p, first, last) in plist if first <= moment <= last]
                 if len(matches) == 1:
@@ -907,8 +980,8 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
         bucket = {**sums, "requests": count, "models": smodels, "complete": complete, "reasons": reasons}
         if run_roots and t.get("agent_path") and t.get("parent_thread_id") in run_subtrees:
             uncorrelated[t["agent_path"] or tid] = bucket
-        elif t["thread_source"] == "user" and t["cwd"] != str(workspace):
-            other_sessions[t["session_id"] or tid] = bucket
+        elif tid in other_threads:
+            other_sessions[tid] = bucket
     notes = list(dict.fromkeys(notes))
     return {"available": available,
             "reason": None if available else f"no Codex rollout transcripts found in {os.environ.get(CODEX_ENV) or 'default dirs'}",
@@ -1048,7 +1121,10 @@ def analyze(run_dir, project, session_override=None, workspace=None):
     phases.sort(key=lambda p: (p["start_at"] or "", p["phase_id"]))
     llm_phases = [p for p in phases if p["phase"] in AGENT_PHASES]
     wall_start = declared_start or min((x[0] for x in intervals), default=None)
-    wall_end = at(completion.get("at")) or max(observed_ends, default=None)
+    state_times = [at((read(path) or {}).get("at")) for path in run_dir.glob("**/state-*.json")]
+    phase_times = [at(p.get(key)) for p in phases for key in ("start_at", "end_at")]
+    observed_times = [value for value in observed_ends + state_times + phase_times if value is not None]
+    wall_end = at(completion.get("at")) or max(observed_times, default=None)
     elapsed = (wall_end - wall_start).total_seconds() if wall_start and wall_end and wall_end >= wall_start else None
     covered = union_seconds(intervals)
     summed = sum(p["duration_seconds"] or 0 for p in phases)
@@ -1104,7 +1180,7 @@ def analyze(run_dir, project, session_override=None, workspace=None):
                    "kind": "completed-run" if wall_end_known else "bounded-observation"},
         "recorded_completion": {"status": completion.get("status"), "at": completion.get("at")},
         "integrity": {"completion": completion_audit},
-        "accounting_scope": "recorded agent phases; main orchestrator requests are not attributed",
+        "accounting_scope": "recorded agent phases; orchestrator usage is separately scoped to the observation window",
         "run_accounting_complete": False,
         "run_completed": completion_valid, "repo_status": repo_status,
         "timing": {"elapsed_seconds": elapsed if wall_end_known else None,

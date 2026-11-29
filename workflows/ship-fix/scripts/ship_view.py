@@ -51,6 +51,11 @@ class Viewer:
             for run in root.iterdir():
                 if not run.is_dir() or run.is_symlink():
                     continue
+                if not (any((run / name).is_file() for name in ('run.json', 'contract.json', 'scope.json', 'brief.md'))
+                        or any(run.glob('telemetry/*-start.json'))
+                        or any(run.glob('*/state-*.json'))
+                        or any(run.glob('*/round-*-findings.json'))):
+                    continue
                 warnings = []
                 meta = read_json(run / 'run.json', warnings)
                 contract = read_json(run / 'contract.json', warnings)

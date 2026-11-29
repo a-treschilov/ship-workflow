@@ -1266,7 +1266,8 @@ before sealing them; use that immutable snapshot's absolute path and hash in evi
 mutable plan/status document. Never overwrite the snapshot when updating status after completion.
 Do not rewrite old handoffs or certificates to repair historical hash mismatches.
 
-Analyzer prefers run-scoped phase events and request/message-level usage, deduplicates replay/streaming
+Analyzer establishes run identity before classifying request coverage by time. For an unfinished run the observation
+window ends at the latest recorded phase or repository state event. Analyzer prefers run-scoped phase events and request/message-level usage, deduplicates replay/streaming
 chunks, binds actual model by agent instance/phase. Missing input/output/cache metrics stay null; cumulative
 agent totals aren't per-resume increments. Report elapsed, agent service, gate and user-wait separately,
 plus gaps/overlap/accounting completeness. No cost estimate without real request-level USD attribution;
