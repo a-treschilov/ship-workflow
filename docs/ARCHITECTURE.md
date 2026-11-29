@@ -43,6 +43,8 @@ open phase is an incomplete boundary, not proof that an agent is active. Artifac
 When a JSON artifact cannot be read, the viewer identifies it as unavailable or labels its own last readable
 copy; unrelated artifacts continue to update. It never repairs or changes run files.
 The overview shows repository states, reasons, the latest event, the observation window and separate agent-phase and orchestrator token usage. The activity view shows recorded durations and attributed usage, with raw artifacts on demand.
+New runs store normalized usage observations in `usage.json`. Lifecycle helpers and host hooks publish them
+under the run lock, while the analyzer and Explorer read retained measurements without modifying the run.
 Context usage, when available, is a timestamped Codex orchestrator input and window snapshot.
 
 | Component | Responsibility | Must not do |
@@ -52,6 +54,7 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `ship_run_checks.py` | Orchestrator-side execution of declared `argv` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
 | `ship_checks.py` | Opt-in single declared check execution with an explicit execution spec and digest | Become the default `/ship` executor |
 | `ship_workflow.py`, `ship_store.py` | Versioned lifecycle validation, transition rules and descriptor-based STORE observations | Launch agents or execute project code |
+| `ship_usage_capture.py`, `ship_usage_store.py` | Normalize host usage and atomically merge run-local observations under the lifecycle lock | Persist prompts or raw transcripts |
 | `roundtrip_audit.py` | Read-only transcript audit for batching and tool-call patterns | Rewrite transcripts or run state |
 | `agent_models.py` | Validate and initialize model profiles, generate native Claude and Codex role files, and detect drift | Guess an unavailable model or alias |
 | `ocx_models.py` | Refresh the optional OCX model catalog and Claude aliases | Change role assignments |

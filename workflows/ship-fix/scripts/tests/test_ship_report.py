@@ -133,7 +133,7 @@ class ReportTests(unittest.TestCase):
         data["telemetry"]["phases"] = [{"phase": "gates", "status": "passed", "usage": {},
             "duration_seconds": 20, "usage_complete": False, "accounting_complete": True}]
         text = report.compact(data)
-        self.assertIn("не LLM-фаза | н/п | н/п | н/п | н/п | 20 | н/п | да", text)
+        self.assertIn("не LLM-фаза | н/п | н/п | н/п | н/п | н/п | 20 | н/п | да", text)
 
     def test_uncovered_orchestrator_and_excluded_requests_are_explained(self):
         data = self.sample()

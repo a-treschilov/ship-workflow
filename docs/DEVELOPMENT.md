@@ -31,6 +31,9 @@ adapters.
 The Run Explorer server and its bundled browser UI live under `workflows/ship-fix/`; the installer manages
 the project-root `ship-view` launcher. Viewer changes should test partial artifacts, read-only access, evidence
 semantics and installation/upgrade/uninstall behavior. Run `make test` and verify an installed project.
+Usage capture is split between the host hooks, `ship_usage_capture.py`, `ship_usage_store.py` and the shared
+analyzer. Exercise both installed hosts, log rotation, concurrent publication and read-only report paths when
+changing the usage schema or source selection.
 
 | Change | Files to update |
 | --- | --- |

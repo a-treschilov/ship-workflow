@@ -15,6 +15,36 @@
             "command": "python3 -I -B \"${CLAUDE_PROJECT_DIR}/.claude/hooks/claude_pre_tool_use.py\""
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task|SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PROJECT_DIR}/.claude/hooks/claude_usage.py\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent|Task|SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PROJECT_DIR}/.claude/hooks/claude_usage.py\""
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PROJECT_DIR}/.claude/hooks/claude_usage.py\""
+          }
+        ]
       }
     ]
   }

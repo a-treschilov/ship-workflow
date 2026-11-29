@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+### New Features
+
+- Persist measured agent and orchestrator token usage for new runs and show retained observations after local log rotation.
+
 ### Improvements
 
 - Show repository blockers, observation boundaries and separate phase and orchestrator usage in Run Explorer.
 
 ### Bug Fixes
 
+- Preserve available tool-call IDs in phase boundaries and include resumed sessions in Claude transcript correlation.
 - Attribute request coverage using run identity before phase timing and exclude unrelated sessions.
 - Hide service snapshots from the run catalog while retaining historical runs.
 

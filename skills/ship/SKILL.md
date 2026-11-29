@@ -64,6 +64,7 @@ Create exclusive RUN_DIR and valid run.json with the protocol's `init-run` helpe
 per-repo excerpts and complete v2 contract fields per protocol. Excerpts include selected repo work plus cross-cutting
 constraints/verification; referenced cross-repo sections are accessible in the snapshot. Store actual
 session ID or empty string. repo_paths refer to existing assigned sibling repos; no new worktrees.
+For runs marked `usage_schema_version: 1`, record each orchestrator session on entry and before a normal stop with the protocol's `usage-session` helper.
 New contracts include `telemetry_policy: {"repair_phase_required": true, "end_reason_required": true, "run_local_seals": true}` explicitly, and `"author_rotation": "capsule"` (omit only with `--no-rotation`, which writes `"resume"`).
 Declare empirical checks as `argv` lists where practical, and run each new pre-review/preflight command once
 before implementation. On any non-passed phase-end record `end_reason` (use `unknown` when not established).
@@ -117,6 +118,9 @@ every spawn/resume prompt. Require its completion matrix. Record its instance ID
 Each repair receives all open findings, effective amendments, the latest matrix and selected deliverable snapshot manifest. For repo review-fix, use review-fix-next below to select the author. For other repairs follow protocol "Author rotation". Before every spawn or resume run `ship_artifacts.py init-task` as its own helper call. After the author returns, seal its capsule with `ship_artifacts.py --task TASK_PATH capsule DRAFT.json --agent-id ACTUAL_ID`. Repeat the helper-call invariant in every message.
 
 Dispatch implementer, reviewer and checker through the host adapter's agent capability with explicit absolute inputs and task context; record the returned agent ID and correlation metadata. Every spawn runs with fresh context using the confirmed host mechanism; all required context is passed as files and paths, not chat history. Host-specific agent configuration selects the model. Do not request worktree isolation: the project root is not necessarily a Git repository, and author continuation requires agents to share the original source. On dispatch failure, stop and report the exact error; never substitute a model or launch a nested agent runner.
+Include the protocol's `SHIP_USAGE` marker with the actual run directory and phase ID in every dispatch and continuation message, including slicer proposals.
+For slicer proposals, include the exact bootstrap `read_policy` object in the marker as specified by the protocol.
+If a nonblocking dispatch returns an agent ID before the hook records it, use `usage-dispatch` as specified in the protocol.
 Wrap every post-setup spawn/resume/gate/checkpoint wait with protocol phase telemetry. Write each boundary with the helper's flag form, for example `python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py phase --contract CONTRACT --repo REPO --phase-id ID --phase review --event phase-start --out RUN_DIR/telemetry/ID-start.json` and the matching `--event phase-end --status passed|failed|blocked|interrupted --end-reason ...`; omit `--at` (the helper uses now) and `--session-id` (it reads `CODEX_SESSION_ID`/`CODEX_THREAD_ID`). Do not build phase JSON with `apply_patch` and do not call a clock tool for `at`. Wait for the actual phase result using the host adapter's supported wait form and longest supported timeout; do not poll in short loops. Record actual agent/correlation
 IDs on phase-end; unknown IDs stay unknown. Record actual original_agent_id on implemented.
 For every newly dispatched repair use a new unique phase_id: phase-start before the host's continuation capability (or before the fresh spawn) to the current author →
@@ -223,6 +227,7 @@ alive, wait for its result and record it rather than launching a duplicate with 
 events when continuing, record the new host's actual session_id when known (PROTOCOL requires "Record each
 phase session_id when continuing in another session"); if the host does not expose it, write an empty string
 without guessing.
+For runs marked `usage_schema_version: 1`, record the new session with `usage-session --event enter` before continuing.
 
 Rationale: a long-lived main session re-sends its whole history on every request; rotating on sealed
 boundaries caps its context.

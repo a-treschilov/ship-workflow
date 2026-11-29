@@ -1,6 +1,8 @@
 """Read-only, run-scoped phase accounting. Unknown usage is never a zero estimate."""
 
 from datetime import datetime, timedelta, timezone
+import copy
+from collections import Counter
 import hashlib
 import json
 import os
@@ -112,8 +114,21 @@ def transcript_sums(entries, uncertain=False):
     return sums, models, len(entries), complete
 
 
+def transcript_subtotals(entries):
+    """Preserve observed counters even when the total for a field is unknown."""
+    entries = list(entries)
+    return {
+        field: {
+            "tokens": sum(entry["usage"][field] for entry in entries if field in entry["usage"]),
+            "known_requests": sum(field in entry["usage"] for entry in entries),
+            "observed_requests": len(entries),
+        }
+        for field in USAGE_FIELDS
+    }
+
+
 def model_breakdown(entries, source, rows_by_id=None):
-    """Return per-model usage only when every request has an identifiable model and valid counters."""
+    """Return attributable model groups, retaining unknown counters as null."""
     groups = {}
     for entry in entries:
         if source == "codex":
@@ -126,7 +141,7 @@ def model_breakdown(entries, source, rows_by_id=None):
             model = next(iter(models)) if len(models) == 1 else None
             row = entry
         if not isinstance(model, str) or not model:
-            return None
+            continue
         groups.setdefault(model, []).append(row)
     result = []
     for model, rows in sorted(groups.items()):
@@ -138,9 +153,7 @@ def model_breakdown(entries, source, rows_by_id=None):
             count, complete = sums["requests"], sums["complete"]
         else:
             usage, _, count, complete = transcript_sums(rows)
-        if not complete:
-            return None
-        result.append({"model": model, "requests": count, "usage": usage})
+        result.append({"model": model, "requests": count, "usage": usage, "complete": complete})
     return result if len(result) > 1 else None
 
 
@@ -248,9 +261,41 @@ def union_seconds(intervals):
     return total
 
 
-def ocx_join(project, sessions, jobs, wall_start, wall_end):
+def session_intervals(events, wall_end):
+    grouped = {}
+    for event in events:
+        session, moment = event.get("session_id"), at(event.get("at"))
+        if isinstance(session, str) and moment and event.get("event") in {"enter", "leave"}:
+            host = event.get("host") if event.get("host") in {"claude", "codex"} else None
+            grouped.setdefault((host, session), []).append((moment, event["event"]))
+    result = {}
+    for session, events_for_session in grouped.items():
+        intervals, opened = [], None
+        for moment, event in sorted(events_for_session):
+            if event == "enter" and opened is None:
+                opened = moment
+            elif event == "leave" and opened is not None and moment >= opened:
+                intervals.append((opened, moment))
+                opened = None
+        if opened is not None and wall_end is not None and opened <= wall_end:
+            intervals.append((opened, wall_end))
+        if any(event == "enter" for _, event in events_for_session):
+            result[session] = intervals
+    return result
+
+
+def in_session_window(windows, session, moment, host=None):
+    key = (host, session) if (host, session) in windows else (None, session)
+    if key not in windows:
+        return True
+    return any(start <= moment <= end for start, end in windows[key])
+
+
+def ocx_join(project, sessions, jobs, wall_start, wall_end, observations=None, session_windows=None,
+             strict_identity=False):
     """Resolve deduplicated ownership globally, then select one canonical usage source."""
     orchestrator_paths = {project / f"{s}.jsonl" for s in sessions}
+    session_windows = session_windows or {}
     # Session membership alone cannot correlate a subagent to this run. Only
     # canonical phase jobs prove the agent/run relationship; the orchestrator
     # is separately and explicitly scoped to its session's observation window.
@@ -282,7 +327,11 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
                 bucket = "ambiguous"
             elif entry["unknown_time"] or stamp is None:
                 bucket = "unknown_time"
+                if path in orchestrator_paths:
+                    errors.append(f"Unknown orchestrator request time: {identifier}")
             elif (wall_start and stamp < wall_start) or (wall_end and stamp > wall_end):
+                bucket = "outside_run"
+            elif path in orchestrator_paths and not in_session_window(session_windows, path.stem, stamp, "claude"):
                 bucket = "outside_run"
             elif ambiguous:
                 bucket = "ambiguous"
@@ -317,8 +366,13 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
             sums["reasons"] += reasons + (["Some transcript requests have no OCX requestId"] if len(ids) != count else []) + ([] if available else ["OCX log unreadable"])
         normalized = {"input_tokens": sums["fresh_input_tokens"], **{f: sums[f] for f in USAGE_FIELDS if f != "input_tokens"}}
         sums["vs_transcript"] = {"requests_equal": count == len(ids), "transcript_output_tokens": usage["output_tokens"],
-                                  "output_tokens_equal": usage["output_tokens"] == sums["output_tokens"],
-                                  "disagreements": {f: {"transcript": usage[f], "ocx": normalized[f]} for f in USAGE_FIELDS if usage[f] != normalized[f]}}
+                                  "output_tokens_equal": (usage["output_tokens"] == sums["output_tokens"]
+                                                          if usage["output_tokens"] is not None and sums["output_tokens"] is not None else None),
+                                  "disagreements": {f: {"transcript": usage[f], "ocx": normalized[f]} for f in USAGE_FIELDS
+                                                    if usage[f] is not None and normalized[f] is not None and usage[f] != normalized[f]}}
+        ocx_models = sorted(sums["models"])
+        if models and ocx_models and models != ocx_models:
+            sums["vs_transcript"]["disagreements"]["models"] = {"transcript": models, "ocx": ocx_models}
         phase["ocx"] = sums
         ocx_partial = (available and not complete and count > 0 and len(ids) == count and
                        not sums["missing_request_ids"] and not reasons)
@@ -329,7 +383,25 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
                      requests=count, usage_source=source, usage_complete=sums["complete"] or complete,
                      usage_reasons=[] if sums["complete"] else sums["reasons"],
                      correlation_complete=not reasons, accounting_complete=phase.get("event_valid", True) and not reasons and (sums["complete"] or complete))
-        if phase["usage_complete"]:
+        if not choose_ocx:
+            phase["known_subtotals"] = transcript_subtotals(entries)
+        if observations is not None:
+            for entry in entries:
+                if choose_ocx:
+                    row = by_id[entry["id"]]
+                    item = ocx_sums([row], [entry["id"]])
+                    item_usage = {"input_tokens": item["fresh_input_tokens"],
+                                  **{field: item[field] for field in USAGE_FIELDS if field != "input_tokens"}}
+                    item_models = sorted(item["models"])
+                else:
+                    item_usage = {field: entry["usage"].get(field) for field in USAGE_FIELDS}
+                    item_models = sorted(entry["models"])
+                observations.append({"kind": "request", "host": "claude", "scope": "phase",
+                                     "phase_id": phase["phase_id"], "session_id": phase.get("session_id"),
+                                     "agent_id": phase.get("agent_id"), "request_id": entry["id"],
+                                     "at": entry["timestamp"].isoformat() if entry["timestamp"] else None,
+                                     "models": item_models, "usage": item_usage, "source": source})
+        if entries:
             phase["model_breakdown"] = model_breakdown(entries, "ocx" if choose_ocx else "transcript", by_id)
     agents = {}
     for path, local in path_buckets.items():
@@ -345,13 +417,75 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end):
                          "buckets": {k: len(v) for k, v in local.items()},
                          **{k: ocx_sums(rows_of(local[k] & own), local[k] & own) for k in ("outside_run", "unknown_time", "ambiguous")}}
     orchestrator_ids = set().union(*(local["in_run_outside_phases"] for p, local in path_buckets.items() if p in orchestrator_paths))
+    if observations is not None:
+        for path in sorted(orchestrator_paths & path_buckets.keys()):
+            for identifier in sorted(path_buckets[path]["in_run_outside_phases"]):
+                entry = collected[path][0][identifier]
+                row = by_id.get(identifier)
+                row_sums = ocx_sums([row], [identifier]) if row else None
+                if row_sums and row_sums["complete"]:
+                    usage = {"input_tokens": row_sums["fresh_input_tokens"],
+                             **{field: row_sums[field] for field in USAGE_FIELDS if field != "input_tokens"}}
+                    models = sorted(row_sums["models"])
+                    source = "ocx exact requestId join"
+                else:
+                    usage = {field: entry["usage"].get(field) for field in USAGE_FIELDS}
+                    models = sorted(entry["models"])
+                    source = "deduplicated transcript messages"
+                observations.append({"kind": "request", "host": "claude", "scope": "orchestrator",
+                                     "session_id": path.stem, "request_id": identifier,
+                                     "at": entry["timestamp"].isoformat() if entry["timestamp"] else None,
+                                     "models": models, "usage": usage, "source": source})
     orchestrator_ids &= wanted
     orchestrator = ocx_sums(rows_of(orchestrator_ids), orchestrator_ids)
-    if not orchestrator_ids:
+    ocx_orchestrator = dict(orchestrator)
+    transcript_entries = [collected[path][0][identifier]
+                          for path in sorted(orchestrator_paths & path_buckets.keys())
+                          for identifier in sorted(path_buckets[path]["in_run_outside_phases"])]
+    if session_windows:
+        relevant_sessions = {path.stem for path in orchestrator_paths
+                             if ("claude", path.stem) in session_windows or (None, path.stem) in session_windows}
+    else:
+        relevant_sessions = set(sessions)
+    if transcript_entries and (not orchestrator_ids or len(orchestrator_ids) != len(transcript_entries)
+                               or not orchestrator["complete"]):
+        usage, models, count, complete = transcript_sums(transcript_entries)
+        orchestrator = {"fresh_input_tokens": usage["input_tokens"],
+                        **{field: usage[field] for field in USAGE_FIELDS if field != "input_tokens"},
+                        "requests": count, "models": models, "complete": complete,
+                        "reasons": [] if complete else ["Incomplete orchestrator transcript usage or models"],
+                        "known_subtotals": transcript_subtotals(transcript_entries),
+                        "usage_source": "deduplicated transcript messages"}
+    elif not orchestrator_ids:
         orchestrator.update({field: None for field in ("fresh_input_tokens", "output_tokens",
                                                         "cache_read_input_tokens", "cache_creation_input_tokens")})
         orchestrator.update(requests=None, complete=False,
                             reasons=["No correlated orchestrator requests observed in the window"])
+    elif orchestrator.get("complete"):
+        orchestrator["usage_source"] = "ocx exact requestId join"
+    if transcript_entries and orchestrator_ids and len(orchestrator_ids) == len(transcript_entries):
+        transcript_usage, transcript_models, _, _ = transcript_sums(transcript_entries)
+        normalized_ocx = {"input_tokens": ocx_orchestrator.get("fresh_input_tokens"),
+                          **{field: ocx_orchestrator.get(field) for field in USAGE_FIELDS if field != "input_tokens"}}
+        disagreements = {field: {"transcript": transcript_usage[field], "ocx": normalized_ocx[field]}
+                         for field in USAGE_FIELDS if transcript_usage[field] is not None
+                         and normalized_ocx[field] is not None and transcript_usage[field] != normalized_ocx[field]}
+        ocx_models = sorted(ocx_orchestrator.get("models") or {})
+        if transcript_models and ocx_models and transcript_models != ocx_models:
+            disagreements["models"] = {"transcript": transcript_models, "ocx": ocx_models}
+        if disagreements:
+            orchestrator["source_comparison"] = {"disagreements": disagreements}
+    missing_sessions = [session for session in relevant_sessions if project / f"{session}.jsonl" not in collected]
+    if strict_identity and missing_sessions and type(orchestrator.get("requests")) is int:
+        orchestrator["known_requests"] = orchestrator["requests"]
+        orchestrator["requests"] = None
+        orchestrator["complete"] = False
+        orchestrator.setdefault("reasons", []).append("Missing Claude sessions: " + ", ".join(sorted(missing_sessions)))
+    root_errors = sorted({reason for path in orchestrator_paths if path in collected
+                          for reason in collected[path][1]})
+    if root_errors:
+        orchestrator["complete"] = False
+        orchestrator.setdefault("reasons", []).extend(root_errors)
     stray = {i: row for i, row in in_window.items() if i not in wanted}
     other, uncorrelated = {}, {}
     for path in list(project.glob("*.jsonl")) + list(project.glob("*/subagents/agent-*.jsonl")):
@@ -522,7 +656,10 @@ def codex_usage_sums(rows, models):
         out = usage.get("output_tokens")
         fresh = None
         if type(inp) is int and inp >= 0 and type(cached) is int and cached >= 0:
-            fresh = max(0, inp - cached)
+            if cached <= inp:
+                fresh = inp - cached
+            else:
+                reasons.append(f"Cached input exceeds input_tokens: {response_id}")
         else:
             if type(inp) is not int or inp < 0:
                 reasons.append(f"Invalid/missing input_tokens: {response_id}")
@@ -651,6 +788,14 @@ def codex_model_at(moment, contexts):
     return chosen
 
 
+def codex_observation_id(thread_id, event):
+    """Identify a token event independently of its position in a rollout file."""
+    moment, total = event[1], event[3].get("total_tokens")
+    if moment is None or type(total) is not int:
+        return None
+    return f"{thread_id}#{moment.isoformat()}#{total}"
+
+
 def codex_resolve_tool_call(path, tool_use_id):
     """Return the child agent_path linked to a spawn_agent/followup_task tool call, or None."""
     call_id = None
@@ -684,11 +829,13 @@ def codex_resolve_tool_call(path, tool_use_id):
     return None
 
 
-def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=None, workspace=None):
+def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=None, workspace=None,
+               observations=None, session_windows=None):
     """Codex rollout join: exact thread attribution, per-request usage, fork baseline, window split."""
     here = Path(__file__).resolve()
     workspace = workspace or (here.parents[3] if (here.parents[3] / ".agents").is_dir() else here.parents[2])
     tool_use_by_phase = tool_use_by_phase or {}
+    session_windows = session_windows or {}
     declared = list(meta.get("session_ids") or ([meta.get("session_id")] if meta.get("session_id") else []))
     for phase in phases:
         session_id = phase.get("session_id")
@@ -731,10 +878,23 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
     all_subtrees = {root["thread_id"]: subtree_of(root) for root in all_roots}
     declared_roots = [t for t in all_roots
                       if t["thread_id"] in declared or t.get("session_id") in declared]
+    matched_declared = {session for session in declared
+                        if any(root["thread_id"] == session or root.get("session_id") == session
+                               for root in declared_roots)}
+    relevant_declared = {session for session in declared
+                         if not session_windows or ("codex", session) in session_windows or (None, session) in session_windows}
+    missing_declared = sorted(relevant_declared - matched_declared)
     notes = []
     if declared and not declared_roots:
         notes.append("No Codex root conversation matches declared session ids in run window")
     phase_rows = {}
+    strict_identity = meta.get("usage_schema_version") == 1
+    call_counts = Counter((phase.get("session_id"), tool_use_by_phase.get(phase["phase_id"]))
+                          for phase in phases if tool_use_by_phase.get(phase["phase_id"]))
+    ambiguous_calls = {identity for identity, count in call_counts.items() if count > 1}
+    unknown_session_calls = {call for session, call in call_counts if not session}
+    global_call_counts = Counter(tool_use_by_phase.get(phase["phase_id"]) for phase in phases
+                                 if tool_use_by_phase.get(phase["phase_id"]))
     for phase in [p for p in phases if p["phase"] in AGENT_PHASES]:
         aid = phase.get("agent_id")
         session_id = phase.get("session_id")
@@ -749,20 +909,36 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
                 phase["usage_reasons"] = [f"Ambiguous Codex root match for session_id: {session_id}"]
                 continue
             else:
+                if strict_identity:
+                    phase["usage_reasons"] = [f"No Codex root matches recorded session_id: {session_id}"]
+                    continue
                 notes.append(f"Phase {phase['phase_id']} session_id {session_id!r} matches no Codex root; searched all roots")
         candidates = []
         if isinstance(aid, str) and aid:
             for subtree in subtrees.values():
                 for parent in subtree:
                     candidates.extend(children.get((aid, parent), []))
+            # Some Codex interfaces return the child thread ID rather than its
+            # agent path. A thread ID still needs a parent in a proven root.
+            for subtree in subtrees.values():
+                thread = threads_by_id.get(aid)
+                if thread and thread.get("parent_thread_id") in subtree and thread not in candidates:
+                    candidates.append(thread)
         if not candidates and tool_use_by_phase.get(phase["phase_id"]):
+            call = tool_use_by_phase[phase["phase_id"]]
+            if strict_identity and ((phase.get("session_id"), call) in ambiguous_calls
+                                    or call in unknown_session_calls and global_call_counts[call] > 1):
+                phase["usage_reasons"] = ["Tool call is bound to multiple phases"]
+                continue
             resolved_paths = []
-            for root in all_roots:
+            search_roots = ([root for root in all_roots if root["thread_id"] in subtrees]
+                            if strict_identity and session_id else all_roots)
+            for root in search_roots:
                 resolved_path = codex_resolve_tool_call(root["path"], tool_use_by_phase[phase["phase_id"]])
                 if resolved_path and resolved_path not in resolved_paths:
                     resolved_paths.append(resolved_path)
             if len(resolved_paths) == 1:
-                for subtree in all_subtrees.values():
+                for subtree in (subtrees if strict_identity and session_id else all_subtrees).values():
                     for parent in subtree:
                         candidates.extend(children.get((resolved_paths[0], parent), []))
             elif len(resolved_paths) > 1:
@@ -793,7 +969,7 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
         thread = phase_rows.get(phase["phase_id"])
         if thread is None:
             continue
-        first, last = at(phase.get("start_at")), at(phase.get("end_at"))
+        first, last = at(phase.get("start_at")), at(phase.get("end_at") or phase.get("observation_end_at"))
         if first is None or last is None:
             continue
         phases_of_thread.setdefault(thread["thread_id"], []).append((phase, first, last))
@@ -843,7 +1019,27 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
                      usage_complete=complete, usage_reasons=reasons,
                      correlation_complete=True,
                      accounting_complete=phase.get("event_valid", True) and complete)
-        if complete:
+        individual = []
+        for event in events:
+            request_id = f"{thread['thread_id']}#{event[0]}"
+            values, _, _, _, _ = codex_usage_sums([(request_id, event[1], event[2])], models)
+            individual.append({"usage": {field: value for field, value in values.items() if value is not None}})
+        if individual:
+            phase["known_subtotals"] = transcript_subtotals(individual)
+        if observations is not None:
+            for event in events:
+                model = codex_model_at(event[1], state["contexts"])
+                request_id = codex_observation_id(thread["thread_id"], event)
+                if request_id is None:
+                    continue
+                item_usage, _, _, _, _ = codex_usage_sums([(request_id, event[1], event[2])], [model] if model else [])
+                observations.append({"kind": "request", "host": "codex", "scope": "phase",
+                                     "phase_id": phase["phase_id"], "session_id": phase.get("session_id"),
+                                     "agent_id": phase.get("agent_id"), "thread_id": thread["thread_id"],
+                                     "request_id": request_id, "at": event[1].isoformat() if event[1] else None,
+                                     "models": [model] if model else [], "usage": item_usage,
+                                     "source": phase["usage_source"]})
+        if events:
             phase["model_breakdown"] = model_breakdown(
                 [(codex_model_at(event[1], state["contexts"]),
                   (f"{thread['thread_id']}#{event[0]}", event[1], event[2])) for event in events], "codex")
@@ -868,9 +1064,13 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
             moment = event[1]
             if moment is None:
                 bucket = "unknown_time"
+                if tid in run_root_ids:
+                    stream[tid]["reasons"].append("Orchestrator request has unknown timestamp")
             elif (wall_start and moment < wall_start) or (wall_end and moment > wall_end):
                 bucket = "outside_run"
             elif tid in other_threads and tid not in matched_agent_threads:
+                bucket = "other_sessions"
+            elif tid in run_root_ids and not in_session_window(session_windows, t.get("session_id") or tid, moment, "codex"):
                 bucket = "other_sessions"
             elif tid not in run_root_ids and tid not in matched_agent_threads:
                 bucket = "ambiguous"
@@ -935,7 +1135,8 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
         for root in run_roots:
             state = stream[root["thread_id"]]
             rows_in_window = [e for e in state["real"]
-                              if wall_start and wall_end and e[1] is not None and wall_start <= e[1] <= wall_end]
+                              if wall_start and wall_end and e[1] is not None and wall_start <= e[1] <= wall_end
+                              and in_session_window(session_windows, root.get("session_id") or root["thread_id"], e[1], "codex")]
             resolved = [codex_model_at(e[1], state["contexts"]) for e in rows_in_window]
             models = sorted({m for m in resolved if m})
             sums, rmodels, rcount, rcomplete, rreasons = codex_usage_sums(
@@ -943,6 +1144,20 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
             if any(m is None for m in resolved):
                 rreasons = sorted(set(rreasons) | {"Unknown model for some requests (no turn_context at or before request)"})
                 rcomplete = False
+            if state["reasons"]:
+                rreasons = sorted(set(rreasons) | set(state["reasons"]))
+                rcomplete = False
+            if observations is not None:
+                for event, model in zip(rows_in_window, resolved):
+                    request_id = codex_observation_id(root["thread_id"], event)
+                    if request_id is None:
+                        continue
+                    usage, _, _, _, _ = codex_usage_sums([(request_id, event[1], event[2])], [model] if model else [])
+                    observations.append({"kind": "request", "host": "codex", "scope": "orchestrator",
+                                         "session_id": root.get("session_id"), "thread_id": root["thread_id"],
+                                         "request_id": request_id, "at": event[1].isoformat() if event[1] else None,
+                                         "models": [model] if model else [], "usage": usage,
+                                         "source": "codex token_count last_usage"})
             per_root.append((root, sums, rmodels, rcount, rcomplete, rreasons))
         sums = {}
         for field in USAGE_FIELDS:
@@ -962,6 +1177,11 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
                                         and (not wall_end or at(sample["at"]) <= wall_end)), None)}
                       for root, root_sums, root_models, root_count, root_complete, root_reasons in per_root],
         }
+        if meta.get("usage_schema_version") == 1 and missing_declared:
+            orchestrator_usage["known_requests"] = orchestrator_usage["requests"]
+            orchestrator_usage["requests"] = None
+            orchestrator_usage["complete"] = False
+            orchestrator_usage["reasons"].append("Missing declared Codex sessions: " + ", ".join(missing_declared))
     other_sessions = {}
     uncorrelated = {}
     for t in threads:
@@ -1031,20 +1251,431 @@ def phase_inputs(path):
             isinstance(value.get("run_id"), str) and isinstance(value.get("workflow"), str))
 
 
-def analyze(run_dir, project, session_override=None, workspace=None):
+def saved_observations(run_dir, run_id):
+    path = run_dir / "usage.json"
+    if not path.exists() and not path.is_symlink():
+        return [], None
+    if path.is_symlink():
+        return [], "Usage artifact is a symlink"
+    saved = read(path)
+    if (not isinstance(saved, dict) or saved.get("schema_version") != 1 or saved.get("run_id") != run_id
+            or not isinstance(saved.get("observations"), dict)):
+        return [], "Invalid or unsupported usage artifact"
+    items = []
+    for digest, item in saved["observations"].items():
+        if not isinstance(item, dict):
+            return [], "Invalid usage observation"
+        encoded = json.dumps(item, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+        if hashlib.sha256(encoded).hexdigest() != digest:
+            return [], "Usage observation hash mismatch"
+        items.append(item)
+    return items, None
+
+
+def mixed_host_join(project, phases, jobs, wall_start, wall_end, meta, calls, workspace, observations, windows,
+                    claude_sessions, codex_sessions, codex_phase_ids):
+    """Account independently attributed phases when a run changes hosts."""
+    claude_jobs = [job for job in jobs if job[0]["phase_id"] not in codex_phase_ids]
+    claude = ocx_join(project, claude_sessions, claude_jobs, wall_start, wall_end, observations, windows,
+                      strict_identity=meta.get("usage_schema_version") == 1)
+    codex_phases = [copy.deepcopy(phase) for phase in phases if phase["phase_id"] in codex_phase_ids]
+    for phase in codex_phases:
+        phase.update(usage={field: None for field in USAGE_FIELDS}, models=[], requests=None,
+                     usage_source=None, usage_complete=False, correlation_complete=False,
+                     accounting_complete=False, usage_reasons=[])
+    codex_meta = {**meta, "session_ids": codex_sessions, "session_id": ""}
+    codex = codex_join(project, codex_phases, wall_start, wall_end, codex_meta, calls, workspace, observations, windows)
+    codex_results = {phase["phase_id"]: phase for phase in codex_phases}
+    for phase in phases:
+        if phase["phase_id"] in codex_results:
+            phase.update(codex_results[phase["phase_id"]])
+    coverage = {}
+    for bucket in set(claude["coverage"]) | set(codex["coverage"]):
+        identifiers = [host + ":" + identifier for host, source in (("claude", claude), ("codex", codex))
+                       for identifier in source["coverage"].get(bucket, {}).get("request_ids", [])]
+        coverage[bucket] = {"requests": len(identifiers), "request_ids": sorted(identifiers)}
+    parts = [source.get("orchestrator") for source in (claude, codex)]
+    known = [part for part in parts if isinstance(part, dict)]
+    if known:
+        counts_known = len(known) == len(parts) and all(type(part.get("requests")) is int for part in known)
+        known_requests = sum(part.get("requests") for part in known if type(part.get("requests")) is int)
+        combined = {"requests": known_requests,
+                    "models": sorted({model for part in known for model in (part.get("models") or [])}),
+                    "complete": len(known) == len(parts) and all(part.get("complete") for part in known),
+                    "reasons": sorted({reason for part in known for reason in part.get("reasons", [])}),
+                    "usage_source": "mixed Claude and Codex measurements",
+                    "roots": [root for part in known for root in part.get("roots", [])]}
+        if not counts_known:
+            combined["requests"] = None
+            combined["known_requests"] = known_requests
+        if len(known) != len(parts):
+            combined["reasons"].append("Orchestrator usage unavailable for one host")
+            combined["complete"] = False
+        if any(type(part.get("requests")) is not int for part in known):
+            combined["reasons"].append("Orchestrator request count unavailable for one host")
+            combined["complete"] = False
+        combined["known_subtotals"] = {}
+        for field in USAGE_FIELDS:
+            values = [(part.get("fresh_input_tokens") if field == "input_tokens" and "fresh_input_tokens" in part
+                       else part.get(field)) for part in known]
+            combined[field] = sum(values) if len(values) == len(parts) and all(type(value) is int for value in values) else None
+            combined["known_subtotals"][field] = {
+                "tokens": sum(value for value in values if type(value) is int),
+                "known_requests": sum(part.get("requests") or 0 for part, value in zip(known, values)
+                                      if type(value) is int),
+                "observed_requests": combined["requests"] if counts_known else known_requests,
+            }
+        orchestrator = combined
+    else:
+        orchestrator = None
+    available = bool(claude.get("available") or codex.get("available") or claude_jobs
+                     or any((project / f"{session}.jsonl").is_file() for session in claude_sessions))
+    result = {"available": available,
+              "reason": None if available else "Both host sources unavailable",
+              "source": "Claude transcripts and Codex rollouts", "join": "mixed host attribution",
+              "coverage": coverage, "orchestrator": orchestrator,
+              "notes": claude.get("notes", []) + codex.get("notes", []),
+              "scope": "separate host request observations within the run window"}
+    for field in ("agents", "other_sessions_in_window", "uncorrelated_agents_in_window"):
+        result[field] = {host + ":" + key: value for host, source in (("claude", claude), ("codex", codex))
+                         for key, value in source.get(field, {}).items()}
+    result["unattributed_in_window"] = claude.get("unattributed_in_window", {})
+    return result
+
+
+def merged_phase_requests(items, phase):
+    """Deduplicate saved requests and retain partial fields and conflicts."""
+    requests = [item for item in items if item.get("kind") == "request" and item.get("scope") == "phase"
+                and isinstance(item.get("request_id"), str) and item.get("host") in {"claude", "codex"}]
+    owners = {}
+    for item in items:
+        if (item.get("kind") == "request" and item.get("scope") in {"phase", "orchestrator"}
+                and isinstance(item.get("request_id"), str) and item.get("host") in {"claude", "codex"}):
+            owner = item.get("phase_id") if item["scope"] == "phase" else "__orchestrator__"
+            owners.setdefault((item["host"], item["request_id"]), set()).add(owner)
+    groups, reasons = {}, []
+    start, end = at(phase.get("start_at")), at(phase.get("end_at"))
+    for item in requests:
+        if item.get("phase_id") != phase["phase_id"]:
+            continue
+        identity = (item["host"], item["request_id"])
+        if len(owners[identity]) != 1:
+            reasons.append(f"Request attributed to multiple phases: {item['request_id']}")
+            continue
+        moment = at(item.get("at"))
+        if moment is None or start is None or moment < start or (end and moment > end):
+            reasons.append(f"Request outside known phase boundaries: {item['request_id']}")
+            continue
+        groups.setdefault(identity, []).append(item)
+    normalized = []
+    for identity, candidates in sorted(groups.items()):
+        ocx = [item for item in candidates if item.get("source") == "ocx exact requestId join"
+               and isinstance(item.get("usage"), dict)
+               and all(type(item["usage"].get(field)) is int and item["usage"][field] >= 0 for field in USAGE_FIELDS)]
+        selected = ocx or [item for item in candidates if item.get("source") != "ocx exact requestId join"] or candidates
+        usage = {}
+        for field in USAGE_FIELDS:
+            values = {item.get("usage", {}).get(field) for item in selected if isinstance(item.get("usage"), dict)
+                      and type(item["usage"].get(field)) is int and item["usage"][field] >= 0}
+            usage[field] = next(iter(values)) if len(values) == 1 else None
+            if len(values) > 1:
+                reasons.append(f"Conflicting {field} for request: {identity[1]}")
+        models = {model for item in selected for model in (item.get("models") if isinstance(item.get("models"), list) else [])
+                  if isinstance(model, str) and model}
+        if len(models) != 1:
+            reasons.append(f"Unknown or conflicting model for request: {identity[1]}")
+        sources = {item.get("source") for item in selected if isinstance(item.get("source"), str)}
+        normalized.append({"key": identity, "usage": usage, "models": sorted(models), "sources": sources})
+        if ocx and any(item.get("usage") != ocx[0].get("usage") or item.get("models") != ocx[0].get("models")
+                       for item in candidates if item not in ocx):
+            reasons.append(f"Sources disagree for request: {identity[1]}")
+    if not normalized:
+        return None, sorted(set(reasons))
+    usage = {field: sum(item["usage"][field] for item in normalized)
+             if all(item["usage"][field] is not None for item in normalized) else None for field in USAGE_FIELDS}
+    subtotals = {field: {"tokens": sum(item["usage"][field] for item in normalized if item["usage"][field] is not None),
+                         "known_requests": sum(item["usage"][field] is not None for item in normalized),
+                         "observed_requests": len(normalized)} for field in USAGE_FIELDS}
+    groups_by_model = {}
+    for item in normalized:
+        if len(item["models"]) == 1:
+            groups_by_model.setdefault(item["models"][0], []).append(item)
+    breakdown = []
+    for model, group in sorted(groups_by_model.items()):
+        breakdown.append({"model": model, "requests": len(group),
+                          "usage": {field: sum(item["usage"][field] for item in group)
+                                    if all(item["usage"][field] is not None for item in group) else None
+                                    for field in USAGE_FIELDS}})
+    return {"requests": len(normalized), "usage": usage, "known_subtotals": subtotals,
+            "models": sorted(groups_by_model), "model_breakdown": breakdown,
+            "request_keys": [list(item["key"]) for item in normalized],
+            "usage_source": "saved: " + ", ".join(sorted({source for item in normalized for source in item["sources"]}))}, sorted(set(reasons))
+
+
+def distinct_local_requests(saved, local):
+    """Keep persisted values for overlaps and record local disagreements."""
+    retained, disagreements, index = [], {}, {}
+    fields = ("host", "request_id", "scope", "phase_id")
+    for record in saved:
+        if record.get("kind") == "request":
+            identity = tuple(record.get(key) for key in fields)
+            index.setdefault(identity, []).append(record)
+    for item in local:
+        matching = index.get(tuple(item.get(key) for key in fields), [])
+        if not matching:
+            retained.append(item)
+            continue
+        if not any(record.get("usage") == item.get("usage") and record.get("models") == item.get("models")
+                   for record in matching):
+            key = (item.get("scope"), item.get("phase_id"))
+            disagreements.setdefault(key, []).append(str(item.get("request_id")))
+    return retained, disagreements
+
+
+def apply_saved_usage(run_dir, run_id, phases, live, window_start, window_end, local_requests=(), session_windows=None):
+    """Prefer durable observations for the same recorded phase boundaries."""
+    items, error = saved_observations(run_dir, run_id)
+    if error:
+        return [error]
+    if not items:
+        return []
+    new_local_requests, request_disagreements = distinct_local_requests(items, local_requests)
+    for phase in phases:
+        if "Conflicting host identities for phase" in phase.get("usage_reasons", []):
+            continue
+        matches = [item for item in items if item.get("kind") == "phase_measurement"
+                   and item.get("phase_id") == phase["phase_id"] and item.get("start_at") == phase.get("start_at")
+                   and (item.get("end_at") == phase.get("end_at") or item.get("end_at") is None)
+                   and type(item.get("requests")) is int and item["requests"] > 0]
+        if not matches:
+            continue
+        selected = max(matches, key=lambda item: (item["requests"], bool(item.get("usage_complete")),
+                                                   json.dumps(item, sort_keys=True)))
+        for key in ("agent_id", "session_id", "tool_use_id"):
+            if not phase.get(key) and selected.get(key):
+                phase[key] = selected[key]
+                phase.get("identity_reasons", {}).pop(key, None)
+        if phase.get("correlation_complete") and phase.get("requests") == selected["requests"]:
+            differences = {key: {"saved": selected.get(key), "local": phase.get(key)}
+                           for key in ("models", "usage") if selected.get(key) != phase.get(key)}
+            if differences:
+                phase["usage_disagreement"] = differences
+        for key in ("requests", "models", "usage", "usage_complete", "usage_reasons", "correlation_complete",
+                    "model_breakdown", "known_subtotals", "source_comparison"):
+            if key in selected:
+                phase[key] = selected[key]
+        comparisons = {json.dumps(item["source_comparison"], sort_keys=True): item["source_comparison"]
+                       for item in matches if isinstance(item.get("source_comparison"), dict)
+                       and item["source_comparison"].get("disagreements")}
+        if comparisons:
+            phase["source_comparisons"] = [comparisons[key] for key in sorted(comparisons)]
+        phase["usage_source"] = "saved: " + (selected.get("usage_source") or "unknown")
+        disagreement_ids = request_disagreements.get(("phase", phase["phase_id"]), [])
+        if disagreement_ids:
+            phase["usage_disagreement"] = {**phase.get("usage_disagreement", {}),
+                                           "request_ids": sorted(set(disagreement_ids))}
+        merged, merge_reasons = merged_phase_requests([*items, *new_local_requests], phase)
+        if merged:
+            saved_ids = {(item.get("host"), item.get("request_id")) for item in items
+                         if item.get("kind") == "request" and item.get("phase_id") == phase["phase_id"]}
+            additional = any(item.get("phase_id") == phase["phase_id"] and
+                             (item.get("host"), item.get("request_id")) not in saved_ids for item in new_local_requests)
+            if additional:
+                merged["usage_source"] = merged["usage_source"].replace("saved:", "saved + local:", 1)
+            phase.update(merged)
+            complete_snapshot = any(item.get("end_at") == phase.get("end_at") and item.get("end_at") is not None
+                                    and item.get("usage_complete") and item.get("requests") == merged["requests"]
+                                    and item.get("request_keys") == merged["request_keys"]
+                                    for item in matches)
+            phase["usage_complete"] = bool(complete_snapshot and not merge_reasons
+                                           and all(value is not None for value in merged["usage"].values()))
+            phase["usage_reasons"] = sorted(set(phase.get("usage_reasons") or []) | set(merge_reasons))
+            if not complete_snapshot:
+                phase["usage_reasons"].append("No complete snapshot covers all retained requests")
+            if any(item.get("requests", 0) > merged["requests"] for item in matches):
+                phase["usage_reasons"].append("Some request identities collide or could not be retained")
+        elif merge_reasons:
+            phase.update(requests=None, usage={field: None for field in USAGE_FIELDS}, models=[],
+                         usage_complete=False, correlation_complete=False, usage_reasons=merge_reasons)
+        phase["accounting_complete"] = bool(phase.get("event_valid") and selected.get("correlation_complete")
+                                             and phase.get("correlation_complete") and phase.get("usage_complete"))
+    excluded_keys = {(item.get("host"), item.get("request_id")) for item in items
+                     if item.get("kind") == "request" and item.get("scope") == "orchestrator"
+                     and at(item.get("at")) and not in_session_window(session_windows or {}, item.get("session_id"), at(item.get("at")), item.get("host"))}
+    windows = [item for item in items if item.get("kind") == "window_measurement"
+               and item.get("source_available") and isinstance(item.get("window"), dict)
+               and at(item["window"].get("start")) == window_start and at(item["window"].get("end")) == window_end
+               and isinstance(item.get("orchestrator"), dict)
+               and type(item["orchestrator"].get("requests")) is int and item["orchestrator"]["requests"] > 0
+               and isinstance(item.get("request_keys"), list)
+               and not any(isinstance(key, list) and len(key) == 2 and tuple(key) in excluded_keys
+                           for key in item["request_keys"])]
+    matching_windows = [item for item in items if item.get("kind") == "window_measurement"
+                        and item.get("source_available") and isinstance(item.get("window"), dict)
+                        and at(item["window"].get("start")) == window_start
+                        and at(item["window"].get("end")) == window_end]
+    if windows:
+        selected = max(windows, key=lambda item: (item["orchestrator"]["requests"],
+                                                   bool(item["orchestrator"].get("complete")),
+                                                   json.dumps(item, sort_keys=True)))
+        current = live.get("orchestrator")
+        if isinstance(current, dict) and current.get("requests") == selected["orchestrator"]["requests"]:
+            fields = ("requests", "models", "input_tokens", "fresh_input_tokens", "output_tokens",
+                      "cache_read_input_tokens", "cache_creation_input_tokens")
+            difference = {key: {"saved": selected["orchestrator"].get(key), "local": current.get(key)}
+                          for key in fields if selected["orchestrator"].get(key) != current.get(key)}
+            if difference:
+                live["orchestrator_disagreement"] = difference
+        live["orchestrator"] = {**selected["orchestrator"], "usage_source": "saved: " + (selected.get("source") or "unknown")}
+    coverage_windows = [item for item in matching_windows if isinstance(item.get("coverage"), dict)
+                        and isinstance(item.get("request_keys"), list)
+                        and not any(isinstance(key, list) and len(key) == 2 and tuple(key) in excluded_keys
+                                    for key in item["request_keys"])]
+    if coverage_windows:
+        selected_coverage = max(coverage_windows, key=lambda item: (len(item["request_keys"]), json.dumps(item, sort_keys=True)))
+        live["coverage"] = selected_coverage["coverage"]
+    orchestrator_items = []
+    for item in [*items, *new_local_requests]:
+        if item.get("kind") == "request" and item.get("scope") == "orchestrator":
+            moment = at(item.get("at"))
+            if moment and not in_session_window(session_windows or {}, item.get("session_id"), moment, item.get("host")):
+                continue
+            orchestrator_items.append({**item, "scope": "phase", "phase_id": "__orchestrator__"})
+        else:
+            orchestrator_items.append(item)
+    saved_orchestrator = [item for item in items if item.get("kind") == "request" and item.get("scope") == "orchestrator"]
+    if request_disagreements.get(("orchestrator", None)):
+        live["orchestrator_disagreement"] = {**live.get("orchestrator_disagreement", {}),
+            "request_ids": sorted(set(request_disagreements[("orchestrator", None)]))}
+    if window_start and window_end and saved_orchestrator:
+        merged, merge_reasons = merged_phase_requests(orchestrator_items, {
+            "phase_id": "__orchestrator__", "start_at": window_start.isoformat(), "end_at": window_end.isoformat()})
+        if merged:
+            saved_ids = {(item.get("host"), item.get("request_id")) for item in saved_orchestrator}
+            if any(item.get("scope") == "orchestrator" and (item.get("host"), item.get("request_id")) not in saved_ids
+                   for item in new_local_requests):
+                merged["usage_source"] = merged["usage_source"].replace("saved:", "saved + local:", 1)
+            exact_snapshot = any(item["orchestrator"].get("requests") == merged["requests"]
+                                 and item.get("request_keys") == merged["request_keys"]
+                                 and item["orchestrator"].get("complete") for item in windows)
+            reasons = list(merge_reasons)
+            if not exact_snapshot:
+                reasons.append("No complete snapshot covers all retained orchestrator requests")
+            current_orchestrator = live.get("orchestrator")
+            unknown_count = (not exact_snapshot and
+                             ((isinstance(current_orchestrator, dict)
+                               and current_orchestrator.get("requests") is None
+                               and current_orchestrator.get("known_requests") is not None)
+                              or any(isinstance(item.get("orchestrator"), dict)
+                                     and item["orchestrator"].get("requests") is None
+                                     and item["orchestrator"].get("known_requests") is not None
+                                     for item in matching_windows)))
+            if unknown_count:
+                reasons.append("Orchestrator request count unavailable for one host")
+            live["orchestrator"] = {
+                "requests": None if unknown_count else merged["requests"],
+                "known_requests": merged["requests"] if unknown_count else None, "models": merged["models"],
+                "fresh_input_tokens": merged["usage"]["input_tokens"],
+                **{field: merged["usage"][field] for field in USAGE_FIELDS if field != "input_tokens"},
+                "usage_source": merged["usage_source"], "known_subtotals": merged["known_subtotals"],
+                "model_breakdown": merged["model_breakdown"],
+                "complete": bool(not unknown_count and exact_snapshot and not reasons and all(v is not None for v in merged["usage"].values())),
+                "reasons": reasons,
+                "roots": (live.get("orchestrator") or {}).get("roots", []),
+                "source_comparison": (live.get("orchestrator") or {}).get("source_comparison"),
+            }
+    contexts = {}
+    for item in items:
+        if item.get("kind") != "window_measurement" or not isinstance(item.get("orchestrator"), dict):
+            continue
+        for root in item["orchestrator"].get("roots", []):
+            if not isinstance(root, dict) or not isinstance(root.get("context"), dict):
+                continue
+            moment = at(root["context"].get("at"))
+            if not moment or not window_start or not window_end or not window_start <= moment <= window_end:
+                continue
+            key = (root.get("thread_id"), root.get("session_id"))
+            if key not in contexts or moment > at(contexts[key]["context"].get("at")):
+                contexts[key] = {"thread_id": key[0], "session_id": key[1], "context": root["context"]}
+    orchestrator = live.get("orchestrator")
+    if isinstance(orchestrator, dict) and window_start and window_end:
+        comparisons = {}
+        for item in items:
+            if item.get("kind") != "window_measurement" or not isinstance(item.get("window"), dict):
+                continue
+            first, last = at(item["window"].get("start")), at(item["window"].get("end"))
+            source = item.get("orchestrator")
+            comparison = source.get("source_comparison") if isinstance(source, dict) else None
+            if (first and last and window_start <= first <= last <= window_end
+                    and isinstance(comparison, dict) and comparison.get("disagreements")):
+                comparisons[json.dumps(comparison, sort_keys=True)] = comparison
+        if comparisons:
+            orchestrator["source_comparisons"] = [comparisons[key] for key in sorted(comparisons)]
+    if isinstance(orchestrator, dict) and contexts:
+        roots = list(orchestrator.get("roots") or [])
+        for index, root in enumerate(roots):
+            if isinstance(root, dict):
+                key = (root.get("thread_id"), root.get("session_id"))
+                context = root.get("context")
+                if key in contexts:
+                    if not isinstance(context, dict) or not at(context.get("at")) or at(context.get("at")) < at(contexts[key]["context"].get("at")):
+                        roots[index] = {**root, "context": contexts[key]["context"]}
+                    contexts.pop(key)
+        orchestrator["roots"] = [*roots, *contexts.values()]
+    if any(item.get("kind") == "request" and item.get("scope") == "phase" for item in items):
+        covered = set()
+        for phase in phases:
+            merged, _ = merged_phase_requests([*items, *new_local_requests], phase)
+            if merged:
+                covered.update(tuple(key) for key in merged["request_keys"])
+        live["coverage"]["in_phase"] = {"requests": len(covered),
+            "request_ids": [host + ":" + identifier for host, identifier in sorted(covered)],
+            "source": "retained and attributable local requests"}
+    return sorted({reason for item in items if item.get("kind") == "capture_limitation"
+                   for reason in item.get("reasons", []) if isinstance(reason, str)})
+
+
+def analyze(run_dir, project, session_override=None, workspace=None, observations=None, observation_until=None,
+            usage_only=False):
     meta = read(run_dir / "run.json") or {}
     run_id = meta.get("run_id", run_dir.name)
     contract = read(run_dir / "contract.json") or {}
     directory = run_dir / "telemetry"
     if contract.get("schema_version") != 2:
-        return None
+        if (meta.get("schema_version") != 2 or meta.get("usage_schema_version") != 1
+                or meta.get("workflow") not in {"ship", "fix"} or not isinstance(meta.get("repos"), list)):
+            return None
+        contract = {"schema_version": 2, "workflow": meta["workflow"], "repos": meta["repos"]}
     warnings, phases, intervals = [], [], []
     observed_ends = []
     ocx_jobs = []
     tool_use_by_phase = {}
     sessions = [session_override] if session_override else (meta.get("session_ids") or [meta.get("session_id")])
     sessions = [s for s in sessions if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]+", s)]
+    saved_items, _ = saved_observations(run_dir, run_id)
+    session_events = [item for item in saved_items if item.get("kind") == "session"]
+    session_observations = [item for item in saved_items if item.get("kind") == "session_observation"]
+    for event in session_events:
+        if event.get("reason"):
+            warnings.append(f"Orchestrator session {event.get('event')}: {event['reason']}")
+    if not session_override:
+        for event in session_events:
+            session = event.get("session_id")
+            if isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9_-]+", session) and session not in sessions:
+                sessions.append(session)
+        for binding in saved_items:
+            session = binding.get("session_id") if binding.get("kind") == "phase_binding" else None
+            if isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9_-]+", session) and session not in sessions:
+                sessions.append(session)
     starts = [p for p in directory.glob("*-start.json") if not phase_inputs(p)]
+    if not session_override:
+        for path in starts:
+            boundary = read(path)
+            if not isinstance(boundary, dict) or boundary.get("run_id") != run_id or boundary.get("workflow") != contract.get("workflow"):
+                continue
+            session = boundary.get("session_id")
+            if isinstance(session, str) and re.fullmatch(r"[A-Za-z0-9_-]+", session) and session not in sessions:
+                sessions.append(session)
     event_errors = []
     completion = read(run_dir / "completion.json") or {}
     declared_start, declared_end = at(meta.get("started_at")), at(completion.get("at"))
@@ -1063,15 +1694,35 @@ def analyze(run_dir, project, session_override=None, workspace=None):
         end_path = directory / f"{phase_id}-end.json"
         end = read(end_path)
         end = end if isinstance(end, dict) else {}
+        recorded_end_session = end.get("session_id") or ""
+        bindings = [item for item in saved_items if item.get("kind") == "phase_binding"
+                    and item.get("phase_id") == phase_id
+                    and (not start.get("session_id") or item.get("session_id") == start.get("session_id"))]
+        if not start.get("session_id") and not end.get("session_id"):
+            bound_sessions = {item.get("session_id") for item in bindings if item.get("session_id")}
+            if len(bound_sessions) == 1:
+                end["session_id"] = bound_sessions.pop()
+            elif len(bound_sessions) > 1:
+                bindings = []
+        for field in ("agent_id", "tool_use_id"):
+            if not end.get(field) and not start.get(field):
+                values = {item.get(field) for item in bindings if isinstance(item.get(field), str) and item.get(field)}
+                if len(values) == 1:
+                    end[field] = values.pop()
         first, last = at(start.get("at")), at(end.get("at"))
         valid = first is not None and last is not None and last >= first
         valid = valid and all(start.get(k) == end.get(k) for k in ("run_id", "workflow", "phase", "repo", "phase_id"))
+        valid = valid and (start.get("session_id") or "") == recorded_end_session
         valid = valid and start.get("schema_version") == 2 and end.get("schema_version") == 2
         valid = valid and start.get("event") == "phase-start" and end.get("event") == "phase-end"
         valid = valid and end.get("status") in {"passed", "failed", "blocked", "interrupted"}
         valid = valid and start.get("run_id") == run_id and start.get("workflow") == contract.get("workflow")
         valid = valid and end.get("start_sha256") == hashlib.sha256(path.read_bytes()).hexdigest()
         correlated_pair = valid
+        open_phase = (not end_path.exists() and first is not None and observation_until is not None
+                      and observation_until >= first and start.get("schema_version") == 2
+                      and start.get("event") == "phase-start" and start.get("run_id") == run_id
+                      and start.get("workflow") == contract.get("workflow"))
         if correlated_pair:
             observed_ends.append(last)
         if valid and ((declared_start and first < declared_start) or (declared_end and last > declared_end)):
@@ -1083,7 +1734,8 @@ def analyze(run_dir, project, session_override=None, workspace=None):
         if valid:
             intervals.append((first, last))
         phase = {"phase_id": phase_id, "phase": start.get("phase"), "repo": start.get("repo"),
-                 "agent_id": end.get("agent_id") or start.get("agent_id"), "round": start.get("round"),
+                 "agent_id": end.get("agent_id") or start.get("agent_id"),
+                 "tool_use_id": end.get("tool_use_id") or start.get("tool_use_id"), "round": start.get("round"),
                  "session_id": end.get("session_id") or start.get("session_id"),
                  "status": end.get("status") if valid else "unknown", "duration_seconds": seconds,
                  "end_reason": end.get("end_reason") if valid else None,
@@ -1092,17 +1744,33 @@ def analyze(run_dir, project, session_override=None, workspace=None):
                  "accounting_complete": False, "usage_source": None, "event_valid": valid,
                  "correlation_complete": False, "usage_complete": False, "usage_reasons": [],
                  "start_at": start.get("at"), "end_at": end.get("at") if valid else None}
+        configured_models = {item.get("configured_model") for item in bindings
+                             if isinstance(item.get("configured_model"), str) and item.get("configured_model")}
+        if len(configured_models) == 1:
+            phase["configured_model"] = configured_models.pop()
+        elif len(configured_models) > 1:
+            phase["configured_model_reason"] = "Conflicting configured models in dispatch bindings"
+        else:
+            phase["configured_model_reason"] = "Configured model unavailable at dispatch"
+        if phase.get("phase") in AGENT_PHASES:
+            phase["identity_reasons"] = {key: "Identifier not observed in the host dispatch or phase events"
+                                         for key in ("session_id", "agent_id", "tool_use_id") if not phase.get(key)}
+        if open_phase:
+            phase["observation_end_at"] = observation_until.isoformat()
         tool_use_by_phase[phase_id] = end.get("tool_use_id") or start.get("tool_use_id")
         candidates = []
         requested_session = end.get("session_id") or start.get("session_id")
-        for session in ([requested_session] if requested_session in sessions else sessions):
+        candidates_sessions = ([requested_session] if requested_session in sessions else
+                               [] if session_override and requested_session else sessions)
+        for session in candidates_sessions:
             transcript, identifier = agent_transcript(project, session, start, end)
             if transcript:
                 candidates.append((transcript, identifier))
-        if correlated_pair and len(candidates) == 1:
+        if (correlated_pair or open_phase) and len(candidates) == 1:
             transcript, identifier = candidates[0]
             phase.update(agent_id=identifier, correlation_complete=True)
-            ocx_jobs.append((phase, transcript, first, last))
+            phase.get("identity_reasons", {}).pop("agent_id", None)
+            ocx_jobs.append((phase, transcript, first, last if correlated_pair else observation_until))
         elif start.get("phase") not in AGENT_PHASES:
             # Command and user-wait phases have time, not artificial zero LLM usage.
             phase["accounting_complete"] = valid
@@ -1123,7 +1791,13 @@ def analyze(run_dir, project, session_override=None, workspace=None):
     wall_start = declared_start or min((x[0] for x in intervals), default=None)
     state_times = [at((read(path) or {}).get("at")) for path in run_dir.glob("**/state-*.json")]
     phase_times = [at(p.get(key)) for p in phases for key in ("start_at", "end_at")]
-    observed_times = [value for value in observed_ends + state_times + phase_times if value is not None]
+    session_times = [at(item.get("at")) for item in session_events + session_observations]
+    open_ids = {phase["phase_id"] for phase in phases if phase.get("end_at") is None}
+    session_times.extend(at(item.get("observation_end_at")) for item in saved_items
+                         if item.get("kind") == "phase_measurement" and item.get("phase_id") in open_ids)
+    observed_times = [value for value in observed_ends + state_times + phase_times + session_times if value is not None]
+    if not declared_end and any(phase.get("observation_end_at") for phase in phases):
+        observed_times.append(observation_until)
     wall_end = at(completion.get("at")) or max(observed_times, default=None)
     elapsed = (wall_end - wall_start).total_seconds() if wall_start and wall_end and wall_end >= wall_start else None
     covered = union_seconds(intervals)
@@ -1137,7 +1811,7 @@ def analyze(run_dir, project, session_override=None, workspace=None):
             if match and isinstance(item, dict):
                 states.append((int(match[1]), item))
         latest = max(states, default=(0, {}))[1]
-        audit = seal_audit(latest.get("artifact_hashes"))
+        audit = ({"intact": False} if usage_only else seal_audit(latest.get("artifact_hashes")))
         intact = audit["intact"]
         repo_status[repo] = {"status": latest.get("status"), "recorded_status": latest.get("status"),
                             "recorded_goals_verified": latest.get("status") == "verified",
@@ -1145,14 +1819,50 @@ def analyze(run_dir, project, session_override=None, workspace=None):
                             "artifacts_intact": intact, "seal_audit": audit,
                             "goals_verified": intact and latest.get("status") == "verified",
                             "review_clean": intact and latest.get("status") in {"reviewed", "gates-passed", "verified"} and not latest.get("review_acceptance_path") and not latest.get("deferred_finding_ids")}
-    completion_audit = seal_audit(completion.get("artifact_hashes"))
+    completion_audit = ({"intact": False} if usage_only else seal_audit(completion.get("artifact_hashes")))
     completion_valid = completion_audit["intact"] and completion.get("run_id") == run_id and completion.get("status") == "completed"
     if completion and not completion_valid:
         warnings.append("Completion certificate missing or altered artifacts")
-    if not ocx_jobs and not any((project / f"{session}.jsonl").is_file() for session in sessions):
-        ocx = codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase, workspace)
+    local_requests = observations if observations is not None else []
+    windows = session_intervals(session_events, wall_end)
+    host_sessions = {host: set() for host in ("claude", "codex")}
+    phase_hosts = {}
+    for item in saved_items:
+        host, session = item.get("host"), item.get("session_id")
+        if host not in host_sessions:
+            continue
+        if isinstance(session, str) and session:
+            host_sessions[host].add(session)
+        if item.get("kind") == "phase_binding" and isinstance(item.get("phase_id"), str):
+            phase_hosts.setdefault(item["phase_id"], set()).add(host)
+    mixed = bool(not session_override and host_sessions["claude"] and host_sessions["codex"])
+    if mixed:
+        conflicted = {phase for phase, hosts in phase_hosts.items() if len(hosts) > 1}
+        ocx_jobs = [job for job in ocx_jobs if job[0]["phase_id"] not in conflicted]
+        for phase in phases:
+            if phase["phase_id"] in conflicted:
+                phase.update(usage={field: None for field in USAGE_FIELDS}, models=[], requests=None,
+                             usage_source=None, usage_complete=False, correlation_complete=False,
+                             accounting_complete=False, usage_reasons=["Conflicting host identities for phase"])
+        codex_ids = {phase["phase_id"] for phase in phases
+                     if phase_hosts.get(phase["phase_id"]) == {"codex"}
+                     or (phase["phase_id"] not in phase_hosts and phase.get("session_id") in host_sessions["codex"]
+                         and phase.get("session_id") not in host_sessions["claude"])}
+        ocx = mixed_host_join(project, phases, ocx_jobs, wall_start, wall_end, meta, tool_use_by_phase,
+                              workspace, local_requests, windows, sorted(host_sessions["claude"]),
+                              sorted(host_sessions["codex"]), codex_ids)
+    elif not ocx_jobs and not any((project / f"{session}.jsonl").is_file() for session in sessions):
+        ocx = codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase, workspace, local_requests, windows)
     else:
-        ocx = ocx_join(project, sessions, ocx_jobs, wall_start, wall_end)
+        ocx = ocx_join(project, sessions, ocx_jobs, wall_start, wall_end, local_requests, windows,
+                       strict_identity=meta.get("usage_schema_version") == 1)
+    for phase in llm_phases:
+        if phase.get("observation_end_at"):
+            phase["usage_complete"] = False
+            phase["accounting_complete"] = False
+            phase["usage_reasons"] = sorted(set(phase.get("usage_reasons", [])) | {"Phase is still open"})
+    if observations is None and not session_override:
+        warnings.extend(apply_saved_usage(run_dir, run_id, phases, ocx, wall_start, wall_end, local_requests, windows))
     for phase in llm_phases:
         if not phase.get("correlation_complete"):
             warnings.append(f"Usage unavailable or ambiguous: {phase['phase_id']}")
@@ -1162,6 +1872,12 @@ def analyze(run_dir, project, session_override=None, workspace=None):
     usage_complete = bool(llm_phases) and all(p["usage_complete"] for p in llm_phases)
     coverage = ocx["coverage"]
     coverage_reasons = [f"{coverage[k]['requests']} {k} requests" for k in ("in_run_outside_phases", "unknown_time", "ambiguous") if coverage[k]["requests"]]
+    known_phase_requests = sum(phase.get("requests") or 0 for phase in llm_phases)
+    if known_phase_requests > coverage.get("in_phase", {}).get("requests", 0):
+        coverage_reasons.append("Coverage snapshot omits retained phase requests")
+    orchestrator_requests = (ocx.get("orchestrator") or {}).get("requests") or 0
+    if orchestrator_requests > coverage.get("in_run_outside_phases", {}).get("requests", 0):
+        coverage_reasons.append("Coverage snapshot omits retained orchestrator requests")
     if not at(completion.get("at")):
         coverage_reasons.append("Run end unknown; only a bounded observation window is available")
     completeness = {

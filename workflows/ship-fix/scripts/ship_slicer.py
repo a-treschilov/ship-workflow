@@ -304,7 +304,10 @@ def execute(workflow, args):
             state.require(not state.guarded_exists(root / repo / "state-1.json", policies),
                           "Slicer setup cannot follow repository lifecycle state")
         if args.command == "slicer-proposal":
-            return record_boundary(workflow, args, root, contract, draft, hashes, policies)
+            try:
+                return record_boundary(workflow, args, root, contract, draft, hashes, policies)
+            finally:
+                state.capture_usage_locked(root, policies)
         path = local_file(state, args.decisions, root)
         decisions = json.loads(read(state, path, policies))
         schedules = schedules_for(state, decisions)

@@ -2252,10 +2252,11 @@ class LifecycleTests(unittest.TestCase):
         result = subprocess.run(
             ["python3", "-I", "-B", str(SCRIPT), "phase", "--contract", self.contract,
              "--repo", "api", "--phase-id", "cli-phase", "--phase", "review",
-             "--event", "phase-start", "--out", str(out)],
+             "--event", "phase-start", "--tool-use-id", "call-123", "--out", str(out)],
             capture_output=True, text=True, env=env)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual("cli-session", state.load(out)["session_id"])
+        self.assertEqual("call-123", state.load(out)["tool_use_id"])
 
     def test_phase_from_flags_end_without_start_rejected(self):
         out = self.run / "telemetry/no-start-end.json"

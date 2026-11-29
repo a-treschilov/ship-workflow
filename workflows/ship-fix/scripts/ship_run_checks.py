@@ -21,6 +21,7 @@ resources (for example a preflight check that exits non-zero when a scratch DB i
 immediately-before-run observations to the run. Existing outputs are never overwritten (write-once).
 """
 import argparse
+import fcntl
 import importlib.util
 import json
 import os
@@ -32,6 +33,17 @@ from pathlib import Path
 
 HELPER = Path(__file__).with_name("ship_state.py")
 DEFAULT_SCOPE = "Inputs used by the declared command."
+
+
+def record_gate_boundary(workflow, contract_path, out, **boundary):
+    run = Path(contract_path).resolve().parent
+    policies = workflow.state.contract_read_policy(contract_path)
+    workflow.state.guard_excluded_paths(run, policies, pinned=bool(policies))
+    with workflow.state.open_directory(run) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        result = workflow.phase_from_flags(contract_path, str(out), **boundary)
+        workflow.state.capture_usage_locked(run, policies)
+        return result
 
 
 def run(argv, **kwargs):
@@ -205,26 +217,25 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
     run_dir = Path(contract_path).resolve().parent
     start_path = run_dir / "telemetry" / f"{phase_id}-start.json"
     end_path = run_dir / "telemetry" / f"{phase_id}-end.json"
-    workflow.phase_from_flags(contract_path, str(start_path), phase_id=phase_id, phase="gates",
-                              event="phase-start", repo=repo, session_id=session_id, at=at)
+    record_gate_boundary(workflow, contract_path, start_path, phase_id=phase_id, phase="gates",
+                         event="phase-start", repo=repo, session_id=session_id, at=at)
     try:
         runnable = {cid for cid in selected if gate_results[cid]["status"] == "not-run"}
         results = run_group(contract_path, contract, repo, scope, out_dir, "required_gates", runnable, stop_on_fail,
                             progress=gate_results) if runnable else {}
     except (Exception, SystemExit):
         report_required(gate_results, stop_on_fail)
-        workflow.phase_from_flags(contract_path, str(end_path), phase_id=phase_id, phase="gates",
-                                  event="phase-end", repo=repo, status="blocked",
-                                  end_reason="unknown", session_id=session_id, gate_results=gate_results)
+        record_gate_boundary(workflow, contract_path, end_path, phase_id=phase_id, phase="gates",
+                             event="phase-end", repo=repo, status="blocked",
+                             end_reason="unknown", session_id=session_id, gate_results=gate_results)
         raise
     report_required(gate_results, stop_on_fail)
     selected_passed = all(gate_results[cid]["status"] == "passed" for cid in selected)
     statuses = {entry["status"] for entry in gate_results.values()}
     phase_status = "failed" if "failed" in statuses else "passed" if statuses == {"passed"} else "blocked"
-    workflow.phase_from_flags(contract_path, str(end_path), phase_id=phase_id, phase="gates",
-                              event="phase-end", repo=repo,
-                              status=phase_status, end_reason="done", session_id=session_id,
-                              gate_results=gate_results)
+    record_gate_boundary(workflow, contract_path, end_path, phase_id=phase_id, phase="gates",
+                         event="phase-end", repo=repo, status=phase_status, end_reason="done",
+                         session_id=session_id, gate_results=gate_results)
     count = sum(entry["status"] == "passed" for entry in gate_results.values())
     if wanted:
         print(f"gates: {count}/{len(selected)} selected checks passed", flush=True)

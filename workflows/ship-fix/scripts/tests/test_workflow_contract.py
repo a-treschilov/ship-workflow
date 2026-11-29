@@ -151,7 +151,7 @@ class InstructionContractTests(unittest.TestCase):
                 self.assertIn(required, command.replace("delivery\nacknowledgement", "delivery acknowledgement"))
         for required in ("old v2 contracts without policy", "does not mechanically prove host's continuation capability order",
                          "Failed, blocked", "interrupted", "start_sha256", "never fabricate an end",
-                         "CLI inputs", "No new dispatch wrapper or hook"):
+                         "CLI inputs", "SHIP_USAGE="):
             self.assertIn(required, self.protocol)
 
     def test_role_separation_and_scope_precedence(self):

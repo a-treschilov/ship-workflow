@@ -50,6 +50,7 @@ for relative in (".claude/settings.json", ".codex/hooks.json"):
                 for hook in entry.get("hooks", []):
                     command = hook.get("command", "") if isinstance(hook, dict) else ""
                     if any(name in command for name in ("codex_pre_tool_use.py", "claude_pre_tool_use.py",
+                                                        "codex_usage.py", "claude_usage.py",
                                                         "trusted-ship-helpers.py", "worktree-create.sh", "worktree-remove.sh")):
                         sys.exit(f"Unowned workflow hook remains in {path}; remove it before uninstalling")
         settings[relative] = current

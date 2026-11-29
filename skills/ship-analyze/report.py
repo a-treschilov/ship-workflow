@@ -133,16 +133,18 @@ def compact(report):
         lines.append(f"- Ограничение анализа: {cell(limitation)}")
 
     lines += ["", "## Фазы", "",
-              "| Фаза / repo / раунд | Статус | Actual model | Источник | Fresh in | Output | Cache read | Cache write | Envelope, с | Usage полон | Учёт фазы полон |",
-              "|---|---|---|---|---:|---:|---:|---:|---:|---|---|"]
+              "| Фаза / repo / раунд | Статус | Configured model | Actual model | Источник | Requests | Fresh in | Output | Cache read | Cache write | Envelope, с | Usage полон | Учёт фазы полон |",
+              "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
     phase_notes = []
     for phase in telemetry.get("phases", []):
         usage = phase.get("usage") or {}
         label = " / ".join(str(x) for x in (phase.get("phase"), phase.get("repo"), phase.get("round")) if x is not None)
         applicable = phase.get("phase") in {"implement", "review-fix", "gate-fix", "review", "checker", "slicer"}
         metric = lambda key: number(usage.get(key)) if applicable else "н/п"
-        values = [label, phase.get("status"), (", ".join(phase.get("models") or []) or "неизвестно") if applicable else "—",
-                  (phase.get("usage_source") or "неизвестно") if applicable else "не LLM-фаза", metric("input_tokens"),
+        values = [label, phase.get("status"), (phase.get("configured_model") or "неизвестно") if applicable else "—",
+                  (", ".join(phase.get("models") or []) or "неизвестно") if applicable else "—",
+                  (phase.get("usage_source") or "неизвестно") if applicable else "не LLM-фаза",
+                  number(phase.get("requests")) if applicable else "н/п", metric("input_tokens"),
                   metric("output_tokens"), metric("cache_read_input_tokens"), metric("cache_creation_input_tokens"),
                   number(phase.get("duration_seconds")),
                   flag(phase.get("usage_complete", phase.get("accounting_complete"))) if applicable else "н/п",
@@ -156,7 +158,33 @@ def compact(report):
         reasons = phase.get("usage_reasons") or []
         if reasons:
             phase_notes.append(f"- {cell(phase.get('phase_id'))}: " + "; ".join(cell(r) for r in reasons) + ".")
-        disagreement = (phase.get("ocx") or {}).get("vs_transcript") or {}
+        for key, reason in (phase.get("identity_reasons") or {}).items():
+            phase_notes.append(f"- {cell(phase.get('phase_id'))}: {cell(key)} — {cell(reason)}.")
+        if applicable and phase.get("configured_model_reason"):
+            phase_notes.append(f"- {cell(phase.get('phase_id'))}: {cell(phase['configured_model_reason'])}.")
+        for field, subtotal in (phase.get("known_subtotals") or {}).items():
+            if isinstance(subtotal, dict) and subtotal.get("known_requests", 0) < subtotal.get("observed_requests", 0):
+                phase_notes.append(f"- {cell(phase.get('phase_id'))}: {cell(field)} — известная сумма "
+                                   f"{number(subtotal.get('tokens'))} в {number(subtotal.get('known_requests'))} из "
+                                   f"{number(subtotal.get('observed_requests'))} запросов.")
+        for part in phase.get("model_breakdown") or []:
+            amounts = part.get("usage") or {}
+            phase_notes.append(f"- {cell(phase.get('phase_id'))} / {cell(part.get('model'))}: "
+                               f"requests={number(part.get('requests'))}, fresh input={number(amounts.get('input_tokens'))}, "
+                               f"cache read={number(amounts.get('cache_read_input_tokens'))}, "
+                               f"cache write={number(amounts.get('cache_creation_input_tokens'))}, "
+                               f"output={number(amounts.get('output_tokens'))}.")
+        if phase.get("usage_disagreement"):
+            phase_notes.append(f"- {cell(phase.get('phase_id'))}: сохранённые данные расходятся с локальным журналом: "
+                               f"{cell(phase['usage_disagreement'])}.")
+        comparisons = [*(phase.get("source_comparisons") or []), phase.get("source_comparison") or {},
+                       (phase.get("ocx") or {}).get("vs_transcript") or {}]
+        for comparison in comparisons:
+            if comparison.get("disagreements"):
+                note = f"- {cell(phase.get('phase_id'))}: расхождение источников {cell(comparison['disagreements'])}."
+                if note not in phase_notes:
+                    phase_notes.append(note)
+        disagreement = next((item for item in comparisons if item.get("output_tokens_equal") is False), {})
         if disagreement.get("output_tokens_equal") is False:
             phase_notes.append(f"- {cell(phase.get('phase_id'))}: output transcript={number(disagreement.get('transcript_output_tokens'))}, "
                                f"канонический output={number(usage.get('output_tokens'))}; источники расходятся.")
@@ -189,11 +217,38 @@ def compact(report):
         if isinstance(bucket, dict):
             lines.append(f"- Coverage / {cell(name)}: {number(bucket.get('requests'))} requests.")
     orchestrator = ocx.get("orchestrator")
+    if ocx.get("orchestrator_disagreement"):
+        lines.append(f"- Расхождение данных оркестратора: {cell(ocx['orchestrator_disagreement'])}.")
     if isinstance(orchestrator, dict):
         lines.append(f"- Оркестратор в окне запуска: {number(orchestrator.get('requests'))} requests; "
+                     f"модели={cell(', '.join(orchestrator.get('models') or []))}; "
+                     f"источник={cell(orchestrator.get('usage_source') or ocx.get('join') or 'неизвестно')}; "
+                     f"fresh input={number(orchestrator.get('fresh_input_tokens', orchestrator.get('input_tokens')))}, "
+                     f"cache read={number(orchestrator.get('cache_read_input_tokens'))}, "
+                     f"cache write={number(orchestrator.get('cache_creation_input_tokens'))}, "
+                     f"output={number(orchestrator.get('output_tokens'))}; "
                      f"полнота usage={flag(orchestrator.get('complete'))}; отдельно от agent phases.")
+        if orchestrator.get("requests") is None and type(orchestrator.get("known_requests")) is int:
+            lines.append(f"  - Известно запросов: {number(orchestrator['known_requests'])}; общий счётчик неполный.")
+        if (orchestrator.get("source_comparison") or {}).get("disagreements"):
+            lines.append(f"  - Расхождение источников: {cell(orchestrator['source_comparison']['disagreements'])}.")
+        for comparison in orchestrator.get("source_comparisons") or []:
+            note = f"  - Расхождение источников: {cell(comparison.get('disagreements'))}."
+            if note not in lines:
+                lines.append(note)
         for reason in orchestrator.get("reasons", []):
             lines.append(f"  - {cell(reason)}")
+        for field, subtotal in (orchestrator.get("known_subtotals") or {}).items():
+            if isinstance(subtotal, dict) and subtotal.get("known_requests", 0) < subtotal.get("observed_requests", 0):
+                lines.append(f"  - {cell(field)}: известная сумма {number(subtotal.get('tokens'))} в "
+                             f"{number(subtotal.get('known_requests'))} из {number(subtotal.get('observed_requests'))} запросов.")
+        for part in orchestrator.get("model_breakdown") or []:
+            amounts = part.get("usage") or {}
+            lines.append(f"  - {cell(part.get('model'))}: requests={number(part.get('requests'))}, "
+                         f"fresh input={number(amounts.get('input_tokens'))}, "
+                         f"cache read={number(amounts.get('cache_read_input_tokens'))}, "
+                         f"cache write={number(amounts.get('cache_creation_input_tokens'))}, "
+                         f"output={number(amounts.get('output_tokens'))}.")
     other = ocx.get("other_sessions_in_window", {})
     if other:
         lines.append(f"- Другие доказанные сессии: {number(sum(item.get('requests', 0) for item in other.values()))} requests; исключены из учёта запуска.")

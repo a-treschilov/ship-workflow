@@ -145,6 +145,8 @@ unrelated pre-existing improvements do not expand the writable scope. See the
 Run `./ship-view` from an installed project's root. It opens a local browser with repository progress, remaining
 steps, phase durations, available model and token usage, and searchable run artifacts. JSON opens on request.
 The token table shows recorded agent phases and orchestrator usage within the observation window, with model, request and cache counters and completeness.
+New runs retain normalized request measurements in `usage.json` as lifecycle events are recorded. The report
+can use those measurements after local host logs rotate, and shows available sources and accounting gaps.
 Use `--no-open` to print the URL without opening a browser, or `--port`
 to select a port. Stop the server with Ctrl+C. If the default port is busy, a free port is selected.
 

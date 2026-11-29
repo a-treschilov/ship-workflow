@@ -19,9 +19,12 @@ for event, entries in template.get("hooks", {}).items():
     for entry in entries:
         commands = [h.get("command", "") for item in current if isinstance(item, dict)
                     for h in item.get("hooks", []) if isinstance(h, dict)]
-        known_claude = (host == "claude" and event == "PreToolUse" and any(
+        incoming = [hook.get("command", "") for hook in entry.get("hooks", []) if isinstance(hook, dict)]
+        known_claude = (host == "claude" and event == "PreToolUse"
+                        and any("claude_pre_tool_use.py" in command for command in incoming) and any(
             "/.claude/hooks/trusted-ship-helpers.py" in c or "/.claude/hooks/claude_pre_tool_use.py" in c for c in commands))
-        known_codex = host == "codex" and any(".agents/workflows/ship-fix/hooks/codex_pre_tool_use.py" in c for c in commands)
+        known_codex = (host == "codex" and any("codex_pre_tool_use.py" in command for command in incoming)
+                       and any(".agents/workflows/ship-fix/hooks/codex_pre_tool_use.py" in c for c in commands))
         if entry in current or known_claude or known_codex:
             continue
         current.append(entry)

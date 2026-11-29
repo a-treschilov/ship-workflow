@@ -4,6 +4,8 @@ An installed project includes `./ship-view`, a read-only local browser for ship/
 project root; it opens the browser automatically and prints its loopback URL. `--no-open` suppresses browser
 launch and `--port PORT` selects a port. Ctrl+C stops the server. The installer refuses to overwrite an
 unowned launcher; uninstall removes the launcher only when its content matches the installed version.
+For the selected hosts, installation merges the workflow's usage hooks into the host settings. The hooks
+record identifiers for marked ship/fix phases and capture available measurements at agent boundaries.
 
 The package installs as a pinned snapshot. There is no package manager, workspace link, or runtime dependency
 on the source repository.

@@ -65,6 +65,92 @@ class RunSetupTests(unittest.TestCase):
             self.assertNotEqual(0, result.returncode)
             self.assertFalse((root / 'other-run').exists())
 
+    def test_session_entry_records_known_and_unknown_identifiers(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
+            root = Path(directory)
+            run = root / 'plans/.fix-runs/new-run'
+            init = ['python3', '-I', '-B', str(SCRIPT), 'init-run', '--run-dir', str(run),
+                    '--workflow', 'fix', '--repo', 'api', '--description', 'Repair a problem', '--session-id', '']
+            subprocess.run(init, cwd=root, check=True, capture_output=True)
+            command = ['python3', '-I', '-B', str(SCRIPT), 'usage-session', '--run-dir', str(run),
+                       '--event', 'enter', '--host', 'claude', '--session-id', 'session-2']
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            session = json.loads(result.stdout)
+            self.assertEqual('session-2', session['session_id'])
+            artifact = json.loads((run / 'usage.json').read_text())
+            self.assertIn(session, artifact['observations'].values())
+            command[-1] = ''
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual('Host session ID unavailable', json.loads(result.stdout)['reason'])
+
+    def test_dispatch_records_returned_identity_against_existing_start(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
+            root = Path(directory)
+            run = root / 'plans/.fix-runs/new-run'
+            init = ['python3', '-I', '-B', str(SCRIPT), 'init-run', '--run-dir', str(run),
+                    '--workflow', 'fix', '--repo', 'api', '--description', 'Repair', '--session-id', '']
+            subprocess.run(init, cwd=root, check=True, capture_output=True)
+            (run / 'telemetry').mkdir()
+            (run / 'telemetry/review-start.json').write_text(json.dumps({
+                'schema_version': 2, 'run_id': 'new-run', 'phase_id': 'review', 'event': 'phase-start',
+                'workflow': 'fix', 'phase': 'review', 'repo': 'api', 'session_id': 'session-1',
+                'at': '2026-11-29T00:00:00Z'}))
+            command = ['python3', '-I', '-B', str(SCRIPT), 'usage-dispatch', '--run-dir', str(run),
+                       '--phase-id', 'review', '--agent-id', 'agent-1', '--session-id', 'session-1', '--host', 'codex']
+            env = dict(os.environ, SHIP_ANALYZE_TRANSCRIPTS=str(root / 'no-logs'),
+                       SHIP_ANALYZE_CODEX_TRANSCRIPTS=str(root / 'no-logs'))
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            binding = json.loads(result.stdout)
+            self.assertEqual('agent-1', binding['agent_id'])
+            self.assertIn('tool_use_id', binding['missing'])
+            stored = json.loads((run / 'usage.json').read_text())
+            self.assertIn(binding, stored['observations'].values())
+            command[command.index('session-1')] = 'wrong-session'
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn('conflicts', result.stderr)
+
+    def test_usage_session_honors_bootstrap_read_exclusions(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
+            root = Path(directory).resolve()
+            run = root / 'plans/.fix-runs/new-run'
+            init = ['python3', '-I', '-B', str(SCRIPT), 'init-run', '--run-dir', str(run),
+                    '--workflow', 'fix', '--repo', 'api', '--description', 'Repair', '--session-id', '']
+            subprocess.run(init, cwd=root, check=True, capture_output=True)
+            policy = json.dumps({'repo_paths': {'api': str(root)}, 'read_excludes': {'api': ['plans/.fix-runs']}})
+            command = ['python3', '-I', '-B', str(SCRIPT), 'usage-session', '--run-dir', str(run),
+                       '--event', 'enter', '--host', 'codex', '--read-policy', policy]
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn('read_excludes', result.stderr)
+            self.assertFalse((run / 'usage.json').exists())
+
+    def test_precontract_slicer_requires_exact_bootstrap_policy(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
+            root = Path(directory).resolve()
+            run = root / 'plans/.fix-runs/new-run'
+            init = ['python3', '-I', '-B', str(SCRIPT), 'init-run', '--run-dir', str(run),
+                    '--workflow', 'fix', '--repo', 'api', '--description', 'Repair', '--session-id', '']
+            subprocess.run(init, cwd=root, check=True, capture_output=True)
+            draft = {'slicer_draft': True, 'repo_paths': {'api': str(root)}, 'read_excludes': {'api': ['private']}}
+            (run / 'slicer-draft.json').write_text(json.dumps(draft))
+            command = ['python3', '-I', '-B', str(SCRIPT), 'usage-session', '--run-dir', str(run),
+                       '--event', 'enter', '--host', 'codex']
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn('require the slicer read policy', result.stderr)
+            result = subprocess.run([*command, '--read-policy', '{}'], cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn('differs from the draft', result.stderr)
+            policy = json.dumps({'repo_paths': draft['repo_paths'], 'read_excludes': draft['read_excludes']})
+            env = dict(os.environ, SHIP_ANALYZE_TRANSCRIPTS=str(root / 'no-logs'),
+                       SHIP_ANALYZE_CODEX_TRANSCRIPTS=str(root / 'no-logs'))
+            result = subprocess.run([*command, '--read-policy', policy], cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -18,7 +18,7 @@ Exact run names take precedence; other run prefixes must identify exactly one ru
 Set `SHIP_ANALYZE_TRANSCRIPTS` to a directory of compatible session transcripts when they are stored outside
 the default Claude Code project directory; transcript accounting is optional when only run artifacts exist.
 --run accepts run-ID prefix/latest; --workflow ship/fix selects namespace; --session overrides transcript
-session for analysis only; --no-cost skips legacy CCR query.
+session for analysis only and limits v2 accounting to that session's local logs; --no-cost skips legacy CCR query.
 `--format compact` renders one human-readable phase table and diagnostics; default output and `--json`
 remain detailed JSON. Do not truncate JSON with head: parse the fields needed, or use compact output.
 Strictly read-only; sqlite uses immutable mode. Do not open raw transcripts directly in the model context;
@@ -26,11 +26,19 @@ the script streams them and emits compact metrics. Do not rewrite history to imp
 
 ## v2 runs
 
+New runs carry `usage.json` observations. The analyzer merges retained requests with provably attributable
+local requests, marks source disagreements and displays known subtotals when fields are partial. Saved phase
+and orchestrator measurements remain available after log rotation. The configured role model is recorded
+separately from request-observed models. Completeness requires a snapshot covering the retained request set.
+When a source was unavailable or excluded during capture, include its reason in the report.
+When a run continues on another host, host-bound phases and sessions use their respective sources before
+the request-level results are combined.
+
 Contract and append-only telemetry identify exact run, repo, phase, agent instance and start/end boundaries.
 Phases include slicer proposals, setup validation, resumed review-fix/gate-fix, gates and checkpoint waits. Setup success only
 validates run metadata and contract; it does not prove preflight or project checks passed. Script joins actual agent transcripts
 by agent_id/tool_use_id, deduplicates request/message chunks/replays and reads usage per phase, not cumulative
-agent totals. Actual model is per phase/instance; mixed phases expose a models list and per-model breakdown when every request has a known model and complete counters. Missing metrics are
+agent totals. Actual model is per phase/instance; mixed phases expose a models list and per-model breakdown for attributable requests, including partial counters. Missing metrics are
 null, not zero. Reports without reliable correlation/completion are partial, not free work.
 When a run has `setup-replacement.json`, identify it as a replaced setup and retain its recorded telemetry.
 Use the successor's digest and completion certificate to inspect the replacement chain and inherited budgets.
@@ -63,9 +71,9 @@ codex token join: for Codex-hosted runs, `telemetry.ocx` uses the "codex thread/
 `SHIP_ANALYZE_CODEX_TRANSCRIPTS`, a colon-separated list of flat directories). Every non-subagent rollout with `cwd == workspace` in the run window is a root candidate. Declared
 session ids from run.json `session_id`/`session_ids` plus every non-empty phase `session_id` identify
 declared roots; those seed orchestrator aggregation but never restrict phase search. A phase with a
-`session_id` binds to the root whose `thread_id`/`session_id` equals it; when no root matches, it falls
-back to all roots with a note, and multiple matches stay ambiguous. A phase without a `session_id` binds
-by a unique `agent_id == agent_path` plus `parent_thread_id` across all roots; multiple matches stay
+`session_id` binds to the root whose `thread_id`/`session_id` equals it. New persisted-usage runs leave
+the phase uncorrelated when that root is missing; historical runs fall back to all roots with a note. Multiple matches stay ambiguous. A phase without a `session_id` binds
+by a unique `agent_id == agent_path` or exact child thread ID plus `parent_thread_id` across all roots; multiple matches stay
 null/ambiguous (never chosen by time), and the `tool_use_id` fallback also searches all roots. The
 orchestrator aggregates usage over every root participating in the run (declared roots plus roots with a
 bound phase), exposing a per-root `roots` list; tokens and requests are summed, models are unioned, and
@@ -77,13 +85,13 @@ cumulative starts a new segment. A legacy/fork thread (history_mode=legacy or fo
 parent's history, so its fork baseline is the parent's cumulative total at the child's session_meta time;
 replayed requests at or below that baseline are excluded from both usage and coverage, and the per-request
 total is cross-checked against the cumulative delta (a mismatch sets `usage_complete=false`). Fresh input =
-max(0, input_tokens - cached_input_tokens), cache read = cached_input_tokens, cache write =
+input_tokens - cached_input_tokens when the counters are consistent, cache read = cached_input_tokens, cache write =
 cache_write_input_tokens, output = output_tokens; missing/invalid fields are null, not zero. Actual models
 come from the last turn_context at or before each real request, so inherited turn contexts do not create a
 false multi-model phase. Phase usage sums the real requests inside `[start_at, end_at]`; a thread serving
 several phases assigns each request to at most one, overlapping windows are ambiguous, and a phase with no
 request stays incomplete with a reason. Orchestrator and coverage are window-scoped over real (post-baseline)
-requests. Coverage first establishes run identity and keeps other sessions and ambiguous requests separate. For unfinished runs, the observation ends at the latest recorded phase or repository state event. Tokens only, no USD.
+requests. Coverage first establishes run identity and keeps other sessions and ambiguous requests separate. For unfinished runs, the observation ends at the latest recorded phase, session boundary, repository state or bounded open-phase capture. Tokens only, no USD.
 
 Event validity, correlation, usage completeness, request coverage and artifact integrity are independent.
 Read their reasons, not just a single success flag. Current seal validity qualifies certification;

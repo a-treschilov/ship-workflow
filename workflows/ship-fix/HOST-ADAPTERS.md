@@ -34,6 +34,10 @@ independent review, user decisions, telemetry or evidence to make the run appear
 
 ## Claude Code
 
+- For `usage-session`, use `--host claude` and pass `--session-id` only when the actual main session ID is available.
+- The `PreToolUse` and `PostToolUse` usage hooks read the protocol marker from the agent prompt and record the host's `tool_use_id`, `session_id` and returned `agentId` when provided. `SubagentStop` can correlate a pending call through the agent metadata's `toolUseId`.
+- `SubagentStop` captures a matching identified open agent phase. A hard interruption can occur before the host reports the dispatch identity or flushes its transcript, leaving a bounded partial observation.
+
 - Custom agent role names map to `.claude/agents/<role>.md`.
 - Generated `model` frontmatter uses `inherit` by default, or the Claude alias cached by `ocx_models.py` for a pinned role assignment
   in `.agents/agent-models.yaml`, including `[1m]` when OCX advertises it.
@@ -49,6 +53,10 @@ independent review, user decisions, telemetry or evidence to make the run appear
   old session is closed by the user (no programmatic check).
 
 ## Codex
+
+- For `usage-session`, use `--host codex`; the helper reads `CODEX_SESSION_ID` or `CODEX_THREAD_ID` when available.
+- The `PreToolUse` and `PostToolUse` usage hooks read the protocol marker from the agent message and record the host's call, session and returned agent or task identifier when provided.
+- `SubagentStop` captures matching open phases. `Interrupt` also records a boundary for an active orchestrator session. Codex limits the interrupt hook runtime, so an interrupted capture can leave the last published measurement as the newest one. Rollout cache-write counters or model contexts can be absent.
 
 - Custom agent role names map to `.codex/agents/<role>.toml`.
 - Generated role files omit the `model` field for `inherit`; pinned assignments use the canonical ID in that field.

@@ -43,6 +43,8 @@ legacy descriptions. Resolve ambiguous matches with the user and continue an exi
 Give each repo a stable `budget_work_items` identifier in the contract and reuse it for related ship/fix runs;
 follow the protocol for continuity and multi-history recovery before dispatch or completion.
 Create exclusive RUN_DIR and valid run.json with the protocol's `init-run` helper, then write the v2 contract.
+For runs marked `usage_schema_version: 1`, record each orchestrator session on entry and before a normal stop with the protocol's `usage-session` helper.
+On `--resume-run`, record the continuing session before the next phase when the run has that marker.
 New contracts explicitly include `telemetry_policy: {"repair_phase_required": true}` and `"author_rotation": "capsule"` (`--no-rotation` writes `"resume"`).
 There is no plan_path or archival. Extract a small acceptance brief, not a large plan:
 - original scenario and observable expected behavior;
@@ -79,6 +81,8 @@ assignments, command substitution, heredoc, pipeline, redirection, shell chainin
 Require completion matrix.
 
 Dispatch implementer and fresh reviewer through the host adapter's agent capability with explicit inputs and acceptance criteria. Record the returned agent ID and correlation metadata. Platform configuration selects each model. Do not request worktree isolation: agents must share the source for repair and review.
+Include the protocol's `SHIP_USAGE` marker with the actual run directory and phase ID in every dispatch and continuation message.
+If a nonblocking dispatch returns an agent ID before the hook records it, use `usage-dispatch` as specified in the protocol.
 Stop/report exact spawn error, never substitute a model or launch a nested agent runner. Save the original instance
 ID as original_agent_id. For repo review-fix use review-fix-next below. For other repairs follow protocol "Author rotation". Prepare TASK_PATH with `init-task` and seal the returned capsule with the actual agent ID.
 Wrap all phases/resumes/checkpoints with protocol telemetry; actual IDs only, unknown usage is unknown.

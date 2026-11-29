@@ -119,6 +119,18 @@ def write_once(path, value, *, pinned=False):
     publish_once(path, lambda handle: handle.write(payload), pinned=pinned)
 
 
+def capture_usage_locked(root, policies=()):
+    """Collect usage after a lifecycle write while the caller holds the run lock."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ship_usage_capture", Path(__file__).with_name("ship_usage_capture.py"))
+    capture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(capture)
+    try:
+        capture.capture_locked(root, policies)
+    except Exception as error:
+        print(f"Usage capture failed: {error}", file=sys.stderr)
+
+
 def init_run(run_dir, workflow, repos, description, plan_path, session_id):
     root = Path(run_dir).resolve()
     relative_path(root.name)
@@ -133,7 +145,7 @@ def init_run(run_dir, workflow, repos, description, plan_path, session_id):
             "Ship needs an existing absolute plan path")
     record = {"schema_version": 2, "workflow": workflow, "run_id": root.name,
               "session_id": session_id or "", "started_at": datetime.now(timezone.utc).isoformat(),
-              "repos": repos, "description": description}
+              "repos": repos, "description": description, "usage_schema_version": 1}
     if plan_path:
         record["plan_path"] = plan_path
     payload = (json.dumps(record, indent=2, ensure_ascii=True) + "\n").encode()
@@ -1641,6 +1653,20 @@ def main():
     sub.add_argument("--description", required=True)
     sub.add_argument("--plan-path")
     sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or "")
+    sub = commands.add_parser("usage-session")
+    sub.add_argument("--run-dir", required=True)
+    sub.add_argument("--event", required=True, choices=("enter", "leave"))
+    sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or "")
+    sub.add_argument("--host", choices=("claude", "codex", "unknown"), default="unknown")
+    sub.add_argument("--read-policy")
+    sub = commands.add_parser("usage-dispatch")
+    sub.add_argument("--run-dir", required=True)
+    sub.add_argument("--phase-id", required=True)
+    sub.add_argument("--agent-id", required=True)
+    sub.add_argument("--tool-use-id")
+    sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or "")
+    sub.add_argument("--host", choices=("claude", "codex", "unknown"), default="unknown")
+    sub.add_argument("--read-policy")
     sub = commands.add_parser("validate-run")
     sub.add_argument("--contract", required=True)
     sub.add_argument("--attempt-id", required=True)
@@ -1762,6 +1788,7 @@ def main():
     sub.add_argument("--end-reason")
     sub.add_argument("--agent-id")
     sub.add_argument("--round", type=int)
+    sub.add_argument("--tool-use-id")
     sub.add_argument("--attempt", type=int)
     sub.add_argument("--session-id")
     sub.add_argument("--at")
@@ -1810,7 +1837,11 @@ def main():
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            return dispatch(args)
+            try:
+                return dispatch(args)
+            finally:
+                if args.command in {"validate-run", "phase", "transition", "complete"}:
+                    capture_usage_locked(root, policies)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
@@ -1905,6 +1936,74 @@ def dispatch(args):
         return
     if args.command == "init-run":
         print(json.dumps(init_run(args.run_dir, args.workflow, args.repo, args.description, args.plan_path, args.session_id)))
+        return
+    if args.command in {"usage-session", "usage-dispatch"}:
+        import importlib.util
+        root = Path(args.run_dir).absolute()
+        require(not root.is_symlink() and root.parent.resolve() in {(Path.cwd() / "plans/.ship-runs").resolve(),
+                                (Path.cwd() / "plans/.fix-runs").resolve()}, "Invalid usage run directory")
+        root = root.resolve()
+        relative_path(root.name)
+        require(not args.session_id or re.fullmatch(r"[A-Za-z0-9_-]+", args.session_id), "Invalid session ID")
+        bootstrap = read_policy_input(json.loads(args.read_policy)) if args.read_policy else ()
+        guard_excluded_paths(root, bootstrap, scope=True, pinned=bool(bootstrap))
+        guard_excluded_paths(root / "contract.json", bootstrap, pinned=bool(bootstrap))
+        draft_path = root / "slicer-draft.json"
+        guard_excluded_paths(draft_path, bootstrap, pinned=bool(bootstrap))
+        if draft_path.is_file() and not (root / "contract.json").exists():
+            require(args.read_policy is not None, "Pre-contract usage commands require the slicer read policy")
+            with capture_open(draft_path) as handle:
+                draft = json.load(handle)
+            require(isinstance(draft, dict) and draft.get("slicer_draft") is True, "Invalid slicer draft")
+            require(bootstrap == read_policy_input(draft), "Slicer read policy differs from the draft")
+        with open_directory(root) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            metadata_path = guard_excluded_paths(root / "run.json", bootstrap, pinned=bool(bootstrap))
+            with capture_open(metadata_path) as handle:
+                meta = json.load(handle)
+            require(isinstance(meta, dict) and meta.get("usage_schema_version") == 1 and meta.get("run_id") == root.name,
+                    "Run does not support persisted usage")
+            policies = (*bootstrap, *contract_read_policy(root / "contract.json"))
+            guard_excluded_paths(root, policies, pinned=bool(policies))
+            guard_excluded_paths(root / "usage.json", policies, pinned=bool(policies))
+            guard_excluded_paths(root / "setup-replacement.json", policies, pinned=bool(policies))
+            spec = importlib.util.spec_from_file_location("ship_usage_store", Path(__file__).with_name("ship_usage_store.py"))
+            usage_store = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(usage_store)
+            if args.command == "usage-session":
+                record = {"kind": "session", "event": args.event, "host": args.host,
+                          "session_id": args.session_id or None, "at": datetime.now(timezone.utc).isoformat(),
+                          "reason": None if args.session_id else "Host session ID unavailable",
+                          "host_reason": "Host not identified" if args.host == "unknown" else None}
+            else:
+                require(re.fullmatch(r"[A-Za-z0-9_.-]+", args.phase_id) and args.phase_id not in {".", ".."},
+                        "Invalid phase ID")
+                text(args.agent_id, "agent_id")
+                if args.tool_use_id is not None:
+                    text(args.tool_use_id, "tool_use_id")
+                start_path = guard_excluded_paths(root / "telemetry" / (args.phase_id + "-start.json"),
+                                                  policies, pinned=True)
+                with capture_open(start_path) as handle:
+                    start = json.load(handle)
+                require(isinstance(start, dict) and start.get("event") == "phase-start" and start.get("run_id") == root.name
+                        and start.get("phase_id") == args.phase_id, "Invalid phase start")
+                require(not start.get("session_id") or not args.session_id or start["session_id"] == args.session_id,
+                        "Session ID conflicts with phase start")
+                session = args.session_id or start.get("session_id") or None
+                role = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer",
+                        "review": "reviewer", "checker": "plan-checker", "slicer": "slicer"}.get(start.get("phase"))
+                configured_model = usage_store.configured_model(root.parents[2], Path(__file__).resolve().parent,
+                                                                guard_excluded_paths, capture_open, policies, role, args.host)
+                record = {"kind": "phase_binding", "host": args.host, "phase_id": args.phase_id,
+                          "session_id": session, "agent_id": args.agent_id, "tool_use_id": args.tool_use_id,
+                          "role": role, "configured_model": configured_model,
+                          "missing": {key: "Host did not provide this identifier" for key, value in
+                                      (("session_id", session), ("tool_use_id", args.tool_use_id)) if not value}}
+                if configured_model is None:
+                    record["missing"]["configured_model"] = "Role or configured model unavailable at dispatch"
+            usage_store.merge_locked(root, meta["run_id"], [record])
+            capture_usage_locked(root, policies)
+            print(json.dumps(record))
         return
     if args.command in {"validate-run", "slicer-proposal", "seal-slicer-contract"}:
         import importlib.util
@@ -2083,7 +2182,8 @@ def dispatch(args):
                     session_id=args.session_id, at=args.at, action=args.action,
                     previous_state_path=args.previous_state_path,
                     previous_state_sha256=args.previous_state_sha256,
-                    checkpoint_path=args.checkpoint_path, capsule_path=args.capsule_path, slice_id=args.slice_id)
+                    checkpoint_path=args.checkpoint_path, capsule_path=args.capsule_path, slice_id=args.slice_id,
+                    tool_use_id=args.tool_use_id)
         elif args.command == "digest":
             result = (workflow.digest_all_repos(args.contract, args.verbose) if args.all_repos
                       else workflow.digest(args.contract, args.repo, args.verbose))

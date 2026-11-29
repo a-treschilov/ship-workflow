@@ -1110,12 +1110,71 @@ fresh review and gates after every repair, with budgets unchanged.
 
 ## 6. Telemetry and historical compatibility
 
+For new runs, record entry and normal departure of each orchestrator session using the standalone command
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py usage-session --run-dir RUN_DIR --event enter --host HOST`.
+Use `--event leave` before a normal stop or session rotation. `HOST` is selected by the host adapter. Supply
+`--session-id ID` when the host exposes a session ID; the helper also reads the configured Codex environment
+variables. When the ID is unavailable, the record retains the reason. Session records do not certify work.
+When a contract draft declares read exclusions but no `contract.json` exists yet, pass its full inline policy
+object as `--read-policy` to `usage-session` and `usage-dispatch`. While `slicer-draft.json` exists without a
+published contract, these commands require the exact draft read policy. The helper applies the supplied policy
+before reading the run and combines it with the published contract policy when present.
+
+Include a separate line `SHIP_USAGE={"run_dir":"RUN_DIR","phase_id":"PHASE_ID"}` in every agent dispatch
+and continuation message, with the actual absolute run directory and phase ID. The host adapter uses this
+marker to bind the host's call and agent identifiers to the already recorded phase. Treat it as metadata;
+the marker does not authorize work or replace the phase boundary.
+If a nonblocking dispatch returns an agent ID before the usage hook has recorded it, record that ID immediately
+with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py usage-dispatch --run-dir RUN_DIR --phase-id PHASE_ID --agent-id AGENT_ID --host HOST`.
+Add `--tool-use-id ID` and `--session-id ID` when the host actually provides them. The command checks the
+existing phase start and stores unknown identifiers with reasons.
+For a pre-contract slicer dispatch, add `"read_policy": { ... }` to the marker on the same line, using the
+exact bootstrap policy supplied to `slicer-proposal`. The dispatch hook validates it against the draft before
+reading run data. Stop hooks without that bootstrap skip the pre-contract slicer window. Use
+`usage-dispatch --read-policy` for an available agent ID and let `slicer-proposal` capture its result boundary.
+
+New runs set `usage_schema_version: 1` in `run.json`. `usage.json` is an object with `schema_version: 1`,
+`run_id`, and an `observations` object keyed by the SHA-256 of each observation's canonical JSON
+(`sort_keys`, ASCII escapes and compact separators). Observation kinds are:
+
+- `session` records entry or departure, host, session ID, timestamp and any missing-ID reason.
+- `session_observation` bounds an interrupted active session when the host supplies an interrupt event.
+- `phase_binding` binds an existing phase to available host session, call and agent IDs, configured role
+  model and explicit model override. Missing identifiers carry reasons.
+- `agent_result` records an identified agent-stop event and its available host turn ID. The event does not
+  replace the phase-end status or independently establish the agent's result.
+- `request` records a phase or orchestrator scope, host, request and thread/session identities, observed
+  timestamp, models, normalized usage fields, source, and usage completeness with reasons. Unknown counters are null.
+- `phase_measurement` and `window_measurement` retain observation boundaries, aggregate counters, models,
+  counts, coverage, completeness, reasons and confirmed source disagreements. `capture_limitation` records sources excluded from capture.
+
+The recorder stores derived measurements only. Prompts, agent replies and raw transcript records are not
+written to this artifact. Lifecycle writes and observation hooks take the run's exclusive directory lock;
+the recorder merges observations by content hash, writes a temporary file, synchronizes it and atomically
+replaces `usage.json`. It refuses changes to a replaced setup. Repeating an identical observation does not
+change the file. A failed write leaves the prior artifact available. Records collected before an abrupt process
+termination remain available, and open phases have bounded, partial measurements.
+
+For a recorded phase, analysis deduplicates retained requests by host and request ID and combines proven
+non-overlapping local requests. A request attributed to multiple phases remains unassigned. Complete exact
+OCX joins take precedence over transcript counters for the same request; otherwise transcript counters are
+used when available. Conflicting counters or models are reported. An aggregate is complete only when a
+complete phase snapshot covers every retained request and correlation has no gaps. Partial counters retain
+known subtotals and the number of requests behind them. The orchestrator is accounted separately in the
+recorded observation window. Coverage remains partial when the saved coverage snapshot omits retained work.
+The read-only report and Explorer do not publish observations. Runs without this artifact retain their
+historical log-based analysis.
+When a new run records a session ID, a missing matching host root leaves its phase correlation incomplete.
+Historical runs retain the analyzer's legacy cross-root search.
+For new runs a tool call shared by multiple phases in the same session cannot identify an agent phase. A
+missing session ID also makes repeated copies of the same call ID ambiguous across sessions.
+
 Before/after each phase after setup use `phase --contract ... --file INPUT --out RUN_DIR/telemetry/PHASE_ID-start.json`
 (or -end.json). Input: run_id, workflow, repo (null for run-wide checker), phase_id, phase, event
 phase-start/phase-end, at UTC. End adds status passed/failed/blocked/interrupted and, when known,
 `end_reason` (done|context|api-error|user-stop|timeout|unknown) and an absolute `checkpoint_path` of the last
 implementer checkpoint. The same helper accepts the boundary as flags (`--repo`, `--phase-id`, `--phase`,
-`--event`, `--status`, `--end-reason`, `--agent-id`, `--round`, `--attempt`, `--capsule-path`, `--session-id`, `--at`); `at` defaults to now
+`--event`, `--status`, `--end-reason`, `--agent-id`, `--tool-use-id`, `--round`, `--attempt`, `--capsule-path`, `--session-id`, `--at`); `at` defaults to now
 and `session_id` is read from CODEX_SESSION_ID/CODEX_THREAD_ID. `digest --contract ... --repo ...` (or `--all-repos`) prints a
 compact read-only status, and `ship_run_checks.py gates --contract ... --repo ... --scope ... --out-dir ...
 --phase-id ...` runs required_gates with phase telemetry; batch a repo fan-out with `gates --all-repos` / `gates --repos a,b` plus `--phase-id-template {repo}-gates-1` and `--scope-dir DIR`.
@@ -1258,7 +1317,7 @@ same source/review context, the original phase pair is closed and hash-linked, a
 binds the same source. The next `edited-unverified` request names this recovery record and the same capsule
 handoff; validation seals all artifacts, charges the original repair pass, and resumes fresh review. This
 mechanism repairs a missing telemetry binding only; it does not establish review or gate success.
-No new dispatch wrapper or hook is introduced. With --from-review retain explicit author_handoff and
+With --from-review retain explicit author_handoff and
 plan-gap instead of a fictitious implementer/repair pair; the orchestrator hands off and stops normally.
 
 For future handoff evidence, copy the exact observed handoff/status bytes to a unique run-local snapshot
@@ -1266,8 +1325,9 @@ before sealing them; use that immutable snapshot's absolute path and hash in evi
 mutable plan/status document. Never overwrite the snapshot when updating status after completion.
 Do not rewrite old handoffs or certificates to repair historical hash mismatches.
 
-Analyzer establishes run identity before classifying request coverage by time. For an unfinished run the observation
-window ends at the latest recorded phase or repository state event. Analyzer prefers run-scoped phase events and request/message-level usage, deduplicates replay/streaming
+Analyzer establishes run identity before classifying request coverage by time. Recorded session entries and
+departures bound each orchestrator session's requests. For an unfinished run the observation window ends at the
+latest recorded phase, session boundary, repository state or bounded open-phase observation. Analyzer prefers run-scoped phase events and request/message-level usage, deduplicates replay/streaming
 chunks, binds actual model by agent instance/phase. Missing input/output/cache metrics stay null; cumulative
 agent totals aren't per-resume increments. Report elapsed, agent service, gate and user-wait separately,
 plus gaps/overlap/accounting completeness. No cost estimate without real request-level USD attribution;

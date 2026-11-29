@@ -838,7 +838,8 @@ def main():
     RUNS_DIR = WORKSPACE / "plans" / (".fix-runs" if args.workflow == "fix" else ".ship-runs")
 
     run_dir, run_meta = resolve_run(args.run)
-    if run_dir and (load_json(run_dir / "contract.json") or {}).get("schema_version") == 2:
+    if run_dir and ((load_json(run_dir / "contract.json") or {}).get("schema_version") == 2
+                    or run_meta.get("schema_version") == 2 and run_meta.get("usage_schema_version") == 1):
         import importlib.util
         spec = importlib.util.spec_from_file_location("run_telemetry", Path(__file__).with_name("telemetry.py"))
         module = importlib.util.module_from_spec(spec)
