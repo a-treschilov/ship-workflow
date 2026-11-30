@@ -2309,6 +2309,7 @@ def fix_amendment_records(contract_path, value):
             state.text(approval.get(field), "amendment " + field)
         approved_at = timestamp(approval.get("approved_at"))
         require(approved_at <= timestamp(event["at"]), "Amendment approved after registration")
+        anchor_sequences = {}
         anchors = approval.get("previous_states")
         require(isinstance(anchors, dict) and set(anchors) == set(value["repos"]),
                 "Amendment must bind every repository")
@@ -2326,13 +2327,14 @@ def fix_amendment_records(contract_path, value):
                         "Amendment history prefix changed")
                 if state_path == matches[0][0]:
                     break
+            anchor_sequences[repo] = next(seq for seq, state_path, _ in candidates if state_path == matches[0][0])
             if repo == coordinator:
                 require(matches[0][0] == previous_path, "Amendment coordinator state changed")
             state.text(anchor.get("history_sha256"), "amendment history hash")
         validate_fix_amendment_criteria(effective, approval.get("criteria"))
         effective["criteria"].extend(copy.deepcopy(approval["criteria"]))
         records.append({"path": str(amendment_path), "sha256": amendment_hash,
-                        "state_path": str(path), "at": event["at"],
+                        "state_path": str(path), "at": event["at"], "anchor_sequences": anchor_sequences,
                         "criteria": copy.deepcopy(approval["criteria"])})
         previous_hash = amendment_hash
     return records
@@ -4671,7 +4673,8 @@ def review_budget(events, contract_path=None, value=None, repo=None, visited_con
                 if value is not None:
                     available = list(base_criteria)
                     for addition in fix_additions:
-                        if timestamp(addition["at"]) <= timestamp(predecessor_event["at"]):
+                        if (addition["anchor_sequences"][repo] < events[index][0]
+                                and timestamp(addition["at"]) <= approved_at):
                             available.extend(addition["criteria"])
                     known = {item["id"] for item in available if repo in item["repos"]}
                     require(set(criteria) <= known, "Plan-gap grant references unknown criteria")
@@ -4733,7 +4736,7 @@ def review_budget(events, contract_path=None, value=None, repo=None, visited_con
         if gate_lineage is not None:
             budget = check_gate_budget_event(events, index, contract_seal, gate_lineage, expect_budget)
             expect_budget = expect_budget or "gate_fix_budget" in event
-            if certificate is not None:
+            if certificate is not None and not certificate_checked:
                 state_hashes.append((event_path.name, sha(event_path)))
                 if certificate.get("state_path") == str(event_path):
                     require(event["status"] == "verified"
@@ -4781,7 +4784,7 @@ def apply_budget_grant(contract_path, value, repo, request, events, previous, da
     prior_path = events[-1][1]
     require(grant.get("previous_state_path") == str(prior_path)
             and grant.get("previous_state_sha256") == sha(prior_path), "Grant is bound to another state")
-    require(timestamp(previous["at"]) <= approved <= datetime.now(timezone.utc),
+    require(timestamp(previous["at"]) <= approved <= timestamp(data["at"]),
             "Grant approval timestamp is stale or in the future")
     current_limit, prior_grants = review_budget(events, contract_path, value, repo)
     continuity = budget_continuity(value, repo, contract_path)
@@ -5712,6 +5715,8 @@ def transition(contract_path, repo, request_path, out):
         fresh(value, repo, source_path, sorted(set(scope) | set(dependency_scope)), exclusions)
     # Scope is intentionally mutable; the event captures its values, not a mutable-file seal.
     check_gate_sources_current(lineage.cache)
+    if is_grant_transition:
+        validate_history(contract_path, repo, _candidate=(data["sequence"], expected_out, data))
     state.write_once(out, data)
     return data
 
@@ -7346,7 +7351,7 @@ def gate_budget_certificate(contract_path, value, repo, events, *, lineage_cache
 
 
 def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *,
-                     inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None):
+                     inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None):
     """Audit immutable lifecycle state and grant chains without recapturing today's source."""
     if lineage_cache is None:
         lineage_cache = {}
@@ -7379,6 +7384,12 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
     events = history(contract_file.parent / state.relative_path(repo), value)
     require(events, "No lifecycle history")
     require(events[0][2].get("status") == "initialized", "Historical lifecycle must start initialized")
+    if _candidate is not None:
+        sequence, event_path, record = _candidate
+        require(sequence == len(events) + 1 and event_path == contract_file.parent / repo / f"state-{sequence}.json"
+                and not event_path.exists() and record.get("budget_grant_applied") is True,
+                "Invalid prospective grant state")
+        events.append(_candidate)
     expected_review_fixes, expected_gate_fixes, expected_round = 0, 0, 0
     prior_status = None
     for index, (_, event_path, event) in enumerate(events):
@@ -7472,6 +7483,8 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         scope_amendment(contract_path, value, repo, latest["scope_amendment_path"], events,
                         manifest(value, repo, latest["initial_manifest"]))
     check_seals(verified_seals, value)
+    if _candidate is not None:
+        return
     if verified_out is not None:
         verified_out.update(verified_seals)
     result = {"run_id": value["run_id"], "repo": repo, "latest_status": latest["status"],

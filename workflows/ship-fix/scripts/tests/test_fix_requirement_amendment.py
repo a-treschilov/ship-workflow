@@ -581,6 +581,75 @@ class FixRequirementAmendmentTests(unittest.TestCase):
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
         self.assertEqual(3, workflow.review_budget_status(self.contract, "api")["used_passes"])
 
+    def test_cross_repo_grant_uses_registration_time(self):
+        for round_number in range(2, 5):
+            self.move("web", "edited-unverified", action="plan-gap")
+            self.move("web", "pre-review-passed",
+                      pre_review_evidence_paths=[self.evidence("web", "early.tests")])
+            source = state.capture(self.repos["web"]["root"], ["source.txt"])
+            review = self.save(f"web-grant-review-{round_number}.json", self.artifact(
+                "web", round=round_number, source_fingerprint=source["fingerprint"],
+                accepted=True, findings=[], dispositions=[], coverage={
+                    "read": ["source.txt"], "skipped": [], "mandatory_passes": [
+                        {"id": "logic", "status": "inspected", "reason": "checked", "sites": ["source.txt"]},
+                        {"id": "wiring", "status": "not-applicable", "reason": "no wiring", "sites": []}]}))
+            self.move("web", "reviewed", review_path=review)
+            self.move("web", "gates-passed", gate_evidence_paths=[self.evidence("web", "gate.tests")])
+        self.move("web", "capped", reason="budget exhausted")
+        events = workflow.history(self.run / "web")
+        predecessor = events[-1][1]
+        grant = self.artifact("web", workflow="fix", contract_sha256=workflow.sha(self.contract),
+            additional_passes=2, purpose="plan-gap", reason="Complete new requirement", approved_by="user",
+            user_authorization="Grant two passes", approval_question="Grant two passes?",
+            approved_at=datetime.now(timezone.utc).isoformat(), previous_state_path=str(predecessor),
+            previous_state_sha256=workflow.sha(predecessor), review_path=review,
+            review_sha256=workflow.sha(review), review_round=4, finding_ids=[], criterion_ids=["fix.camera"])
+        grant_path = self.save("cross-repo-grant.json", grant)
+        with self.assertRaises(ValueError):
+            self.move("web", "gates-passed", budget_grant_path=grant_path)
+        registered = workflow.register_fix_amendment(self.contract, self.approval())
+        registration = state.load(registered["state_path"])
+        self.assertLess(state.timestamp(events[-1][2]["at"]), state.timestamp(registration["at"]))
+        for changes in (
+            {"approved_at": events[-1][2]["at"]},
+            {"criterion_ids": ["fix.ac-1"]},
+            {"contract_sha256": "0" * 64},
+            {"previous_state_sha256": "0" * 64},
+            {"approved_by": "other"},
+        ):
+            with self.subTest(changes=changes):
+                bad = self.save("bad-cross-repo-grant.json", {**grant, **changes})
+                with self.assertRaises(ValueError):
+                    self.move("web", "gates-passed", budget_grant_path=bad)
+                self.assertEqual(len(events), len(workflow.history(self.run / "web")))
+        grant["approved_at"] = datetime.now(timezone.utc).isoformat()
+        grant_path = self.save("cross-repo-grant.json", grant)
+        before = {path: path.read_bytes() for repo in self.repos
+                  for path in (self.run / repo).glob("state-*.json")}
+        before[Path(grant_path)] = Path(grant_path).read_bytes()
+        before[Path(registered["path"])] = Path(registered["path"]).read_bytes()
+        request = self.save("cross-repo-request.json", {
+            "status": "gates-passed", "source_manifest": self.capture("web"),
+            "budget_grant_path": grant_path})
+        target = self.run / "web" / f"state-{len(events) + 1}.json"
+        with patch.object(state, "write_once") as publish:
+            prospective = workflow.transition(self.contract, "web", request, str(target))
+        self.assertEqual(5, prospective["review_fix_limit"])
+        publish.assert_called_once()
+        self.assertFalse(target.exists())
+        # Reproduce a state published by the earlier transition implementation.
+        with patch.object(workflow, "validate_history"):
+            result = self.move("web", "gates-passed", budget_grant_path=grant_path)
+        self.assertEqual((3, 5, 4), (result["review_fix_count"], result["review_fix_limit"],
+                                     result["latest_review_round"]))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "web")["status"])
+        workflow.contract(self.contract)
+        for command, arguments in (("validate-history", ["--repo", "web"]), ("validate-contract", [])):
+            result = subprocess.run(["python3", "-I", "-B", str(SCRIPT), command,
+                                     "--contract", self.contract, *arguments], capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+
     def test_old_check_cannot_be_repackaged_after_registration(self):
         old = state.load(self.evidence("web", "web.local"))
         approval = self.approval()

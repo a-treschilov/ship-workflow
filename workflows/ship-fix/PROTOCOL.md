@@ -641,6 +641,9 @@ per predecessor/reuse/copies, seals the artifact and derives the effective limit
 events only. Caller-supplied contract/request/state limit values never grant budget. Each later approval binds to
 the immediately preceding immutable state; grants accumulate (e.g. +1 then +1) without resetting counters or
 latest_review_round. Both review-fix and plan-gap use `3 + sum(applied additional_passes)`.
+An added fix criterion is available for a grant after its registration and before the grant approval, including
+when the repository's previous state predates the registration. The grant state follows the repository state
+sealed by that registration. The helper audits the prospective grant history before publishing the state.
 Apply the ordinary repair proof, pre-review, fresh review, gates and acceptance afterward.
 
 An applied grant event is not a review result and must be omitted from review-round numbering, dispositions and
