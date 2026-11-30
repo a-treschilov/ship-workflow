@@ -607,13 +607,13 @@ def scan_cost(session_id):
         denom = (c_read or 0) + (c_write or 0) + (fresh_in or 0)
         by_model[model] = {
             "requests": n,
-            "cost_usd": round(cost, 4),
+            "cost_usd": cost,
             "rate_limited_429": n429 or 0,
             "cache_hit_pct": round(100.0 * (c_read or 0) / denom, 1) if denom else None,
         }
     return {
         "available": True,
-        "total_cost_usd": round(total, 4),
+        "total_cost_usd": total,
         "rate_limited_429": rate_limited,
         "by_model": by_model,
     }

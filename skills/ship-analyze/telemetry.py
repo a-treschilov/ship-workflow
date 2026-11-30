@@ -1712,7 +1712,7 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
                     end[field] = values.pop()
         first, last = at(start.get("at")), at(end.get("at"))
         valid = first is not None and last is not None and last >= first
-        valid = valid and all(start.get(k) == end.get(k) for k in ("run_id", "workflow", "phase", "repo", "phase_id"))
+        valid = valid and all(start.get(k) == end.get(k) for k in ("run_id", "workflow", "phase", "repo", "phase_id", "slice_id"))
         valid = valid and (start.get("session_id") or "") == recorded_end_session
         valid = valid and start.get("schema_version") == 2 and end.get("schema_version") == 2
         valid = valid and start.get("event") == "phase-start" and end.get("event") == "phase-end"
@@ -1734,7 +1734,7 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
         seconds = (last - first).total_seconds() if valid else None
         if valid:
             intervals.append((first, last))
-        phase = {"phase_id": phase_id, "phase": start.get("phase"), "repo": start.get("repo"),
+        phase = {"phase_id": phase_id, "phase": start.get("phase"), "repo": start.get("repo"), "slice_id": start.get("slice_id"),
                  "agent_id": end.get("agent_id") or start.get("agent_id"),
                  "tool_use_id": end.get("tool_use_id") or start.get("tool_use_id"), "round": start.get("round"),
                  "session_id": end.get("session_id") or start.get("session_id"),
@@ -1945,9 +1945,33 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
     else:
         phase_cost = None
         total_cost = None
+    repo_groups, slice_groups = {}, {}
+    for phase in llm_phases:
+        repo, slice_id = phase.get("repo"), phase.get("slice_id")
+        if isinstance(repo, str) and repo:
+            repo_groups.setdefault(repo, []).append(phase)
+            if isinstance(slice_id, str) and slice_id:
+                slice_groups.setdefault((repo, slice_id), []).append(phase)
+
+    def aggregate(items):
+        costs = [item.get("cost") or {} for item in items]
+        known = [cost["known_usd"] for cost in costs if cost.get("known_usd") is not None]
+        complete = bool(costs) and all(cost.get("complete") for cost in costs)
+        return {"usage": {field: sum(item["usage"][field] for item in items)
+                          if all(item.get("usage_complete") and item["usage"].get(field) is not None for item in items) else None
+                          for field in USAGE_FIELDS},
+                "usage_complete": all(item.get("usage_complete") for item in items),
+                "cost": {"estimated_usd": sum(cost["estimated_usd"] for cost in costs) if complete else None,
+                         "known_usd": sum(known) if known else None, "complete": complete,
+                         "priced_requests": sum(cost.get("priced_requests", 0) for cost in costs),
+                         "reasons": sorted({reason for cost in costs for reason in cost.get("reasons", [])})}}
+
+    repositories = [{"repo": repo, **aggregate(items)} for repo, items in sorted(repo_groups.items())]
+    slices = [{"repo": repo, "slice_id": slice_id, **aggregate(items)}
+              for (repo, slice_id), items in sorted(slice_groups.items())]
     return {
         "ocx": ocx,
-        "source": "versioned run phase events", "phases": phases, "usage": totals, "cost": phase_cost, "total_cost": total_cost,
+        "source": "versioned run phase events", "phases": phases, "repositories": repositories, "slices": slices, "usage": totals, "cost": phase_cost, "total_cost": total_cost,
         "accounting_complete": event_complete and correlation_complete and usage_complete,
         "completeness": completeness, "coverage": coverage,
         "window": {"start": wall_start.isoformat() if wall_start else None,

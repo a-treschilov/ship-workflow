@@ -19,6 +19,32 @@ spec.loader.exec_module(telemetry)
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_repository_and_slice_accounting_keeps_scopes_distinct(self):
+        self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", slice_id="part")
+        self.phase("b", "review", "2026-10-12T00:02:00Z", "2026-10-12T00:03:00Z")
+        self.phase("c", "implement", "2026-10-12T00:04:00Z", "2026-10-12T00:05:00Z", repo="web", slice_id="part")
+        self.phase("d", "checker", "2026-10-12T00:06:00Z", "2026-10-12T00:07:00Z", repo=None)
+        self.write_messages([self.message(name, f"2026-10-12T00:0{minute}:30Z")
+                             for name, minute in [("a", 0), ("b", 2), ("c", 4), ("d", 6)]])
+        self.save(self.root / ".agents/model-pricing.json", {"model-a": {
+            "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 1,
+            "cache_creation_input_tokens": 1}})
+        result = telemetry.analyze(self.run, self.project, workspace=self.root)
+        repos = {item["repo"]: item for item in result["repositories"]}
+        slices = {(item["repo"], item["slice_id"]): item for item in result["slices"]}
+        self.assertEqual({"api", "web"}, set(repos))
+        self.assertEqual({("api", "part"), ("web", "part")}, set(slices))
+        self.assertEqual(20, repos["api"]["usage"]["input_tokens"])
+        self.assertEqual(10, slices[("api", "part")]["usage"]["input_tokens"])
+        self.assertEqual(10, repos["web"]["usage"]["input_tokens"])
+        self.assertEqual(40, result["usage"]["input_tokens"])
+        phases = {item["phase_id"]: item for item in result["phases"]}
+        self.assertAlmostEqual(phases["a"]["cost"]["estimated_usd"] + phases["b"]["cost"]["estimated_usd"],
+                               repos["api"]["cost"]["estimated_usd"])
+        self.assertAlmostEqual(phases["a"]["cost"]["estimated_usd"], slices[("api", "part")]["cost"]["estimated_usd"])
+        self.assertAlmostEqual(sum(item["cost"]["estimated_usd"] for item in phases.values()),
+                               result["cost"]["estimated_usd"])
+
     def test_slicer_dispatch_accounts_for_agent_usage(self):
         self.phase("slicer-proposal-one", "slicer", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z")
         self.write_messages([self.message("proposal", "2026-10-12T00:00:30Z")])
@@ -1108,6 +1134,14 @@ class CodexTelemetryTests(unittest.TestCase):
         }
         self.save(workspace / ".agents/model-pricing.json", rates)
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")
+        start_path = self.run / "telemetry/i-start.json"
+        start = json.loads(start_path.read_text())
+        start["slice_id"] = "part"
+        self.save(start_path, start)
+        end_path = self.run / "telemetry/i-end.json"
+        end = json.loads(end_path.read_text())
+        end.update(slice_id="part", start_sha256=hashlib.sha256(start_path.read_bytes()).hexdigest())
+        self.save(end_path, end)
         self.rollout("root-1", cwd=str(workspace))
         first = self.usage(20, 5, 0, 3, 23)
         second = self.usage(30, 10, 0, 4, 34)
@@ -1116,11 +1150,14 @@ class CodexTelemetryTests(unittest.TestCase):
                      events=[("2026-10-12T00:00:30Z", first, {"total_tokens": 23}),
                              ("2026-10-12T00:00:31Z", first, {"total_tokens": 23}),
                              ("2026-10-12T00:00:40Z", second, {"total_tokens": 57})])
-        phase = telemetry.analyze(self.run, self.project, workspace=workspace)["phases"][0]
+        result = telemetry.analyze(self.run, self.project, workspace=workspace)
+        phase = result["phases"][0]
         expected = [(15 * 1 + 5 * 2 + 3 * 4) / 1_000_000,
                     (20 * 5 + 10 * 6 + 4 * 8) / 1_000_000]
         self.assertEqual(2, phase["cost"]["priced_requests"])
         self.assertAlmostEqual(sum(expected), phase["cost"]["estimated_usd"])
+        self.assertAlmostEqual(sum(expected), result["repositories"][0]["cost"]["estimated_usd"])
+        self.assertAlmostEqual(sum(expected), result["slices"][0]["cost"]["estimated_usd"])
         for part, amount in zip(phase["model_breakdown"], expected):
             self.assertAlmostEqual(amount, part["cost"]["estimated_usd"])
 

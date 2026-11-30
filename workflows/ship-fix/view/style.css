@@ -4,3 +4,7 @@ main{grid-template-columns:255px minmax(0,1fr)}.workspace{min-width:0}.tabs{disp
 .table-wrap{overflow-x:auto}.usage-table{border-collapse:collapse;width:100%;font-size:12px}.usage-table th,.usage-table td{padding:10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}.usage-table th{color:var(--muted);white-space:nowrap}.usage-table td small{display:block;color:var(--muted);margin-top:5px;line-height:1.4}.usage-table td:not(:first-child){white-space:nowrap}
 
 #overview .panel{padding:16px;margin:12px 0}#overview .panel h2{margin-bottom:10px}#overview .repo-card{padding:12px}#overview .repo-card p{margin:8px 0}#overview .stat{padding:12px}#overview .stats{margin-bottom:12px}
+
+.repo-card .status,.repo-card small{display:block;overflow-wrap:anywhere}.repo-card small{margin-top:8px;color:var(--muted)}.slice-link{padding:0;border:0;background:transparent;color:var(--accent);text-align:left}.phase-result{white-space:normal}.hero .badge{white-space:normal}
+
+.slice-row td:first-child{padding-left:28px}.repo-row td{font-weight:700}.slice-row td:first-child{white-space:normal;overflow-wrap:anywhere}

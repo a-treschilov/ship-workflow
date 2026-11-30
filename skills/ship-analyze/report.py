@@ -13,9 +13,9 @@ def usd(cost):
     cost = cost or {}
     value = cost.get("estimated_usd")
     if value is not None:
-        return f"${value:.6f}"
+        return f"${value:.2f}"
     value = cost.get("known_usd")
-    return f"${value:.6f} (частично)" if value is not None else "недоступно"
+    return f"${value:.2f} (частично)" if value is not None else "недоступно"
 
 
 def cell(value):
@@ -54,7 +54,7 @@ def compact(report):
             lines.append(f"- {cell(repo)}: recorded convergence={flag(assessment.get('converged'))}; не сертификат completion.")
         cost = report.get("cost") or {}
         if cost.get("available"):
-            lines += ["", f"USD за сессию: ${cost['total_cost_usd']:.6f}."]
+            lines += ["", f"USD за сессию: ${cost['total_cost_usd']:.2f}."]
         else:
             lines += ["", "USD запуска недоступен: legacy session cost не является стоимостью этого запуска."]
         return "\n".join(lines) + "\n"
@@ -144,6 +144,15 @@ def compact(report):
             lines.append(f"- Ещё {len(observations) - 8} наблюдений доступны в JSON.")
     for limitation in insights.get("limitations", []):
         lines.append(f"- Ограничение анализа: {cell(limitation)}")
+
+    if telemetry.get("repositories"):
+        lines += ["", "## Репозитории"]
+        for item in telemetry["repositories"]:
+            lines.append(f"- {cell(item.get('repo'))}: {usd(item.get('cost'))} (включая слайсы).")
+    if telemetry.get("slices"):
+        lines += ["", "## Слайсы"]
+        for item in telemetry["slices"]:
+            lines.append(f"- {cell(item.get('repo'))} / {cell(item.get('slice_id'))}: {usd(item.get('cost'))}.")
 
     lines += ["", "## Фазы", "",
               "| Фаза / repo / раунд | Статус | Configured model | Actual model | Источник | Requests | Fresh in | Output | Cache read | Cache write | Est. USD | Envelope, с | Usage полон | Учёт фазы полон |",

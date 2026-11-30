@@ -207,7 +207,7 @@ def markdown(agents):
             span = "—" if task["input_first"] is None else f"{task['input_first']}→{task['input_last']}"
             cost = task["cost"]
             amount = cost["known_usd"]
-            cost_text = "unavailable" if amount is None else f"${amount:.6f}" + (" (partial)" if not cost["complete"] else "")
+            cost_text = "unavailable" if amount is None else f"${amount:.2f}" + (" (partial)" if not cost["complete"] else "")
             lines.append(f"| {agent['agent_id'][:8]} | {index} | {task['prompt_chars']} | {task['requests_total']} | "
                          f"{task['matched']} | {task['input_sum'] if task['input_sum'] is not None else 'null'} | "
                          f"{span} | {task['output_sum'] if task['output_sum'] is not None else 'null'} | {cost_text} | {tools} |")

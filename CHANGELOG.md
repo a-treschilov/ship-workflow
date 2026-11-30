@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v1.12.0 - 2026-11-30
+
+### New Features
+
+- Show estimated token costs and usage by repository and slice, including the observed run total.
+
+### Improvements
+
+- Summarize repository and slice progress in Run Explorer, with detailed analytics and cent-rounded USD display.
+- Improve repository status card spacing and readability.
+
 ## v1.11.0 - 2026-11-30
 
 ### New Features

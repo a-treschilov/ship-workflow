@@ -42,7 +42,7 @@ metrics and evidence. It binds loopback, serves bundled browser assets and does 
 open phase is an incomplete boundary, not proof that an agent is active. Artifact reads are confined to the run.
 When a JSON artifact cannot be read, the viewer identifies it as unavailable or labels its own last readable
 copy; unrelated artifacts continue to update. It never repairs or changes run files.
-The overview shows repository states, reasons, the latest event, the observation window and separate agent-phase and orchestrator token usage and estimated USD. The activity view shows recorded durations and attributed usage, with raw artifacts on demand.
+The overview summarizes the observation window, estimated run cost, token usage and repository and slice progress. Analytics shows phase and orchestrator usage and pricing details. Activity shows repository states, findings and recorded phase durations, with raw artifacts on demand. Repository costs aggregate all attributed agent phases for that repository, including its slices. Slice costs aggregate attributed agent phases by repository and slice. Run-wide phases and orchestrator usage remain in the observed run total. USD is rounded to cents for display while underlying amounts retain precision.
 New runs store normalized usage observations in `usage.json`. Lifecycle helpers and host hooks publish them
 under the run lock, while the analyzer and Explorer read retained measurements without modifying the run.
 Context usage, when available, is a timestamped Codex orchestrator input and window snapshot.

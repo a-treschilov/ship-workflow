@@ -31,6 +31,18 @@ analyzer = load("analyze")
 
 
 class ReportTests(unittest.TestCase):
+    def test_cost_display_rounds_only_after_aggregation(self):
+        data = self.sample()
+        cost = {"estimated_usd": 0.004, "known_usd": 0.004, "complete": True}
+        data["telemetry"]["slices"] = [{"repo": "api", "slice_id": "part", "cost": cost}]
+        data["telemetry"]["repositories"] = [{"repo": "api", "cost": {"estimated_usd": 0.008}}]
+        data["telemetry"]["total_cost"] = {"estimated_usd": 0.008}
+        text = report.compact(data)
+        self.assertIn("api / part: $0.00", text)
+        self.assertIn("api: $0.01", text)
+        self.assertIn("Всего с оркестратором: $0.01", text)
+        self.assertEqual(0.004, cost["estimated_usd"])
+
     def test_completed_report_includes_open_findings(self):
         data = self.sample()
         data["telemetry"]["run_completed"] = True
