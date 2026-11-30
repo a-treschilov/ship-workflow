@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New Features
+
+- Estimate model token costs in USD for run phases and orchestrator usage using public or project-configured rates.
+
 ## v1.10.0 - 2026-11-30
 
 ### New Features

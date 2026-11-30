@@ -50,7 +50,7 @@ class UsageIntegrationTests(unittest.TestCase):
                      "output_tokens": 5, "total_tokens": 19}
             entries = [{"type": "session_meta", "payload": {"id": "session-1", "session_id": "session-1",
                         "thread_source": "user", "cwd": str(project)}},
-                       {"type": "turn_context", "timestamp": moment, "payload": {"model": "root-model"}},
+                       {"type": "turn_context", "timestamp": moment, "payload": {"model": "gpt-6.2-sol"}},
                        {"type": "event_msg", "timestamp": moment, "payload": {"type": "token_count",
                         "info": {"last_token_usage": usage, "total_token_usage": {"total_tokens": 19}}}}]
             (logs / "rollout-session-1.jsonl").write_text("\n".join(json.dumps(item) for item in entries) + "\n")
@@ -65,9 +65,19 @@ class UsageIntegrationTests(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
             telemetry = json.loads(result.stdout)["telemetry"]
-            self.assertEqual((1, ["root-model"], 5), (telemetry["ocx"]["orchestrator"]["requests"],
+            self.assertEqual((1, ["gpt-6.2-sol"], 5), (telemetry["ocx"]["orchestrator"]["requests"],
                              telemetry["ocx"]["orchestrator"]["models"], telemetry["ocx"]["orchestrator"]["output_tokens"]))
+            cost = telemetry["ocx"]["orchestrator"]["cost"]
+            self.assertAlmostEqual((8 * 2 + 4 * .1 + 2 * 2.5 + 5 * 10) / 1_000_000, cost["known_usd"])
             self.assertEqual("bounded-observation", telemetry["window"]["kind"])
+            (project / ".agents/skills/ship-analyze/pricing.py").unlink()
+            without_cost = subprocess.run(["python3", "-I", "-B", str(analyzer), "--workspace", str(project),
+                                           "--workflow", "fix", "--run", "run-1", "--no-cost"],
+                                          cwd=project, env=env, capture_output=True, text=True)
+            self.assertEqual(0, without_cost.returncode, without_cost.stderr)
+            result = json.loads(without_cost.stdout)["telemetry"]
+            self.assertIsNone(result["cost"])
+            self.assertNotIn("cost", result["ocx"]["orchestrator"])
 
     def test_installed_lifecycle_survives_log_removal_for_both_hosts(self):
         for host in ("claude", "codex"):
@@ -78,6 +88,9 @@ class UsageIntegrationTests(unittest.TestCase):
                 scripts = project / ".agents/workflows/ship-fix"
                 shutil.copytree(PACKAGE / "workflows/ship-fix", scripts, ignore=shutil.ignore_patterns("tests", "__pycache__"))
                 shutil.copytree(PACKAGE / "skills/ship-analyze", project / ".agents/skills/ship-analyze")
+                prices = {"input_tokens": 1, "cache_read_input_tokens": 2,
+                          "cache_creation_input_tokens": 3, "output_tokens": 4}
+                (project / ".agents/model-pricing.json").write_text(json.dumps({"agent-model": prices}))
                 logs = root / "logs"
                 logs.mkdir()
                 env = dict(os.environ, SHIP_ANALYZE_TRANSCRIPTS=str(logs), SHIP_ANALYZE_CODEX_TRANSCRIPTS=str(logs),
@@ -178,6 +191,14 @@ class UsageIntegrationTests(unittest.TestCase):
                 saved = next(item for item in artifact["observations"].values()
                              if item.get("kind") == "phase_measurement" and item.get("phase_id") == "agent"
                              and item.get("end_at") == timestamp(end))
+                live_result = subprocess.run(["python3", "-I", "-B", str(analyzer), "--workspace", str(project),
+                                              "--workflow", "fix", "--run", "run-1"], env=env,
+                                             capture_output=True, text=True)
+                self.assertEqual(0, live_result.returncode, live_result.stderr)
+                live_phase = next(p for p in json.loads(live_result.stdout)["phases"] if p["phase_id"] == "agent")
+                expected_cost = ((10 if host == "claude" else 8) + 4 * 2 + 2 * 3 + 3 * 4) / 1_000_000
+                self.assertEqual(1, live_phase["cost"]["priced_requests"])
+                self.assertAlmostEqual(expected_cost, live_phase["cost"]["estimated_usd"])
                 shutil.rmtree(logs)
                 before = {p.relative_to(run): (p.read_bytes(), p.stat().st_mtime_ns) for p in run.rglob("*") if p.is_file()}
                 result = subprocess.run(["python3", "-I", "-B", str(analyzer), "--workspace", str(project),
@@ -185,6 +206,7 @@ class UsageIntegrationTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 report = json.loads(result.stdout)
                 phase = next(p for p in report["phases"] if p["phase_id"] == "agent")
+                self.assertEqual(live_phase["cost"], phase["cost"])
                 self.assertEqual(("blocked", ["agent-model"], 1, 10, 3),
                                  (phase["status"], phase["models"], phase["requests"],
                                   phase["usage"]["input_tokens"], phase["usage"]["output_tokens"]))

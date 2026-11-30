@@ -18,6 +18,9 @@ import statistics
 import sys
 
 HERE = Path(__file__).resolve().parent
+_pricing_spec = importlib.util.spec_from_file_location("ship_pricing", HERE / "pricing.py")
+pricing = importlib.util.module_from_spec(_pricing_spec)
+_pricing_spec.loader.exec_module(pricing)
 _spec = importlib.util.spec_from_file_location("ship_analyze_telemetry", HERE / "telemetry.py")
 telemetry = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(telemetry)
@@ -106,7 +109,7 @@ def usage_of(row):
             "ambiguous": bool(row.get("_ambiguous")), "status": row.get("status")}
 
 
-def analyze_agent(path, rows_by_id):
+def analyze_agent(path, rows_by_id, rates=None):
     records = list(telemetry.records(path))
     meta_path = path.with_suffix(".meta.json")
     meta = telemetry.read(meta_path) or {}
@@ -149,6 +152,11 @@ def analyze_agent(path, rows_by_id):
         task["requests_total"] = len(task["requests"])
         matched = [rows_by_id[r["requestId"]] for r in task["requests"] if r["requestId"] in rows_by_id]
         usage = [usage_of(row) for row in matched]
+        cost_items = []
+        for row in matched:
+            sums = telemetry.ocx_sums([row])
+            cost_items.append({"models": list(sums["models"]), "usage": {"input_tokens": sums["fresh_input_tokens"], **{f: sums[f] for f in telemetry.USAGE_FIELDS if f != "input_tokens"}}})
+        task["cost"] = pricing.calculate(cost_items, task["requests_total"], len(matched) == task["requests_total"] and not any(u["ambiguous"] for u in usage), rates or pricing.RATES)
         task["matched"] = len(matched)
         task["unmatched"] = task["requests_total"] - len(matched)
         task["ambiguous"] = sum(1 for u in usage if u["ambiguous"])
@@ -184,21 +192,25 @@ def summarize(agents):
                      "matched": matched, "unmatched": requests - matched,
                      "input_sum": sum(inputs) if inputs else None,
                      "output_sum": sum(t["output_sum"] or 0 for t in tasks) if inputs else None,
+                     "cost": {"estimated_usd": sum(t["cost"]["estimated_usd"] for t in tasks) if tasks and all(t["cost"]["complete"] for t in tasks) else None, "known_usd": sum(t["cost"]["known_usd"] for t in tasks if t["cost"]["known_usd"] is not None) if any(t["cost"]["known_usd"] is not None for t in tasks) else None, "complete": bool(tasks) and all(t["cost"]["complete"] for t in tasks)},
                      "cache_read_sum": sum(t["cache_read_sum"] or 0 for t in tasks) if inputs else None})
     return rows
 
 
 def markdown(agents):
-    lines = ["| agent | task | prompt | requests | matched | input Σ | input first→last | output Σ | tools (artifacts/tests/read/edit/other) |",
-             "|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| agent | task | prompt | requests | matched | input Σ | input first→last | output Σ | Est. USD | tools (artifacts/tests/read/edit/other) |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for agent in agents:
         for index, task in enumerate(agent["tasks"], 1):
             t = task["tools"]
             tools = "/".join(str(t.get(k, 0)) for k in ("artifacts", "tests", "read-code", "edit-code", "other"))
             span = "—" if task["input_first"] is None else f"{task['input_first']}→{task['input_last']}"
+            cost = task["cost"]
+            amount = cost["known_usd"]
+            cost_text = "unavailable" if amount is None else f"${amount:.6f}" + (" (partial)" if not cost["complete"] else "")
             lines.append(f"| {agent['agent_id'][:8]} | {index} | {task['prompt_chars']} | {task['requests_total']} | "
                          f"{task['matched']} | {task['input_sum'] if task['input_sum'] is not None else 'null'} | "
-                         f"{span} | {task['output_sum'] if task['output_sum'] is not None else 'null'} | {tools} |")
+                         f"{span} | {task['output_sum'] if task['output_sum'] is not None else 'null'} | {cost_text} | {tools} |")
     return "\n".join(lines)
 
 
@@ -220,7 +232,7 @@ def main(argv):
             if record.get("type") == "assistant" and isinstance(rid, str) and telemetry.RE_OCX_ID.fullmatch(rid):
                 requested.add(rid)
     rows = load_ocx_rows(requested)
-    agents = [analyze_agent(path, rows) for path in transcripts]
+    agents = [analyze_agent(path, rows, pricing.rates_for(Path.cwd())) for path in transcripts]
     if args.agent_type:
         agents = [a for a in agents if a["agent_type"] == args.agent_type]
     print(markdown(agents))

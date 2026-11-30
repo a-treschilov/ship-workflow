@@ -1377,7 +1377,7 @@ departures bound each orchestrator session's requests. For an unfinished run the
 latest recorded phase, session boundary, repository state or bounded open-phase observation. Analyzer prefers run-scoped phase events and request/message-level usage, deduplicates replay/streaming
 chunks, binds actual model by agent instance/phase. Missing input/output/cache metrics stay null; cumulative
 agent totals aren't per-resume increments. Report elapsed, agent service, gate and user-wait separately,
-plus gaps/overlap/accounting completeness. No cost estimate without real request-level USD attribution;
+plus gaps/overlap/accounting completeness. Estimate token cost from attributable requests and public model prices, and label partial coverage and pricing assumptions;
 session USD and legacy session durations cannot be claimed as exact run cost/time. Separate review clean,
 goals verified and run completed. Legacy records remain readable/uncertified, never retroactively completed.
 No real-world speed/cost claim from synthetic tests. Avoid extra models/agents, severity-based early exits

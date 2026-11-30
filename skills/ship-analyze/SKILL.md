@@ -18,7 +18,7 @@ Exact run names take precedence; other run prefixes must identify exactly one ru
 Set `SHIP_ANALYZE_TRANSCRIPTS` to a directory of compatible session transcripts when they are stored outside
 the default Claude Code project directory; transcript accounting is optional when only run artifacts exist.
 --run accepts run-ID prefix/latest; --workflow ship/fix selects namespace; --session overrides transcript
-session for analysis only and limits v2 accounting to that session's local logs; --no-cost skips legacy CCR query.
+session for analysis only and limits v2 accounting to that session's local logs; --no-cost skips USD calculation and the legacy CCR query.
 `--format compact` renders one human-readable phase table and diagnostics; default output and `--json`
 remain detailed JSON. Do not truncate JSON with head: parse the fields needed, or use compact output.
 Strictly read-only; sqlite uses immutable mode. Do not open raw transcripts directly in the model context;
@@ -63,7 +63,7 @@ run identity evidence, excluded. `other_sessions_in_window` = proven parallel se
 not proof). `vs_transcript` flags transcript/ocx disagreement. A complete, unambiguous exact OCX join
 sets the canonical phase usage and actual models; otherwise a complete transcript fallback is labelled.
 If neither is complete, usage stays partial/unknown. Input means fresh input, separate from cache read/write.
-Missing counters/log rows are not zeros; known subtotals are not complete totals. Tokens only.
+Missing counters/log rows are not zeros; known subtotals are not complete totals.
 
 codex token join: for Codex-hosted runs, `telemetry.ocx` uses the "codex thread/agent exact join
 (agent_path + parent_thread_id)". Transcripts are read lazily from `~/.codex/sessions`,
@@ -91,7 +91,7 @@ come from the last turn_context at or before each real request, so inherited tur
 false multi-model phase. Phase usage sums the real requests inside `[start_at, end_at]`; a thread serving
 several phases assigns each request to at most one, overlapping windows are ambiguous, and a phase with no
 request stays incomplete with a reason. Orchestrator and coverage are window-scoped over real (post-baseline)
-requests. Coverage first establishes run identity and keeps other sessions and ambiguous requests separate. For unfinished runs, the observation ends at the latest recorded phase, session boundary, repository state or bounded open-phase capture. Tokens only, no USD.
+requests. Coverage first establishes run identity and keeps other sessions and ambiguous requests separate. For unfinished runs, the observation ends at the latest recorded phase, session boundary, repository state or bounded open-phase capture. USD is estimated using public model prices.
 
 Event validity, correlation, usage completeness, request coverage and artifact integrity are independent.
 Read their reasons, not just a single success flag. Current seal validity qualifies certification;
@@ -99,8 +99,7 @@ recorded historical outcomes remain separately visible. Agent run-window and tra
 have different scope. Uncovered requests are not automatically review-fix work; ambiguous overlaps
 cannot be assigned by traversal order. Phase durations are dispatch-to-result envelopes, not pure model time.
 
-No request-level USD source is currently available through ocx. Keep cost unavailable rather than invent
-prices or time-join unrelated usage. Session-wide legacy USD is not certified cost of one run.
+USD estimates use attributed requests and offline public prices. Override model prices in `.agents/model-pricing.json` with model IDs mapped to `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `output_tokens` prices per million tokens. Partial estimates state their coverage. Catalog rates were checked on 2026-11-30 against OpenAI, Anthropic, Z.AI and DeepSeek public pricing. These current rates also apply to historical runs. Estimates assume standard processing, short cache retention, and DeepSeek peak rates. Subscription charges, other tiers and tool fees may differ.
 When Codex provides a context window and input count for a correlated orchestrator session, its root entry
 includes the latest timestamped context snapshot in the observation window. This is not cumulative token usage.
 

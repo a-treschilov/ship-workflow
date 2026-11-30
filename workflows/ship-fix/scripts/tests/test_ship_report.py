@@ -118,7 +118,7 @@ class ReportTests(unittest.TestCase):
     def test_scope_gaps_envelopes_and_unavailable_usd(self):
         text = report.compact(self.sample())
         for value in ("whole-run accounting: нет", "73 requests", "Не доказанная fix-only работа",
-                      "не чистое время модели", "Unclassified gaps: 60", "recorded phases only", "USD недоступен"):
+                      "не чистое время модели", "Unclassified gaps: 60", "recorded phases only", "Оценка USD по этапам: недоступно"):
             self.assertIn(value, text)
 
     def test_phase_notes_do_not_interrupt_table(self):
@@ -133,7 +133,7 @@ class ReportTests(unittest.TestCase):
         data["telemetry"]["phases"] = [{"phase": "gates", "status": "passed", "usage": {},
             "duration_seconds": 20, "usage_complete": False, "accounting_complete": True}]
         text = report.compact(data)
-        self.assertIn("не LLM-фаза | н/п | н/п | н/п | н/п | н/п | 20 | н/п | да", text)
+        self.assertIn("не LLM-фаза | н/п | н/п | н/п | н/п | н/п | н/п | 20 | н/п | да", text)
 
     def test_uncovered_orchestrator_and_excluded_requests_are_explained(self):
         data = self.sample()

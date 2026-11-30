@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import copy
 from collections import Counter
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -521,7 +522,7 @@ def ocx_join(project, sessions, jobs, wall_start, wall_end, observations=None, s
             "unattributed_in_window": {**ocx_sums(unattributed), "sharing_conversation_with_run": sum(r.get("conversationId") in conversations for r in unattributed),
                                        "note": "Not added to run totals; conversationId is not proof"},
             "notes": [f"{len(buckets['in_run_outside_phases'])} requests inside observation window outside recorded phases"],
-            "scope": "tokens only (USD unavailable); agent total is transcript-wide; in_run and outside_recorded_phases are window-scoped"}
+            "scope": "agent total is transcript-wide; in_run and outside_recorded_phases are window-scoped"}
 
 CODEX_SESSION_ROOTS = (Path.home() / ".codex" / "sessions", Path.home() / ".codex-personal" / "sessions")
 CODEX_ARCHIVED_ROOT = Path.home() / ".codex-personal" / "archived_sessions"
@@ -1213,7 +1214,7 @@ def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=No
             "uncorrelated_agents_in_window": uncorrelated,
             "unattributed_in_window": {"requests": 0, "complete": True, "reasons": [], "note": "Every Codex request belongs to a rollout thread"},
             "notes": notes,
-            "scope": "tokens only (USD unavailable); phase usage is per-request and window-scoped, orchestrator/coverage are window-scoped"}
+            "scope": "phase usage is per-request and window-scoped, orchestrator/coverage are window-scoped"}
 
 
 def seal_audit(seals):
@@ -1636,7 +1637,7 @@ def apply_saved_usage(run_dir, run_id, phases, live, window_start, window_end, l
 
 
 def analyze(run_dir, project, session_override=None, workspace=None, observations=None, observation_until=None,
-            usage_only=False):
+            usage_only=False, calculate_cost=True):
     meta = read(run_dir / "run.json") or {}
     run_id = meta.get("run_id", run_dir.name)
     contract = read(run_dir / "contract.json") or {}
@@ -1886,9 +1887,67 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
         "usage": {"complete": usage_complete, "reasons": [p["phase_id"] for p in llm_phases if not p["usage_complete"]]},
         "coverage": {"complete": False, "reasons": coverage_reasons + ["Recorded-phase accounting does not prove the whole API bill"]}}
     wall_end_known = at(completion.get("at")) is not None
+    if not usage_only and calculate_cost:
+        spec = importlib.util.spec_from_file_location("ship_pricing", Path(__file__).with_name("pricing.py"))
+        pricing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pricing)
+        rates = pricing.rates_for(workspace or run_dir.parents[2])
+        saved_for_cost = [] if session_override else saved_items
+        retained, _ = distinct_local_requests(saved_for_cost, local_requests)
+        requests = [item for item in [*saved_for_cost, *retained] if item.get("kind") == "request"]
+        owners = {}
+        for item in requests:
+            key = (item.get("host"), item.get("request_id"))
+            owner = (item.get("scope"), item.get("phase_id") if item.get("scope") == "phase" else None)
+            owners.setdefault(key, set()).add(owner)
+        def requests_for(scope, phase_id):
+            unique = {}
+            phase = next((item for item in phases if item.get("phase_id") == phase_id), {})
+            first = at(phase.get("start_at")) if scope == "phase" else wall_start
+            last = at(phase.get("end_at") or phase.get("observation_end_at")) if scope == "phase" else wall_end
+            for item in requests:
+                if item.get("scope") != scope or (scope == "phase" and item.get("phase_id") != phase_id):
+                    continue
+                moment = at(item.get("at"))
+                if not moment or not first or not last or not first <= moment <= last:
+                    continue
+                if scope == "orchestrator" and not in_session_window(windows, item.get("session_id"), moment, item.get("host")):
+                    continue
+                key = (item.get("host"), item.get("request_id"))
+                if key[0] and key[1] and len(owners[key]) == 1:
+                    unique.setdefault(key, item)
+            return list(unique.values())
+        for phase in llm_phases:
+            phase_requests = requests_for("phase", phase["phase_id"])
+            phase["cost"] = pricing.calculate(phase_requests, phase.get("requests"), phase.get("usage_complete") and phase.get("correlation_complete"), rates)
+            for part in phase.get("model_breakdown") or []:
+                items = [item for item in phase_requests if item.get("models") == [part.get("model")]]
+                part["cost"] = pricing.calculate(items, part.get("requests"), phase["cost"]["complete"], rates)
+        orchestrator = ocx.get("orchestrator")
+        if isinstance(orchestrator, dict):
+            orchestrator_requests = requests_for("orchestrator", None)
+            orchestrator["cost"] = pricing.calculate(orchestrator_requests, orchestrator.get("requests"), orchestrator.get("complete"), rates)
+            for part in orchestrator.get("model_breakdown") or []:
+                items = [item for item in orchestrator_requests if item.get("models") == [part.get("model")]]
+                part["cost"] = pricing.calculate(items, part.get("requests"), orchestrator["cost"]["complete"], rates)
+        costs = [phase["cost"] for phase in llm_phases]
+        known = [cost["known_usd"] for cost in costs if cost["known_usd"] is not None]
+        phase_cost = {"estimated_usd": sum(cost["estimated_usd"] for cost in costs) if costs and all(cost["complete"] for cost in costs) else None,
+                      "known_usd": sum(known) if known else None, "priced_requests": sum(cost["priced_requests"] for cost in costs),
+                      "complete": bool(costs and all(cost["complete"] for cost in costs)), "reasons": sorted({reason for cost in costs for reason in cost["reasons"]})}
+        combined_costs = [phase_cost, (orchestrator or {}).get("cost") or {}]
+        combined_known = [cost["known_usd"] for cost in combined_costs if cost.get("known_usd") is not None]
+        total_cost = {"estimated_usd": sum(cost["estimated_usd"] for cost in combined_costs) if all(cost.get("complete") for cost in combined_costs) else None,
+                      "known_usd": sum(combined_known) if combined_known else None,
+                      "priced_requests": sum(cost.get("priced_requests", 0) for cost in combined_costs),
+                      "complete": all(cost.get("complete", False) for cost in combined_costs),
+                      "reasons": sorted({reason for cost in combined_costs for reason in cost.get("reasons", [])})}
+    else:
+        phase_cost = None
+        total_cost = None
     return {
         "ocx": ocx,
-        "source": "versioned run phase events", "phases": phases, "usage": totals,
+        "source": "versioned run phase events", "phases": phases, "usage": totals, "cost": phase_cost, "total_cost": total_cost,
         "accounting_complete": event_complete and correlation_complete and usage_complete,
         "completeness": completeness, "coverage": coverage,
         "window": {"start": wall_start.isoformat() if wall_start else None,

@@ -9,6 +9,15 @@ def number(value):
     return f"{value:,}" if type(value) is int else str(value)
 
 
+def usd(cost):
+    cost = cost or {}
+    value = cost.get("estimated_usd")
+    if value is not None:
+        return f"${value:.6f}"
+    value = cost.get("known_usd")
+    return f"${value:.6f} (частично)" if value is not None else "недоступно"
+
+
 def cell(value):
     return str(value if value is not None else "—").replace("|", "\\|").replace("\n", " ")
 
@@ -43,7 +52,11 @@ def compact(report):
             lines.append(report["no_ship_note"])
         for repo, assessment in report.get("accuracy", {}).items():
             lines.append(f"- {cell(repo)}: recorded convergence={flag(assessment.get('converged'))}; не сертификат completion.")
-        lines += ["", "USD запуска недоступен: legacy session cost не является стоимостью этого запуска."]
+        cost = report.get("cost") or {}
+        if cost.get("available"):
+            lines += ["", f"USD за сессию: ${cost['total_cost_usd']:.6f}."]
+        else:
+            lines += ["", "USD запуска недоступен: legacy session cost не является стоимостью этого запуска."]
         return "\n".join(lines) + "\n"
 
     lines += ["", f"Текущая валидность completion: **{flag(telemetry.get('run_completed'))}**.",
@@ -133,8 +146,8 @@ def compact(report):
         lines.append(f"- Ограничение анализа: {cell(limitation)}")
 
     lines += ["", "## Фазы", "",
-              "| Фаза / repo / раунд | Статус | Configured model | Actual model | Источник | Requests | Fresh in | Output | Cache read | Cache write | Envelope, с | Usage полон | Учёт фазы полон |",
-              "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|"]
+              "| Фаза / repo / раунд | Статус | Configured model | Actual model | Источник | Requests | Fresh in | Output | Cache read | Cache write | Est. USD | Envelope, с | Usage полон | Учёт фазы полон |",
+              "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|"]
     phase_notes = []
     for phase in telemetry.get("phases", []):
         usage = phase.get("usage") or {}
@@ -146,7 +159,7 @@ def compact(report):
                   (phase.get("usage_source") or "неизвестно") if applicable else "не LLM-фаза",
                   number(phase.get("requests")) if applicable else "н/п", metric("input_tokens"),
                   metric("output_tokens"), metric("cache_read_input_tokens"), metric("cache_creation_input_tokens"),
-                  number(phase.get("duration_seconds")),
+                  usd(phase.get("cost")) if applicable else "н/п", number(phase.get("duration_seconds")),
                   flag(phase.get("usage_complete", phase.get("accounting_complete"))) if applicable else "н/п",
                   flag(phase.get("accounting_complete"))]
         lines.append("| " + " | ".join(cell(x) for x in values) + " |")
@@ -158,6 +171,8 @@ def compact(report):
         reasons = phase.get("usage_reasons") or []
         if reasons:
             phase_notes.append(f"- {cell(phase.get('phase_id'))}: " + "; ".join(cell(r) for r in reasons) + ".")
+        for reason in (phase.get("cost") or {}).get("reasons", []):
+            phase_notes.append(f"- {cell(phase.get('phase_id'))}: USD — {cell(reason)}.")
         for key, reason in (phase.get("identity_reasons") or {}).items():
             phase_notes.append(f"- {cell(phase.get('phase_id'))}: {cell(key)} — {cell(reason)}.")
         if applicable and phase.get("configured_model_reason"):
@@ -173,7 +188,7 @@ def compact(report):
                                f"requests={number(part.get('requests'))}, fresh input={number(amounts.get('input_tokens'))}, "
                                f"cache read={number(amounts.get('cache_read_input_tokens'))}, "
                                f"cache write={number(amounts.get('cache_creation_input_tokens'))}, "
-                               f"output={number(amounts.get('output_tokens'))}.")
+                               f"output={number(amounts.get('output_tokens'))}, USD={usd(part.get('cost'))}.")
         if phase.get("usage_disagreement"):
             phase_notes.append(f"- {cell(phase.get('phase_id'))}: сохранённые данные расходятся с локальным журналом: "
                                f"{cell(phase['usage_disagreement'])}.")
@@ -227,6 +242,7 @@ def compact(report):
                      f"cache read={number(orchestrator.get('cache_read_input_tokens'))}, "
                      f"cache write={number(orchestrator.get('cache_creation_input_tokens'))}, "
                      f"output={number(orchestrator.get('output_tokens'))}; "
+                     f"оценка USD={usd(orchestrator.get('cost'))}; "
                      f"полнота usage={flag(orchestrator.get('complete'))}; отдельно от agent phases.")
         if orchestrator.get("requests") is None and type(orchestrator.get("known_requests")) is int:
             lines.append(f"  - Известно запросов: {number(orchestrator['known_requests'])}; общий счётчик неполный.")
@@ -238,6 +254,8 @@ def compact(report):
                 lines.append(note)
         for reason in orchestrator.get("reasons", []):
             lines.append(f"  - {cell(reason)}")
+        for reason in (orchestrator.get("cost") or {}).get("reasons", []):
+            lines.append(f"  - USD — {cell(reason)}")
         for field, subtotal in (orchestrator.get("known_subtotals") or {}).items():
             if isinstance(subtotal, dict) and subtotal.get("known_requests", 0) < subtotal.get("observed_requests", 0):
                 lines.append(f"  - {cell(field)}: известная сумма {number(subtotal.get('tokens'))} в "
@@ -248,7 +266,7 @@ def compact(report):
                          f"fresh input={number(amounts.get('input_tokens'))}, "
                          f"cache read={number(amounts.get('cache_read_input_tokens'))}, "
                          f"cache write={number(amounts.get('cache_creation_input_tokens'))}, "
-                         f"output={number(amounts.get('output_tokens'))}.")
+                         f"output={number(amounts.get('output_tokens'))}, USD={usd(part.get('cost'))}.")
     other = ocx.get("other_sessions_in_window", {})
     if other:
         lines.append(f"- Другие доказанные сессии: {number(sum(item.get('requests', 0) for item in other.values()))} requests; исключены из учёта запуска.")
@@ -286,5 +304,5 @@ def compact(report):
         if warning not in seen:
             lines.append(f"- {cell(warning)}")
             seen.add(warning)
-    lines += ["", "USD недоступен: нет request-level USD источника. Известные токены не равны всему API bill."]
+    lines += ["", f"Оценка USD по этапам: {usd(telemetry.get('cost'))}. Всего с оркестратором: {usd(telemetry.get('total_cost'))}. Настроенные тарифы и доступные запросы."]
     return "\n".join(lines) + "\n"

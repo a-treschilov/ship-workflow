@@ -663,6 +663,8 @@ def build_phases(main, subagent_models):
             "output_tokens": res["output_tokens"],
             "cache_read": res["cache_read"],
             "cache_write": res["cache_write"],
+            "cost": {"estimated_usd": None, "known_usd": None, "priced_requests": 0,
+                     "complete": False, "reasons": ["Legacy phase usage is not request-attributed"]},
             "tool_uses": res["tool_uses"],
             "duration_ms": res["duration_ms"],
             "tool_stats": res["tool_stats"],
@@ -823,7 +825,7 @@ def main():
     ap.add_argument("--run", default="latest", help="run-id prefix under plans/.ship-runs, or 'latest'")
     ap.add_argument("--workspace", help="project root containing plans and installed workflow")
     ap.add_argument("--session", help="session-id prefix; overrides the run's recorded session")
-    ap.add_argument("--no-cost", action="store_true", help="skip legacy CCR cost enrichment")
+    ap.add_argument("--no-cost", action="store_true", help="omit USD estimates and skip legacy CCR cost enrichment")
     formats = ap.add_mutually_exclusive_group()
     formats.add_argument("--json", action="store_true", help="emit JSON (default; kept for clarity)")
     formats.add_argument("--format", choices=("json", "compact"), default="json", help="output presentation")
@@ -850,7 +852,8 @@ def main():
             project = session_path.parent
         else:
             project = PROJECT_DIR
-        telemetry = module.analyze(run_dir, project, session_path.stem if args.session else None, WORKSPACE)
+        telemetry = module.analyze(run_dir, project, session_path.stem if args.session else None, WORKSPACE,
+                                   calculate_cost=not args.no_cost)
         insight_spec = importlib.util.spec_from_file_location("run_insights", Path(__file__).with_name("insights.py"))
         insight_module = importlib.util.module_from_spec(insight_spec)
         insight_spec.loader.exec_module(insight_module)
@@ -860,7 +863,7 @@ def main():
             "plan_path": run_meta.get("plan_path"), "schema_version": 2,
             "history_available": True, "accuracy": report_module().reconcile_accuracy(scan_run_history(run_dir), telemetry),
             "telemetry": telemetry, "phases": telemetry["phases"], "insights": insights,
-            "cost": {"available": False, "reason": "No request-level USD attribution; session cost is not run cost"},
+            "cost": telemetry.get("cost"),
             "suggestions": telemetry["warnings"],
         }
         emit_report(report, args.format)
@@ -872,6 +875,9 @@ def main():
     main_scan = scan_main_transcript(session_path)
     subagent_models, subagent_reports = scan_subagents(session_path)
     phases = build_phases(main_scan, subagent_models)
+    if args.no_cost:
+        for phase in phases:
+            phase.pop("cost", None)
     ladders = scan_run_history(run_dir)
     if not ladders:
         subagent_reports = enrich_reports(subagent_reports, main_scan["spawns"])

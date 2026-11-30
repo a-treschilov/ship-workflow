@@ -156,7 +156,7 @@ class Viewer:
         analyzer = self.workspace / '.agents/skills/ship-analyze/analyze.py'
         try:
             proc = subprocess.run([sys.executable, '-I', '-B', str(analyzer), '--workspace', str(self.workspace),
-                                   '--workflow', workflow, '--run', name, '--no-cost'], capture_output=True, text=True, timeout=120)
+                                   '--workflow', workflow, '--run', name], capture_output=True, text=True, timeout=120)
             if proc.returncode:
                 raise ValueError(proc.stderr.strip() or 'Analysis failed')
             data = json.loads(proc.stdout)

@@ -1097,6 +1097,33 @@ class CodexTelemetryTests(unittest.TestCase):
         self.assertEqual([15, 20], [part["usage"]["input_tokens"] for part in phase["model_breakdown"]])
         self.assertEqual([0, 0], [part["usage"]["cache_creation_input_tokens"] for part in phase["model_breakdown"]])
 
+    def test_mixed_model_cost_uses_overrides_and_deduplicates_replayed_requests(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        rates = {
+            "model-a": {"input_tokens": 1, "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 3, "output_tokens": 4},
+            "model-b": {"input_tokens": 5, "cache_read_input_tokens": 6,
+                        "cache_creation_input_tokens": 7, "output_tokens": 8},
+        }
+        self.save(workspace / ".agents/model-pricing.json", rates)
+        self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")
+        self.rollout("root-1", cwd=str(workspace))
+        first = self.usage(20, 5, 0, 3, 23)
+        second = self.usage(30, 10, 0, 4, 34)
+        self.rollout("child-1", agent_path="/root/author", parent="root-1",
+                     turn_contexts=[("2026-10-12T00:00:00Z", "model-a"), ("2026-10-12T00:00:35Z", "model-b")],
+                     events=[("2026-10-12T00:00:30Z", first, {"total_tokens": 23}),
+                             ("2026-10-12T00:00:31Z", first, {"total_tokens": 23}),
+                             ("2026-10-12T00:00:40Z", second, {"total_tokens": 57})])
+        phase = telemetry.analyze(self.run, self.project, workspace=workspace)["phases"][0]
+        expected = [(15 * 1 + 5 * 2 + 3 * 4) / 1_000_000,
+                    (20 * 5 + 10 * 6 + 4 * 8) / 1_000_000]
+        self.assertEqual(2, phase["cost"]["priced_requests"])
+        self.assertAlmostEqual(sum(expected), phase["cost"]["estimated_usd"])
+        for part, amount in zip(phase["model_breakdown"], expected):
+            self.assertAlmostEqual(amount, part["cost"]["estimated_usd"])
+
     def test_codex_phase_without_events_is_null(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")
         self.rollout("root-1", cwd=str(WORKSPACE))
