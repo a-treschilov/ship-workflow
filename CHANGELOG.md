@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-### Bug Fixes
-
-- Accept approved plan-gap grants for registered requirements across repositories and validate grant history before writing.
+## v1.11.0 - 2026-11-30
 
 ### New Features
 
 - Estimate model token costs in USD for run phases and orchestrator usage using public or project-configured rates.
+
+### Bug Fixes
+
+- Accept approved plan-gap grants for registered requirements across repositories and validate grant history before writing.
 
 ## v1.10.0 - 2026-11-30
 
