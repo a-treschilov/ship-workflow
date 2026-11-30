@@ -2185,11 +2185,399 @@ def requirement_amendment(value, contract_path, path, previous_path):
     return a
 
 
+def validate_fix_amendment_criteria(value, criteria):
+    """Validate additional mandatory criteria without changing the frozen contract."""
+    identifiers = unique_ids(criteria, "amendment criteria")
+    require(identifiers, "Amendment needs at least one criterion")
+    existing = {item["id"] for item in value["criteria"]}
+    for group in ("required_gates", "pre_review_checks", "preflight_checks"):
+        for checks in value[group].values():
+            existing.update(item["id"] for item in checks)
+    existing.update(item["id"] for item in value.get("prerequisites", []))
+    require(not identifiers & existing, "Amendment criterion IDs already exist")
+    repos = value["repos"]
+    for criterion in criteria:
+        require(criterion.get("mandatory") is True, "Amendment criteria must be mandatory")
+        require(criterion.get("kind") in {"static", "empirical"}, "Invalid amendment criterion kind")
+        participants = criterion.get("repos")
+        require(isinstance(participants, list) and participants and len(participants) == len(set(participants))
+                and set(participants) <= set(repos), "Invalid amendment criterion repos")
+        for field in ("requirement", "source", "verification", "environment", "data_scope"):
+            state.text(criterion.get(field), "amendment criterion " + field)
+        if "assessment_repo" in criterion:
+            require(len(participants) > 1 and criterion["assessment_repo"] in participants
+                    and criterion["assessment_repo"] == max(participants, key=repos.index),
+                    "Amendment assessment must belong to the last participating repo")
+            for participant in participants:
+                require(any(item.get("mandatory") and item.get("repos") == [participant]
+                            and "assessment_repo" not in item for item in [*value["criteria"], *criteria]),
+                        f"Deferred amendment criterion needs a local criterion for {participant}")
+
+
+def validate_fix_amendment_request(contract_path, value, approval, previous_sha256):
+    """Check an approval against the current contract and every repository history."""
+    require(value["workflow"] == "fix", "Requirement additions require a fix run")
+    require(isinstance(approval, dict) and approval.get("schema_version") == VERSION
+            and approval.get("run_id") == value["run_id"] and approval.get("workflow") == "fix",
+            "Amendment belongs to a different run")
+    require(approval.get("contract_sha256") == guarded_sha(contract_path, value),
+            "Amendment contract changed")
+    require("previous_amendment_sha256" in approval
+            and approval["previous_amendment_sha256"] == previous_sha256,
+            "Amendment predecessor changed")
+    require(approval.get("approved_by") == "user" and approval.get("decision") == "approve",
+            "Amendment needs user approval")
+    for field in ("user_question", "user_answer", "reason"):
+        state.text(approval.get(field), "amendment " + field)
+    approved_at = timestamp(approval.get("approved_at"))
+    require(approved_at <= datetime.now(timezone.utc), "Invalid amendment time")
+    anchors = approval.get("previous_states")
+    require(isinstance(anchors, dict) and set(anchors) == set(value["repos"]),
+            "Amendment must bind every repository")
+    validate_fix_amendment_criteria(value, approval.get("criteria"))
+    root = Path(contract_path).parent
+    require(not guarded_exists(root / "completion.json", value), "Completed run cannot be amended")
+    require_unreserved(value, contract_path)
+    telemetry = guard_path(root / "telemetry", value)
+    if guarded_exists(telemetry, value):
+        for name in guarded_names(telemetry, value):
+            if not name.endswith("-start.json"):
+                continue
+            start_path = guard_path(telemetry / name, value)
+            start = guarded_load(start_path, value)
+            end_path = guard_path(telemetry / (name[:-len("-start.json")] + "-end.json"), value)
+            require(guarded_exists(end_path, value), "Amendment blocked by an open phase")
+            end = guarded_load(end_path, value)
+            require(start.get("event") == "phase-start" and end.get("event") == "phase-end"
+                    and start.get("phase_id") == end.get("phase_id")
+                    and start.get("run_id") == end.get("run_id") == value["run_id"]
+                    and start.get("repo") == end.get("repo")
+                    and start.get("phase") == end.get("phase")
+                    and timestamp(start.get("at")) <= timestamp(end.get("at")),
+                    "Amendment blocked by an invalid phase")
+    for repo in value["repos"]:
+        anchor = anchors[repo]
+        require(isinstance(anchor, dict), "Invalid amendment state binding")
+        audit = validate_history(contract_path, repo)
+        require(anchor.get("path") == audit["state_path"] and anchor.get("sha256") == audit["state_sha256"]
+                and anchor.get("history_sha256") == audit["history_sha256"],
+                "Amendment repository history changed")
+        current = guarded_load(audit["state_path"], value)
+        require(timestamp(current["at"]) <= approved_at, "Amendment predates repository state")
+        fresh(value, repo, current["source_manifest"],
+              sorted(set(current["scope"]) | set(current["source_scope"])), current["excludes"])
+
+
+def fix_amendment_records(contract_path, value):
+    """Read registered fix additions from the coordinator's immutable history."""
+    if value["workflow"] != "fix":
+        return []
+    root = Path(contract_path).parent
+    coordinator = value["repos"][0]
+    events = history(root / coordinator, value)
+    effective = copy.deepcopy(value)
+    records = []
+    previous_hash = None
+    for index, (_, path, event) in enumerate(events):
+        if event.get("fix_requirement_amendment_applied") is not True:
+            continue
+        require(index > 0, "Amendment registration must follow initialization")
+        previous_path, previous = events[index - 1][1:]
+        transient = {"at", "sequence", "artifact_hashes", "fix_requirement_amendment_path",
+                     "fix_requirement_amendment_sha256", "fix_requirement_amendment_applied",
+                     "budget_grant", "budget_grant_applied", "deferral_applied", "amendment_applied",
+                     "gate_correction_reason"}
+        require({k: v for k, v in event.items() if k not in transient}
+                == {k: v for k, v in previous.items() if k not in transient},
+                "Amendment registration changed lifecycle context")
+        amendment_path = run_local_evidence_path(event.get("fix_requirement_amendment_path"), root,
+                                                 value, "Requirement amendment")
+        amendment_hash = guarded_sha(amendment_path, value)
+        require(event.get("fix_requirement_amendment_sha256") == amendment_hash
+                and event.get("artifact_hashes", {}).get(str(amendment_path)) == amendment_hash,
+                "Amendment registration seal mismatch")
+        approval = guarded_load(amendment_path, value)
+        require(isinstance(approval, dict) and approval.get("schema_version") == VERSION
+                and approval.get("run_id") == value["run_id"] and approval.get("workflow") == "fix"
+                and approval.get("contract_sha256") == guarded_sha(contract_path, value)
+                and "previous_amendment_sha256" in approval
+                and approval["previous_amendment_sha256"] == previous_hash,
+                "Invalid amendment identity or chain")
+        require(approval.get("approved_by") == "user" and approval.get("decision") == "approve",
+                "Amendment needs user approval")
+        for field in ("user_question", "user_answer", "reason"):
+            state.text(approval.get(field), "amendment " + field)
+        approved_at = timestamp(approval.get("approved_at"))
+        require(approved_at <= timestamp(event["at"]), "Amendment approved after registration")
+        anchors = approval.get("previous_states")
+        require(isinstance(anchors, dict) and set(anchors) == set(value["repos"]),
+                "Amendment must bind every repository")
+        for repo, anchor in anchors.items():
+            require(isinstance(anchor, dict), "Invalid amendment state binding")
+            candidates = history(root / repo, value)
+            matches = [(state_path, record) for _, state_path, record in candidates
+                       if str(state_path) == anchor.get("path")]
+            require(len(matches) == 1 and guarded_sha(matches[0][0], value) == anchor.get("sha256")
+                    and event.get("artifact_hashes", {}).get(str(matches[0][0])) == anchor["sha256"]
+                    and timestamp(matches[0][1]["at"]) <= approved_at,
+                    "Amendment state binding changed")
+            for _, state_path, _ in candidates:
+                require(event.get("artifact_hashes", {}).get(str(state_path)) == guarded_sha(state_path, value),
+                        "Amendment history prefix changed")
+                if state_path == matches[0][0]:
+                    break
+            if repo == coordinator:
+                require(matches[0][0] == previous_path, "Amendment coordinator state changed")
+            state.text(anchor.get("history_sha256"), "amendment history hash")
+        validate_fix_amendment_criteria(effective, approval.get("criteria"))
+        effective["criteria"].extend(copy.deepcopy(approval["criteria"]))
+        records.append({"path": str(amendment_path), "sha256": amendment_hash,
+                        "state_path": str(path), "at": event["at"],
+                        "criteria": copy.deepcopy(approval["criteria"])})
+        previous_hash = amendment_hash
+    return records
+
+
+def register_fix_amendment(contract_path, approval):
+    """Publish a user-approved addition and its coordinator history event under the run lock."""
+    approval = copy.deepcopy(approval)
+    value = contract(contract_path)
+    registrations = value.get("_fix_amendments", [])
+    if registrations and guarded_load(registrations[-1]["path"], value) == approval:
+        latest = registrations[-1]
+        return {key: latest[key] for key in ("path", "sha256", "state_path")}
+    previous_hash = registrations[-1]["sha256"] if registrations else None
+    validate_fix_amendment_request(contract_path, value, approval, previous_hash)
+    root = Path(contract_path).parent
+    coordinator = value["repos"][0]
+    events = history(root / coordinator, value)
+    previous_path, previous = events[-1][1:]
+    sequence = len(registrations) + 1
+    directory = root / "requirement-amendments"
+    payload = (json.dumps(approval, indent=2, ensure_ascii=True) + "\n").encode()
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    output = directory / f"{sequence}-{expected_hash}.json"
+    require_writable_run(output, contract_path, value)
+    if guarded_exists(output, value):
+        require(guarded_load(output, value) == approval, "Unpublished amendment input differs")
+    else:
+        state.write_once(output, approval, pinned=bool(read_policy(value)))
+    amendment_hash = guarded_sha(output, value)
+    require(amendment_hash == expected_hash, "Amendment changed during registration")
+    validate_fix_amendment_request(contract_path, value, approval, previous_hash)
+    seals = dict(previous.get("artifact_hashes", {}))
+    for repo in value["repos"]:
+        anchor = approval["previous_states"][repo]
+        for _, state_path, _ in history(root / repo, value):
+            seals[str(state_path)] = guarded_sha(state_path, value)
+            if str(state_path) == anchor["path"]:
+                break
+    seals[str(output)] = amendment_hash
+    event = {**previous, "sequence": len(events) + 1, "at": datetime.now(timezone.utc).isoformat(),
+             "fix_requirement_amendment_path": str(output),
+             "fix_requirement_amendment_sha256": amendment_hash,
+             "fix_requirement_amendment_applied": True, "artifact_hashes": seals}
+    for field in ("budget_grant", "budget_grant_applied", "deferral_applied", "amendment_applied",
+                  "gate_correction_reason"):
+        event.pop(field, None)
+    state.write_once(root / coordinator / f"state-{len(events) + 1}.json", event,
+                     pinned=bool(read_policy(value)))
+    return {"path": str(output), "sha256": amendment_hash,
+            "state_path": str(root / coordinator / f"state-{len(events) + 1}.json")}
+
+
 def requirement_amendment_suffix(value, criterion_id):
     """Amendment hashes at least as new as the last amendment that touched the criterion."""
     amendments = value.get("_amendments") or []
     touches = [i for i, applied in enumerate(amendments) if applied["criterion_id"] == criterion_id]
     return {amendments[touches[-1]]["sha256"]} if touches else set()
+
+
+def amended_dependency_bindings(value, repo, record, criterion, *, historical=False):
+    """Check all participating repositories against their current full lifecycle scope."""
+    dependencies = set(criterion["repos"]) - {repo}
+    manifests = record.get("dependency_manifests", {})
+    bindings = record.get("dependency_state_bindings", {})
+    require(isinstance(manifests, dict) and dependencies <= set(manifests),
+            "Missing cross-repo source binding")
+    require(isinstance(bindings, dict) and set(bindings) == dependencies,
+            "Missing cross-repo state bindings")
+    paths = []
+    root = Path(value["_contract_path"]).parent
+    for dependency in sorted(dependencies):
+        events = history(root / dependency, value)
+        require(events, f"Missing dependency history: {dependency}")
+        binding = bindings[dependency]
+        require(isinstance(binding, dict), "Invalid cross-repo state binding")
+        matches = [(path, event) for _, path, event in events if str(path) == binding.get("state_path")]
+        require(len(matches) == 1 and guarded_sha(matches[0][0], value) == binding.get("state_sha256"),
+                "Cross-repo state changed")
+        state_path, observed = matches[0]
+        if not historical:
+            require(state_path == events[-1][1], "Cross-repo state is stale")
+        scope = sorted(set(observed.get("scope", [])) | set(observed.get("source_scope", [])))
+        require(scope, f"Missing dependency source scope: {dependency}")
+        dependency_path = absolute_file(manifests[dependency], value)
+        require(guarded_sha(dependency_path, value) == binding.get("manifest_sha256"),
+                "Cross-repo manifest changed")
+        final = manifest(value, dependency, dependency_path)
+        state.match_source(final, event_manifest(value, dependency, observed), repo_read_excludes(value, dependency))
+        if not historical:
+            fresh(value, dependency, dependency_path, scope, observed.get("excludes", []))
+        paths.extend([str(dependency_path), str(state_path)])
+    return paths
+
+
+def bind_amended_dependencies(value, repo, record, criterion):
+    """Bind recorded dependency manifests to the current immutable repository states."""
+    require("dependency_state_bindings" not in record, "Dependency state bindings are generated by the helper")
+    manifests = record.get("dependency_manifests", {})
+    dependencies = set(criterion["repos"]) - {repo}
+    require(isinstance(manifests, dict) and dependencies <= set(manifests), "Missing cross-repo source binding")
+    root = Path(value["_contract_path"]).parent
+    bindings = {}
+    for dependency in sorted(dependencies):
+        events = history(root / dependency, value)
+        require(events, f"Missing dependency history: {dependency}")
+        state_path = events[-1][1]
+        manifest_path = absolute_file(manifests[dependency], value)
+        bindings[dependency] = {"state_path": str(state_path), "state_sha256": guarded_sha(state_path, value),
+                                "manifest_sha256": guarded_sha(manifest_path, value)}
+    record["dependency_state_bindings"] = bindings
+    return amended_dependency_bindings(value, repo, record, criterion)
+
+
+def amended_execution_binding(value, repo, record, criterion, *, historical=False):
+    """Validate an added empirical requirement against the runner's sealed phase and result."""
+    require(criterion["kind"] == "empirical", "Added static requirement needs checker inspection")
+    root = Path(value["_contract_path"]).parent
+    path = run_local_evidence_path(record.get("amended_execution_path"), root, value, "Requirement execution")
+    execution = guarded_load(path, value)
+    bound(value, repo, execution)
+    require(execution.get("criterion_id") == criterion["id"], "Wrong requirement execution")
+    matching = [item for item in value["_fix_amendments"] if criterion["id"] in
+                {entry["id"] for entry in item["criteria"]}]
+    require(len(matching) == 1 and execution.get("amendment_sha256") == matching[0]["sha256"]
+            and record.get("amendment_sha256") == matching[0]["sha256"], "Wrong requirement amendment binding")
+    for field in ("command", "exit_code", "before_manifest", "after_manifest", "dependency_manifests",
+                  "dependency_state_bindings"):
+        require(record.get(field) == execution.get(field), "Requirement execution differs: " + field)
+    require(execution.get("artifact_paths") == record.get("artifact_paths"),
+            "Requirement execution artifacts differ")
+    start_path = run_local_evidence_path(execution.get("phase_start_path"), root, value, "Requirement phase")
+    start = guarded_load(start_path, value)
+    phase_id = start.get("phase_id")
+    require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id)
+            and start_path.resolve() == (root / "telemetry" / f"{phase_id}-start.json").resolve(),
+            "Invalid requirement phase")
+    end_path = absolute_file(root / "telemetry" / f"{phase_id}-end.json", value)
+    end = guarded_load(end_path, value)
+    require(start.get("event") == "phase-start" and end.get("event") == "phase-end"
+            and start.get("phase") == end.get("phase") == "requirement-check"
+            and start.get("repo") == end.get("repo") == repo
+            and start.get("run_id") == end.get("run_id") == value["run_id"]
+            and matching[0]["sha256"] in start.get("fix_amendment_sha256s", [])
+            and execution.get("phase_start_sha256") == guarded_sha(start_path, value)
+            and end.get("start_sha256") == guarded_sha(start_path, value)
+            and end.get("checkpoint_path") == str(path)
+            and end.get("checkpoint_sha256") == guarded_sha(path, value)
+            and end.get("status") == ("passed" if execution.get("exit_code") == 0 else "failed"),
+            "Requirement execution phase is not bound to its result")
+    snapshot = start.get("fix_checker_state")
+    require(isinstance(snapshot, dict), "Requirement phase lacks a source binding")
+    snapshot_path = run_local_evidence_path(snapshot.get("path"), root, value, "Requirement source state")
+    require(snapshot_path.parent.resolve() == (root / repo).resolve()
+            and guarded_sha(snapshot_path, value) == snapshot.get("sha256")
+            and any(path.resolve() == snapshot_path.resolve() for _, path, _ in history(root / repo, value)),
+            "Requirement source state changed")
+    source = event_manifest(value, repo, guarded_load(snapshot_path, value))
+    require(source["fingerprint"] == snapshot.get("source_fingerprint"), "Requirement source fingerprint changed")
+    for field in ("before_manifest", "after_manifest"):
+        state.match_source(manifest(value, repo, execution[field]), source, repo_read_excludes(value, repo))
+    require(timestamp(start["at"]) >= timestamp(matching[0]["at"])
+            and timestamp(end["at"]) >= timestamp(start["at"]), "Requirement phase predates amendment")
+    hashes = execution.get("artifact_hashes")
+    expected = {execution["before_manifest"], execution["after_manifest"], *execution["artifact_paths"],
+                *execution.get("dependency_manifests", {}).values()}
+    require(isinstance(hashes, dict) and set(hashes) == expected, "Requirement execution artifacts are incomplete")
+    check_seals(hashes, value)
+    dependencies = amended_dependency_bindings(value, repo, record, criterion, historical=historical)
+    return [str(path), str(start_path), str(end_path), matching[0]["path"], matching[0]["state_path"], *dependencies]
+
+
+def amended_static_binding(value, repo, record, criterion, *, historical=False):
+    """Bind a static added requirement to the independent checker's returned inspection."""
+    require(criterion["kind"] == "static" and record.get("producer") == "checker",
+            "Added static requirement needs checker inspection")
+    root = Path(value["_contract_path"]).parent
+    path = run_local_evidence_path(record.get("checker_inspection_path"), root, value, "Checker inspection")
+    inspection = guarded_load(path, value)
+    bound(value, repo, inspection)
+    for field in ("claims", "kind", "producer", "status", "assertion", "environment", "data_scope",
+                  "before_manifest", "after_manifest", "artifact_paths", "dependency_manifests", "amendment_sha256"):
+        require(record.get(field) == inspection.get(field), "Checker inspection differs: " + field)
+    state.text(inspection.get("assertion"), "checker assertion")
+    sites = inspection.get("sites")
+    require(isinstance(sites, list) and sites and all(isinstance(site, str) and site.strip() for site in sites),
+            "Checker inspection needs observed sites")
+    matching = [item for item in value["_fix_amendments"] if criterion["id"] in
+                {entry["id"] for entry in item["criteria"]}]
+    require(len(matching) == 1 and inspection.get("amendment_sha256") == matching[0]["sha256"],
+            "Wrong requirement amendment binding")
+    phase_id = inspection.get("checker_phase_id")
+    require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id), "Invalid checker phase ID")
+    start_path = absolute_file(root / "telemetry" / f"{phase_id}-start.json", value)
+    end_path = absolute_file(root / "telemetry" / f"{phase_id}-end.json", value)
+    start, end = guarded_load(start_path, value), guarded_load(end_path, value)
+    require(start.get("phase") == end.get("phase") == "checker"
+            and start.get("event") == "phase-start" and end.get("event") == "phase-end"
+            and start.get("repo") == end.get("repo") == repo
+            and start.get("run_id") == end.get("run_id") == value["run_id"]
+            and matching[0]["sha256"] in start.get("fix_amendment_sha256s", [])
+            and end.get("start_sha256") == guarded_sha(start_path, value)
+            and end.get("checkpoint_path") == str(path) and end.get("checkpoint_sha256") == guarded_sha(path, value)
+            and end.get("status") == "passed" and isinstance(end.get("agent_id"), str) and end["agent_id"].strip(),
+            "Checker phase does not bind the inspection")
+    require_independent_checker(value, end["agent_id"])
+    require(timestamp(start["at"]) >= timestamp(matching[0]["at"])
+            and timestamp(end["at"]) >= timestamp(start["at"]), "Checker phase predates amendment")
+    snapshot = start.get("fix_checker_state")
+    require(isinstance(snapshot, dict), "Checker phase lacks a source binding")
+    snapshot_path = run_local_evidence_path(snapshot.get("path"), root, value, "Checker source state")
+    require(snapshot_path.parent.resolve() == (root / repo).resolve()
+            and guarded_sha(snapshot_path, value) == snapshot.get("sha256")
+            and any(candidate.resolve() == snapshot_path.resolve() for _, candidate, _ in history(root / repo, value)),
+            "Checker source state changed")
+    source = event_manifest(value, repo, guarded_load(snapshot_path, value))
+    require(source["fingerprint"] == snapshot.get("source_fingerprint"), "Checker source fingerprint changed")
+    for field in ("before_manifest", "after_manifest"):
+        state.match_source(manifest(value, repo, record[field]), source, repo_read_excludes(value, repo))
+    dependencies = amended_dependency_bindings(value, repo, record, criterion, historical=historical)
+    return [str(path), str(start_path), str(end_path), str(snapshot_path), matching[0]["path"],
+            matching[0]["state_path"], *dependencies]
+
+
+def require_independent_checker(value, agent_id):
+    """Reject a checker who authored repository or slice implementation in this run."""
+    state.text(agent_id, "checker agent ID")
+    root = Path(value["_contract_path"]).parent
+    authors = set()
+    for repo in value["repos"]:
+        directory = root / repo
+        histories = [directory]
+        slices = directory / "slices"
+        if guarded_exists(slices, value):
+            histories.extend(slices / name for name in guarded_names(slices, value)
+                             if guard_path(slices / name, value).is_dir())
+        for item in histories:
+            for _, _, event in history(item, value):
+                for field in ("original_agent_id", "current_author_agent_id", "author_agent_id"):
+                    if event.get(field):
+                        authors.add(event[field])
+                slice_authors = event.get("slice_authors", {})
+                if isinstance(slice_authors, dict):
+                    authors.update(author for author in slice_authors.values() if isinstance(author, str))
+    require(agent_id not in authors, "Checker must be independent of every implementation author")
 
 
 def continuity_declarations(value, *, historical=False):
@@ -2234,7 +2622,7 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
     require(isinstance(value, dict), "Contract must be an object")
     require("slicer_draft" not in value or (slicer_draft and draft is not None and value["slicer_draft"] is True),
             "Slicer draft is not a lifecycle contract")
-    require(not {"_amendment", "_contract_path", "_read_policy", "_setup_replacements", "_pending_replacement"} & value.keys(),
+    require(not {"_amendment", "_fix_amendments", "_contract_path", "_read_policy", "_setup_replacements", "_pending_replacement"} & value.keys(),
             "Contract cannot define internal state")
     if inherited_policy:
         value = with_read_policy(value, inherited_policy)
@@ -2467,6 +2855,10 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
         base = value["original_review_base"]
         successor_review_base(value, base["repo"], path, None, base["first_touch_baseline"],
                               lineage_cache=lineage_cache)
+    if value["workflow"] == "fix" and draft is None:
+        value["_fix_amendments"] = fix_amendment_records(path, value)
+        for registration in value["_fix_amendments"]:
+            value["criteria"].extend(copy.deepcopy(registration["criteria"]))
     return value
 
 
@@ -2985,6 +3377,8 @@ def proof(value, repo, path, final, identifier, producer=None, expected_status="
     for claim in claims:
         state.text(claim.get("assertion"), "claim assertion")
     require(identifier in {x["id"] for x in claims}, "Evidence does not prove requested criterion")
+    is_fix_addition = any(identifier in {item["id"] for item in registration["criteria"]}
+                          for registration in value.get("_fix_amendments", []))
     if requirement_amendment_suffix(value, identifier):
         require(record.get("amendment_sha256") in requirement_amendment_suffix(value, identifier),
                 "Evidence lacks amendment binding")
@@ -3009,6 +3403,9 @@ def proof(value, repo, path, final, identifier, producer=None, expected_status="
     else:
         require(all(historical_seals.get(str(Path(p))) == digest for p, digest in hashes.items()),
                 "Historical evidence does not match its state seals")
+    if is_fix_addition:
+        validate_added = amended_execution_binding if expected["kind"] == "empirical" else amended_static_binding
+        paths += validate_added(value, repo, record, expected, historical=historical_seals is not None)
     validate_input_binding(value, repo, record, historical=historical_seals is not None)
     if delivery is not UNSPECIFIED_DELIVERY:
         match_delivery_reference(record, delivery)
@@ -3016,7 +3413,7 @@ def proof(value, repo, path, final, identifier, producer=None, expected_status="
             require(hashes.get(delivery["path"]) == delivery["sha256"], "Deliverable manifest must be sealed in evidence")
     else:
         validate_delivery_reference(value, repo, record, historical=historical_seals is not None)
-    for dependency, dependency_path in record.get("dependency_manifests", {}).items():
+    for dependency, dependency_path in (() if is_fix_addition else record.get("dependency_manifests", {}).items()):
         require(dependency in value["repos"], "Unknown evidence dependency")
         dep = manifest(value, dependency, dependency_path)
         if historical_seals is None:
@@ -3316,6 +3713,48 @@ def assessment(value, repo, path, final, initial=None, *, delivery=None):
     allowed = {"checker"} if value["workflow"] == "ship" else {"checker", "orchestrator"}
     require(result.get("producer") in allowed, "Acceptance cannot be self-certified by implementer")
     require(result.get("requirements_match") is True, "Approved requirements not semantically confirmed")
+    required_ids = {criterion["id"] for criterion in criteria_for(value, repo)}
+    fix_additions = [addition for addition in value.get("_fix_amendments", [])
+                     if required_ids & {criterion["id"] for criterion in addition["criteria"]}]
+    if fix_additions:
+        require(result.get("producer") == "checker", "Added requirements need an independent checker")
+        require(result.get("fix_requirement_amendment_sha256s") == [item["sha256"] for item in fix_additions],
+                "Checker assessment does not bind all applicable requirement amendments")
+        phase_id = result.get("checker_phase_id")
+        require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id),
+                "Added requirements need a checker phase")
+        root = Path(value["_contract_path"]).parent
+        start_path = root / "telemetry" / f"{phase_id}-start.json"
+        end_path = root / "telemetry" / f"{phase_id}-end.json"
+        start = guarded_load(absolute_file(start_path, value), value)
+        end = guarded_load(absolute_file(end_path, value), value)
+        require(start.get("phase") == end.get("phase") == "checker"
+                and start.get("event") == "phase-start" and end.get("event") == "phase-end"
+                and end.get("status") == "passed" and end.get("start_sha256") == guarded_sha(start_path, value)
+                and start.get("run_id") == end.get("run_id") == value["run_id"]
+                and start.get("repo") == end.get("repo") == repo
+                and set(result["fix_requirement_amendment_sha256s"]) <= set(start.get("fix_amendment_sha256s", []))
+                and end.get("checkpoint_path") == str(absolute_file(path, value))
+                and end.get("checkpoint_sha256") == guarded_sha(path, value)
+                and isinstance(end.get("agent_id"), str) and bool(end["agent_id"].strip()),
+                "Checker phase does not bind the assessment")
+        require_independent_checker(value, end["agent_id"])
+        handoff = start.get("fix_checker_evidence_hashes")
+        require(isinstance(handoff, dict), "Checker phase lacks evidence handoff")
+        for row in result.get("criteria", []):
+            for evidence_path in row.get("evidence_paths", []):
+                evidence = absolute_file(evidence_path, value)
+                require(handoff.get(str(evidence)) == guarded_sha(evidence, value),
+                        "Checker did not inspect the recorded evidence")
+        checker_state = start.get("fix_checker_state")
+        require(isinstance(checker_state, dict)
+                and checker_state.get("source_fingerprint") == final["fingerprint"],
+                "Checker inspected a different source")
+        checker_state_path = run_local_evidence_path(checker_state.get("path"), root, value, "Checker state")
+        require(checker_state_path.parent == root / repo
+                and guarded_sha(checker_state_path, value) == checker_state.get("sha256")
+                and any(candidate == checker_state_path for _, candidate, _ in history(root / repo, value)),
+                "Checker state binding changed")
     if value.get("_amendment"):
         require(result.get("amendment_sha256") == value["_amendment"]["sha256"],
                 "Checker must independently assess the amended requirement")
@@ -3323,7 +3762,7 @@ def assessment(value, repo, path, final, initial=None, *, delivery=None):
     ids = [r.get("criterion_id") for r in rows]
     require(len(set(ids)) == len(ids), "Duplicate acceptance assessments")
     require({c["id"] for c in criteria_for(value, repo)} <= set(ids), "Missing acceptance assessment")
-    sealed = [path]
+    sealed = [path] + ([str(start_path), str(end_path), str(checker_state_path)] if fix_additions else [])
     for row in rows:
         spec(value, repo, row["criterion_id"])
         require(row.get("implementation") == "met" and row.get("verification") == "verified",
@@ -3365,6 +3804,13 @@ def history(directory, value=None):
     events.sort()
     require([e[0] for e in events] == list(range(1, len(events) + 1)), "Broken lifecycle event sequence")
     return events
+
+
+def prior_lifecycle_event(events):
+    """Return the event before the latest non-registration lifecycle state."""
+    lifecycle = [item for item in events if not item[2].get("fix_requirement_amendment_applied")]
+    require(len(lifecycle) >= 2, "Missing preceding lifecycle state")
+    return lifecycle[-2]
 
 
 def capture_policy(contract_path, repo):
@@ -3500,7 +3946,8 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
     sequence, path, event = events[index]
     require(path.resolve().parent == path.parent.resolve(), "Gate-fix state is outside its repo history")
     previous = events[index - 1][2] if index else {}
-    repair = event["status"] == "edited-unverified" and event.get("action") == "gate-fix"
+    repair = (event["status"] == "edited-unverified" and event.get("action") == "gate-fix"
+              and not event.get("fix_requirement_amendment_applied"))
     if repair:
         require(index > 0, "Gate fix needs a preceding lifecycle state")
         gate_failure_proof(lineage.value, lineage.repo, event.get("gate_failure_path"), previous,
@@ -4150,6 +4597,13 @@ def review_budget(events, contract_path=None, value=None, repo=None, visited_con
     state_hashes = []
     contract_seal = (str(contract_path), sha(contract_path)) if gate_lineage is not None else None
     run_root = Path(events[0][1]).parent.parent.resolve() if events else None
+    base_criteria = value.get("criteria", []) if value is not None else []
+    fix_additions = []
+    if value is not None and value.get("workflow") == "fix" and contract_path:
+        base = with_read_policy(guarded_load(contract_path, value), read_policy(value))
+        fix_additions = fix_amendment_records(contract_path, base)
+        if fix_additions:
+            base_criteria = base["criteria"]
     for index, (_, event_path, event) in enumerate(events):
         grant = event.get("budget_grant")
         require(bool(event.get("budget_grant_applied")) == (grant is not None),
@@ -4176,8 +4630,8 @@ def review_budget(events, contract_path=None, value=None, repo=None, visited_con
             purpose = data.get("purpose")
             require(purpose in {"review-fix", "plan-gap"}, "Invalid review-budget grant purpose")
             predecessor_event = events[index - 1][2]
-            context_event = (events[index - 2][2] if predecessor_event.get("status") == "capped"
-                             and index >= 2 else predecessor_event)
+            context_event = (prior_lifecycle_event(events[:index])[2]
+                             if predecessor_event.get("status") == "capped" else predecessor_event)
             recovery_path = event.get("slice_repair_recovery_path")
             if recovery_path:
                 recovery_hash = sha(absolute_file(recovery_path, value))
@@ -4215,7 +4669,11 @@ def review_budget(events, contract_path=None, value=None, repo=None, visited_con
                 require(isinstance(criteria, list) and criteria and not data.get("finding_ids"),
                         "Plan-gap grant lacks criterion scope")
                 if value is not None:
-                    known = {item["id"] for item in value["criteria"] if repo in item["repos"]}
+                    available = list(base_criteria)
+                    for addition in fix_additions:
+                        if timestamp(addition["at"]) <= timestamp(predecessor_event["at"]):
+                            available.extend(addition["criteria"])
+                    known = {item["id"] for item in available if repo in item["repos"]}
                     require(set(criteria) <= known, "Plan-gap grant references unknown criteria")
                 assessment_path, assessment_hash = data.get("assessment_path"), data.get("assessment_sha256")
                 require((assessment_path is None) == (assessment_hash is None),
@@ -4363,7 +4821,7 @@ def apply_budget_grant(contract_path, value, repo, request, events, previous, da
         context = previous
     elif before == "capped":
         require(len(events) >= 2, "Capped state has no resumable context")
-        context = events[-2][2]
+        context = prior_lifecycle_event(events)[2]
         target = context.get("status")
         require(target in {"needs-fix", "reviewed", "reviewed-with-findings", "gates-passed", "verified"},
                 "Capped state has no resumable review or plan-gap context")
@@ -4524,9 +4982,9 @@ def phase_binding_recovery(contract_path, value, repo, request, events, final):
             and isinstance(recovery.get("user_authorization"), str) and recovery["user_authorization"].strip(),
             "Invalid phase-binding recovery declaration")
     require(len(events) >= 3 and events[-1][2].get("status") == "blocked"
-            and events[-2][2].get("status") == "needs-fix", "Recovery requires blocked state after needs-fix")
+            and prior_lifecycle_event(events)[2].get("status") == "needs-fix", "Recovery requires blocked state after needs-fix")
     blocked_path, blocked = events[-1][1], events[-1][2]
-    previous_path, previous = events[-2][1], events[-2][2]
+    previous_path, previous = prior_lifecycle_event(events)[1:]
     require(recovery.get("blocked_state_path") == str(blocked_path)
             and recovery.get("blocked_state_sha256") == sha(blocked_path)
             and recovery.get("preceding_state_path") == str(previous_path)
@@ -4741,8 +5199,8 @@ def deferral_history(events, value):
 
 def accept_review_findings(contract_path, value, repo, events, request, final, slice_id=None):
     require(len(events) >= 2 and events[-1][2].get("status") == "capped"
-            and events[-2][2].get("status") == "needs-fix", "Acceptance requires capped review findings")
-    previous, reviewed = events[-1][2], events[-2][2]
+            and prior_lifecycle_event(events)[2].get("status") == "needs-fix", "Acceptance requires capped review findings")
+    previous, reviewed = events[-1][2], prior_lifecycle_event(events)[2]
     require(previous.get("review_fix_count", 0) >= previous.get("review_fix_limit", 3),
             "Review budget is not exhausted")
     path = absolute_file(request.get("review_acceptance_path"), value)
@@ -4791,6 +5249,8 @@ def transition(contract_path, repo, request_path, out):
     protected = {"review_fingerprint", "artifact_hashes", "initial_manifest", "code_only", "schema_version",
                  "run_id", "repo", "sequence", "at", "current_author_agent_id", "review_fix_limit",
                  "review_fix_grants", "budget_grant", "amendment_sha256", "amendment_applied",
+                 "fix_requirement_amendment_path", "fix_requirement_amendment_sha256",
+                 "fix_requirement_amendment_applied",
                  "budget_grant_applied", "gate_fix_budget", "gate_fix_sources_sha256",
                  "deferral_applied", "deferred_finding_ids", "review_deferral_paths"}
     require(not protected & set(request), "Request overrides certified lifecycle fields")
@@ -4873,7 +5333,7 @@ def transition(contract_path, repo, request_path, out):
     is_grant_transition = grant_path is not None
     valid_grant_transition = (is_grant_transition and (
         (before in {"needs-fix", "reviewed", "reviewed-with-findings", "gates-passed", "verified"} and status == before) or
-        (before == "capped" and len(events) >= 2 and status == events[-2][2].get("status"))))
+        (before == "capped" and len(events) >= 2 and status == prior_lifecycle_event(events)[2].get("status"))))
     gate_correction = before == "gates-passed" and status == "gates-passed" and not is_grant_transition
     if gate_correction:
         state.text(request.get("gate_correction_reason"), "gate correction reason")
@@ -5014,6 +5474,7 @@ def transition(contract_path, repo, request_path, out):
             "initial_manifest": initial_path, "scope_path": scope_path, "scope": scope,
             "source_scope_path": dependency_scope_path, "source_scope": dependency_scope,
             "excludes": exclusions, "source_fingerprint": final["fingerprint"]}
+    data.pop("fix_requirement_amendment_applied", None)
     data.pop("amendment_applied", None)
     if is_requirement_amendment:
         require(final["fingerprint"] == previous["source_fingerprint"] and scope == previous["scope"],
@@ -5212,7 +5673,7 @@ def transition(contract_path, repo, request_path, out):
         sealed += check_slice_delivery(value, repo, data.get("slice_gate_path"), data.get("deliverable_manifest_path"))
         prior_paths = [e[2]["review_path"] for e in events
                        if e[2]["status"] in {"needs-fix", "reviewed"} and not e[2].get("budget_grant_applied")
-                       and not e[2].get("deferral_applied")]
+                       and not e[2].get("deferral_applied") and not e[2].get("fix_requirement_amendment_applied")]
         sealed += successor_review_base(value, repo, contract_path, scope, data.get("baseline_dir"))
         result, paths = review(value, repo, request.get("review_path"), final, scope, prior_paths,
                                Path(contract_path).parent.resolve(), previous.get("artifact_hashes", {}))
@@ -6739,8 +7200,11 @@ def checked_slice_schedule(value, repo, schedule_path, *, lineage_cache=None):
     items = schedule.get("slices")
     ids = unique_ids(items, "slices")
     require(ids, "Slice schedule cannot be empty")
-    criteria = {c["id"] for c in value["criteria"] if repo in c["repos"]}
-    mandatory = {c["id"] for c in value["criteria"] if repo in c["repos"] and c["mandatory"]}
+    added_ids = {criterion["id"] for addition in value.get("_fix_amendments", [])
+                 for criterion in addition["criteria"]}
+    criteria = {c["id"] for c in value["criteria"] if repo in c["repos"] and c["id"] not in added_ids}
+    mandatory = {c["id"] for c in value["criteria"] if repo in c["repos"] and c["mandatory"]
+                 and c["id"] not in added_ids}
     contributors = {}
     root = Path(value["repo_paths"][repo])
     exclusions = repo_read_excludes(value, repo)
@@ -6901,6 +7365,8 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         inherited_policy = (*inherited_policy, (value["repo_paths"][repo], read_excludes))
     value = with_read_policy(value, inherited_policy)
     guard_path(contract_file, value)
+    fix_registrations = fix_amendment_records(contract_file, value)
+    registration_states = {item["state_path"] for item in fix_registrations}
     require("slicer_draft" not in value, "Slicer draft is not a lifecycle contract")
     if value["workflow"] == "ship":
         slicer.validate_binding(state, contract_file, value, read_policy(value), historical=True)
@@ -6915,15 +7381,18 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
     require(events[0][2].get("status") == "initialized", "Historical lifecycle must start initialized")
     expected_review_fixes, expected_gate_fixes, expected_round = 0, 0, 0
     prior_status = None
-    for index, (_, _, event) in enumerate(events):
+    for index, (_, event_path, event) in enumerate(events):
         status = event.get("status")
+        fix_registration = str(event_path) in registration_states
+        require(not event.get("fix_requirement_amendment_applied") or fix_registration,
+                "Invalid fix amendment registration")
         deferral = event.get("deferral_applied") is True
         if deferral:
             audit_review_deferral(contract_file, value, repo, events, index)
         require(status in set(TRANSITIONS) | TERMINAL, "Invalid historical lifecycle status")
         grant_same_state = (event.get("budget_grant_applied") is True and status == prior_status)
         grant_resumes_capped = (event.get("budget_grant_applied") is True and prior_status == "capped"
-                                and index >= 2 and status == events[index - 2][2].get("status"))
+                                and index >= 2 and status == prior_lifecycle_event(events[:index])[2].get("status"))
         gate_correction = (status == prior_status == "gates-passed"
                            and bool(event.get("gate_correction_reason")))
         binding_recheck = index and recorded_binding_recheck(value, repo, event, events[index - 1][2])
@@ -6943,14 +7412,14 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
             require(status in TRANSITIONS.get(prior_status, set()) or status in TERMINAL
                     or (prior_status == "capped" and status == "reviewed-with-findings"
                         and event.get("review_acceptance_path"))
-                    or deferral or grant_same_state or grant_resumes_capped or gate_correction or requirement_registration or binding_recheck,
+                    or deferral or grant_same_state or grant_resumes_capped or gate_correction or requirement_registration or binding_recheck or fix_registration,
                     "Invalid historical lifecycle transition")
-        if status == "reviewed-with-findings" and not event.get("budget_grant_applied") and not deferral:
+        if status == "reviewed-with-findings" and not event.get("budget_grant_applied") and not deferral and not fix_registration:
             path = accept_review_findings(contract_file, value, repo, events[:index], event,
                                           manifest(value, repo, event["source_manifest"]))
             require(event.get("artifact_hashes", {}).get(path) == sha(path),
                     "Historical review acceptance is not sealed")
-        if status == "edited-unverified" and not binding_recheck:
+        if status == "edited-unverified" and not binding_recheck and not fix_registration:
             action = event.get("action")
             require(action in {"review-fix", "plan-gap", "gate-fix"},
                     "Invalid historical repair action")
@@ -6958,7 +7427,7 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
                 expected_review_fixes += 1
             else:
                 expected_gate_fixes += 1
-        if status in {"needs-fix", "reviewed"} and not event.get("budget_grant_applied") and not deferral:
+        if status in {"needs-fix", "reviewed"} and not event.get("budget_grant_applied") and not deferral and not fix_registration:
             expected_round += 1
         require(event.get("review_fix_count", 0) == expected_review_fixes,
                 "Historical review-fix counter is not derived from repair events")
@@ -7065,7 +7534,7 @@ def review_budget_status(contract_path, repo, slice_id=None):
     source_matches = not changed and recorded["head"] == current["head"]
     context = latest
     if latest.get("status") == "capped" and len(events) >= 2:
-        context = events[-2][2]
+        context = prior_lifecycle_event(events)[2]
     findings = []
     review_path = context.get("review_path")
     recovery = pending_slice_recovery(events) if slice_id is None else None
@@ -7141,7 +7610,7 @@ def review_fix_next(contract_path, repo, capsule_path=None):
                             "amendments": [item["path"] for item in value.get("_amendments", [])]}
         require(previous.get("status") in {"needs-fix", "capped"}, "Expected needs-fix or capped state")
         if previous["status"] == "capped":
-            require(len(events) > 1 and events[-2][2].get("status") == "needs-fix",
+            require(len(events) > 1 and prior_lifecycle_event(events)[2].get("status") == "needs-fix",
                     "Capped state does not follow needs-fix")
         require(previous.get("review_path") and budget["open_finding_ids"], "Review findings are missing")
         require(budget["source_matches_state"], budget.get("next_step", "Source differs from the recorded state"))
@@ -7585,7 +8054,8 @@ def packet(contract_path, repo, scope_path, baseline_dir, out):
     state.match(current, state.capture(value["repo_paths"][repo], source_scope, excludes, read_excludes,
                                        policies=read_policy(value)))
     reviews = [e[2] for e in events if e[2]["status"] in {"needs-fix", "reviewed"}
-               and not e[2].get("budget_grant_applied") and not e[2].get("deferral_applied")]
+               and not e[2].get("budget_grant_applied") and not e[2].get("deferral_applied")
+               and not e[2].get("fix_requirement_amendment_applied")]
     previous = manifest(value, repo, reviews[-1]["source_manifest"]) if reviews else None
     changed = sorted(source_names(value, repo).changed(previous, current)
                      if previous else current["files"])
@@ -7649,6 +8119,13 @@ def prepare_evidence_record(contract_path, repo, record):
     require(claims, "Evidence needs claims")
     unique_ids(claims, "evidence claims")
     claimed = {c["id"] for c in claims}
+    added = [criterion for registration in value.get("_fix_amendments", [])
+             for criterion in registration["criteria"] if criterion["id"] in claimed]
+    if added:
+        require(len(added) == 1 and claimed == {added[0]["id"]},
+                "Added requirements need separate evidence records")
+        require(repo in added[0]["repos"], "Added requirement does not belong to this repo")
+        bind_amended_dependencies(value, repo, prepared, added[0])
     suffixes = [requirement_amendment_suffix(value, identifier) for identifier in claimed
                 if requirement_amendment_suffix(value, identifier)]
     if suffixes:
@@ -7665,6 +8142,9 @@ def prepare_evidence_record(contract_path, repo, record):
     validate_delivery_reference(value, repo, prepared)
     prepared["artifact_hashes"] = seal_files([
         prepared["before_manifest"], prepared["after_manifest"], *prepared["artifact_paths"]], value)
+    if added:
+        validate_added = amended_execution_binding if added[0]["kind"] == "empirical" else amended_static_binding
+        validate_added(value, repo, prepared, added[0])
     return prepared
 
 
@@ -7773,13 +8253,16 @@ def phase_from_record(contract_path, record, out):
     if "tool_use_id" in record:
         state.text(record["tool_use_id"], "tool_use_id")
     require("checkpoint_sha256" not in record, "Checkpoint hash is generated by phase")
+    require("fix_amendment_sha256s" not in record and "fix_checker_state" not in record,
+            "Checker bindings are generated by the helper")
+    require("fix_checker_evidence_hashes" not in record, "Checker evidence bindings are generated by the helper")
     require_unreserved(value, contract_path, record.get("repo"))
     record.setdefault("run_id", value["run_id"])
     record.setdefault("workflow", value["workflow"])
     require(record.get("run_id") == value["run_id"] and record.get("workflow") == value["workflow"],
             "Wrong telemetry run/workflow")
     require(record.get("event") in {"phase-start", "phase-end"}, "Invalid phase event")
-    require(record.get("phase") in {"implement", "review-fix", "gate-fix", "review", "checker",
+    require(record.get("phase") in {"implement", "review-fix", "gate-fix", "review", "checker", "requirement-check",
                                      "gates", "preflight", "pre-review", "checkpoint-wait"}, "Invalid phase")
     identifier = record.get("phase_id")
     require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", identifier)
@@ -7875,6 +8358,12 @@ def phase_from_record(contract_path, record, out):
             run_root = guarded_resolve(Path(contract_path).parent, value)
             if checkpoint_path.is_relative_to(run_root) and guarded_exists(checkpoint, value):
                 record["checkpoint_sha256"] = guarded_sha(absolute_file(checkpoint, value), value)
+        if checkpoint is not None and record["phase"] in {"checker", "requirement-check"} and value.get("_fix_amendments"):
+            checkpoint_path = run_local_evidence_path(checkpoint, Path(contract_path).parent, value,
+                                                      "Checker result")
+            record["checkpoint_sha256"] = guarded_sha(checkpoint_path, value)
+            require(start.get("fix_amendment_sha256s") == [item["sha256"] for item in value["_fix_amendments"]],
+                    "Requirements changed during checker phase")
         record["start_sha256"] = sha(start_path)
     if (record["phase"] in {"review-fix", "gate-fix"} and record.get("repo") in value["repos"]
             and record.get("previous_state_path") and record.get("previous_state_sha256")):
@@ -7933,6 +8422,21 @@ def phase_from_record(contract_path, record, out):
                         and boundary.get("previous_state_sha256") == record["previous_state_sha256"]):
                     prior[str(path)] = guarded_sha(path, value)
             record["prior_repair_boundaries"] = prior
+    if record["event"] == "phase-start" and record["phase"] in {"checker", "requirement-check"} and value.get("_fix_amendments"):
+        repo = record.get("repo")
+        require(repo in value["repos"], "Amended checker phase requires a repo")
+        events = history(Path(contract_path).parent / repo, value)
+        require(events, "Amended checker phase needs repository history")
+        latest_path, latest = events[-1][1:]
+        fresh(value, repo, latest["source_manifest"], sorted(set(latest["scope"]) | set(latest["source_scope"])),
+              latest["excludes"])
+        record["fix_amendment_sha256s"] = [item["sha256"] for item in value["_fix_amendments"]]
+        record["fix_checker_state"] = {"path": str(latest_path), "sha256": guarded_sha(latest_path, value),
+                                       "source_fingerprint": latest["source_fingerprint"]}
+        evidence_paths = record.pop("checker_evidence_paths", [])
+        require(isinstance(evidence_paths, list) and len(evidence_paths) == len(set(evidence_paths)),
+                "Invalid checker evidence handoff")
+        record["fix_checker_evidence_hashes"] = seal_files(evidence_paths, value)
     record["schema_version"] = VERSION
     state.write_once(out, record)
     return record
@@ -8056,16 +8560,16 @@ def digest(contract_path, repo, verbose=False):
         errors["budget"] = str(error)
     if status == "uninitialized":
         summary["next_transitions"] = ["initialized"]
-    elif status == "capped" and len(events) >= 2 and events[-2][2].get("status"):
-        summary["next_transitions"] = sorted({events[-2][2]["status"]} | TERMINAL)
-        if (events[-2][2].get("status") == "needs-fix" and latest.get("review_fix_count", 0)
+    elif status == "capped" and len(events) >= 2 and prior_lifecycle_event(events)[2].get("status"):
+        summary["next_transitions"] = sorted({prior_lifecycle_event(events)[2]["status"]} | TERMINAL)
+        if (prior_lifecycle_event(events)[2].get("status") == "needs-fix" and latest.get("review_fix_count", 0)
                 >= latest.get("review_fix_limit", REVIEW_FIX_BUDGET)):
             summary["next_transitions"].append("reviewed-with-findings")
     else:
         summary["next_transitions"] = sorted(TRANSITIONS.get(status, set()) | TERMINAL)
     context = latest
     if latest and latest.get("status") == "capped" and len(events) >= 2:
-        context = events[-2][2]
+        context = prior_lifecycle_event(events)[2]
     review_path = context.get("review_path") if context else None
     if review_path:
         try:
@@ -8092,8 +8596,16 @@ def digest(contract_path, repo, verbose=False):
         try:
             final = manifest(value, repo, latest["source_manifest"])
             initial = manifest(value, repo, latest["initial_manifest"])
+            additions = value.get("_fix_amendments", [])
+            def artifact_contract(field):
+                source = next((event for _, _, event in events if event.get(field) == latest.get(field)), latest)
+                applicable = [item for item in additions if timestamp(item["at"]) <= timestamp(source["at"])]
+                excluded = {criterion["id"] for item in additions if item not in applicable
+                            for criterion in item["criteria"]}
+                return {**value, "criteria": [item for item in value["criteria"] if item["id"] not in excluded],
+                        "_fix_amendments": applicable}
             if latest.get("matrix_path"):
-                matrix(value, repo, latest["matrix_path"], final)
+                matrix(artifact_contract("matrix_path"), repo, latest["matrix_path"], final)
                 evidence["matrix"] = "passed"
             delivery = None
             if latest.get("deliverable_manifest_path") and staged_deliverables(value, repo):
@@ -8105,12 +8617,21 @@ def digest(contract_path, repo, verbose=False):
                 check_set(value, repo, "required_gates", latest["gate_evidence_paths"], final, delivery=delivery)
                 evidence["required_gates"] = "passed"
             if latest.get("assessment_path"):
-                assessment(value, repo, latest["assessment_path"], final, initial, delivery=delivery)
+                assessment(artifact_contract("assessment_path"), repo, latest["assessment_path"], final, initial,
+                           delivery=delivery)
                 evidence["assessment"] = "passed"
             if latest.get("scope_amendment_path"):
                 scope_amendment(contract_path, value, repo, latest["scope_amendment_path"], events, initial)
                 evidence["scope_amendment"] = "passed"
             summary["checks"]["evidence"] = "passed" if evidence else "empty"
+            assessed = artifact_contract("assessment_path") if latest.get("assessment_path") else {"criteria": []}
+            assessed_ids = {item["id"] for item in assessed["criteria"]}
+            added_ids = {criterion["id"] for item in additions for criterion in item["criteria"]}
+            pending = sorted(item["id"] for item in criteria_for(value, repo)
+                             if item["id"] in added_ids and item["id"] not in assessed_ids)
+            if pending and additions:
+                summary["pending_requirements"] = pending
+                summary["checks"]["evidence"] = "pending"
         except (ValueError, OSError, KeyError, TypeError) as error:
             summary["checks"]["evidence"] = "failed"
             summary["status"] = "failed"

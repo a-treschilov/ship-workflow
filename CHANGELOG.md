@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.10.0 - 2026-11-30
+
+### New Features
+
+- Add explicitly approved mandatory requirements to a started multi-repository fix while preserving its contract, history and budgets.
+
 ## v1.9.0 - 2026-11-29
 
 ### New Features

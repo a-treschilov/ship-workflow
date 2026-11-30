@@ -1763,6 +1763,9 @@ def main():
         sub.add_argument("--" + flag, required=True)
     sub.add_argument("--slice")
     sub.add_argument("--schedule")
+    sub = commands.add_parser("amend-requirements")
+    sub.add_argument("--contract", required=True)
+    sub.add_argument("--file", required=True)
     for name in ("validate-contract", "validate-history", "review-budget", "transition", "complete", "packet"):
         sub = commands.add_parser(name)
         sub.add_argument("--contract", required=True)
@@ -1840,7 +1843,7 @@ def main():
             try:
                 return dispatch(args)
             finally:
-                if args.command in {"validate-run", "phase", "transition", "complete"}:
+                if args.command in {"validate-run", "phase", "transition", "complete", "amend-requirements"}:
                     capture_usage_locked(root, policies)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -2085,14 +2088,18 @@ def dispatch(args):
         workflow = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(workflow)
         print(json.dumps(workflow.slice_schedule(args.contract, args.repo, args.file), indent=1))
-    elif args.command in {"validate-contract", "validate-history", "review-budget", "review-fix-next", "transition", "validate-submission", "snapshot-deliverables",
+    elif args.command in {"validate-contract", "validate-history", "review-budget", "review-fix-next", "transition", "validate-submission", "snapshot-deliverables", "amend-requirements",
                           "complete", "packet", "phase", "record-evidence", "digest"}:
         import importlib.util
         module_spec = importlib.util.spec_from_file_location(
             "ship_workflow", Path(__file__).with_name("ship_workflow.py"))
         workflow = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(workflow)
-        if args.command == "snapshot-deliverables":
+        if args.command == "amend-requirements":
+            value = workflow.contract(args.contract)
+            approval = workflow.guarded_load(workflow.absolute_file(args.file, value), value)
+            print(json.dumps(workflow.register_fix_amendment(args.contract, approval), indent=2))
+        elif args.command == "snapshot-deliverables":
             value = workflow.contract(args.contract)
             item = workflow.selected_slice(value, args.repo, args.slice, args.schedule)
             print(workflow.snapshot_deliverables(args.contract, args.repo, args.out_dir, slice_item=item))
@@ -2171,10 +2178,14 @@ def dispatch(args):
                 workflow.record_evidence_record(args.contract, args.repo, record, args.out)
         elif args.command == "phase":
             if args.file:
-                workflow.phase(args.contract, args.file, args.out)
+                value = workflow.contract(args.contract)
+                request = workflow.guarded_load(workflow.absolute_file(args.file, value), value)
+                require(request.get("phase") != "requirement-check", "Requirement checks must run through the runner")
+                workflow.phase_from_record(args.contract, request, args.out)
             else:
                 if not args.phase_id:
                     raise ValueError("phase needs --file or --phase-id")
+                require(args.phase != "requirement-check", "Requirement checks must run through the runner")
                 workflow.phase_from_flags(
                     args.contract, args.out, phase_id=args.phase_id, phase=args.phase,
                     event=args.event, repo=args.repo, status=args.status,

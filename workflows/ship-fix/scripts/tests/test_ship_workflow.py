@@ -1508,6 +1508,52 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(["a.local"], [x["id"] for x in workflow.criteria_for(value, "a")])
         self.assertEqual(["b.local", "cross"], [x["id"] for x in workflow.criteria_for(value, "b")])
 
+    def test_fix_amendment_criteria_preserve_contract_ids_and_repo_order(self):
+        value = copy.deepcopy(self.c)
+        value["repos"].append("web")
+        value["criteria"].append({**value["criteria"][0], "id": "web.local", "repos": ["web"]})
+        criterion = copy.deepcopy(value["criteria"][0])
+        criterion.update(id="additional.cross", repos=["api", "web"], assessment_repo="web")
+        before = copy.deepcopy(value)
+        workflow.validate_fix_amendment_criteria(value, [criterion])
+        self.assertEqual(before, value)
+        for changes in ({"id": value["criteria"][0]["id"]}, {"mandatory": False},
+                        {"repos": ["api", "missing"]}, {"assessment_repo": "api"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                workflow.validate_fix_amendment_criteria(value, [{**criterion, **changes}])
+
+    def test_fix_amendment_request_checks_user_and_all_history_anchors(self):
+        criterion = {**self.c["criteria"][0], "id": "additional"}
+        state_path = self.save("api/state-1.json", {
+            "at": "2026-01-01T00:00:00Z", "source_manifest": "manifest",
+            "scope": [], "source_scope": [], "excludes": [],
+        })
+        audit = {"state_path": state_path, "state_sha256": workflow.sha(state_path),
+                 "history_sha256": "history"}
+        request = {"schema_version": 2, "run_id": self.c["run_id"], "workflow": "fix",
+                   "contract_sha256": workflow.sha(self.contract), "previous_amendment_sha256": None,
+                   "previous_states": {"api": {"path": state_path, "sha256": audit["state_sha256"],
+                                                "history_sha256": "history"}},
+                   "approved_by": "user", "decision": "approve", "user_question": "Add the missing requirement?",
+                   "user_answer": "Yes", "reason": "The original brief includes it",
+                   "approved_at": "2026-01-02T00:00:00Z", "criteria": [criterion]}
+        with patch.object(workflow, "validate_history", return_value=audit), patch.object(workflow, "fresh"):
+            workflow.validate_fix_amendment_request(self.contract, self.c, request, None)
+            for changes in ({"approved_by": "agent"}, {"decision": "reject"}, {"previous_states": {}},
+                            {"contract_sha256": "wrong"}, {"run_id": "foreign"}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    workflow.validate_fix_amendment_request(self.contract, self.c, {**request, **changes}, None)
+            start = {"run_id": self.c["run_id"], "phase_id": "check", "repo": "api",
+                     "phase": "gates", "event": "phase-start", "at": "2026-01-01T00:00:00Z"}
+            self.save("telemetry/check-start.json", start)
+            with self.assertRaisesRegex(ValueError, "open phase"):
+                workflow.validate_fix_amendment_request(self.contract, self.c, request, None)
+            self.save("telemetry/check-end.json", {**start, "event": "phase-end", "repo": "other"})
+            with self.assertRaisesRegex(ValueError, "invalid phase"):
+                workflow.validate_fix_amendment_request(self.contract, self.c, request, None)
+            self.save("telemetry/check-end.json", {**start, "event": "phase-end"})
+            workflow.validate_fix_amendment_request(self.contract, self.c, request, None)
+
     def test_cross_repo_proof_honors_dependency_exclusions(self):
         web = self.root / "web"
         web.mkdir()
@@ -1676,6 +1722,47 @@ class LifecycleTests(unittest.TestCase):
                                  self.contract, "--repo", "api"], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(2, json.JSONDecoder().raw_decode(result.stdout)[0]["states"])
+
+    def test_transition_rejects_caller_supplied_fix_amendment_registration(self):
+        self.ready()
+        for field in ("fix_requirement_amendment_path", "fix_requirement_amendment_sha256",
+                      "fix_requirement_amendment_applied"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "certified lifecycle fields"):
+                self.move("implemented", **{field: "forged"})
+
+    def test_capped_context_skips_amendment_registration_events(self):
+        events = [(1, Path("state-1.json"), {"status": "needs-fix"}),
+                  (2, Path("state-2.json"), {"status": "capped"}),
+                  (3, Path("state-3.json"), {"status": "capped", "fix_requirement_amendment_applied": True})]
+        self.assertEqual("needs-fix", workflow.prior_lifecycle_event(events)[2]["status"])
+        self.assertEqual(Path("state-1.json"), workflow.prior_lifecycle_event(events)[1])
+
+    def test_fix_amendment_history_detects_modified_registered_approval(self):
+        self.ready()
+        audit = workflow.validate_history(self.contract, "api")
+        criterion = {**self.c["criteria"][0], "id": "additional"}
+        approval = {"schema_version": 2, "run_id": self.c["run_id"], "workflow": "fix",
+                    "contract_sha256": workflow.sha(self.contract), "previous_amendment_sha256": None,
+                    "previous_states": {"api": {"path": audit["state_path"], "sha256": audit["state_sha256"],
+                                                 "history_sha256": audit["history_sha256"]}},
+                    "approved_by": "user", "decision": "approve", "user_question": "Add requirement?",
+                    "user_answer": "Yes", "reason": "Original brief", "approved_at": datetime.now(timezone.utc).isoformat(),
+                    "criteria": [criterion]}
+        amendment = self.save("requirement-amendments/1.json", approval)
+        events = workflow.history(self.run / "api")
+        previous = events[-1][2]
+        registration = {**previous, "sequence": len(events) + 1, "at": datetime.now(timezone.utc).isoformat(),
+                        "fix_requirement_amendment_applied": True,
+                        "fix_requirement_amendment_path": amendment,
+                        "fix_requirement_amendment_sha256": workflow.sha(amendment),
+                        "artifact_hashes": {**previous["artifact_hashes"], amendment: workflow.sha(amendment),
+                                            **{str(path): workflow.sha(path) for _, path, _ in events}}}
+        self.save(f"api/state-{len(events) + 1}.json", registration)
+        self.assertEqual(["additional"], [c["id"] for record in workflow.fix_amendment_records(self.contract, self.c)
+                                          for c in record["criteria"]])
+        Path(amendment).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "seal mismatch"):
+            workflow.fix_amendment_records(self.contract, self.c)
 
     def test_guarded_history_ignores_disappearing_temporary_file(self):
         self.move("initialized")
@@ -4327,6 +4414,14 @@ class SliceLifecycleTests(unittest.TestCase):
         (src / "private").mkdir()
         self.c["read_excludes"] = {"api": ["src/private"]}
         self.assertEqual(["src/a.py"], workflow.slice_capture_paths(self.c, "api", ["src/*.py"]))
+
+    def test_frozen_slice_schedule_does_not_require_later_repo_criteria(self):
+        value = workflow.contract(self.contract)
+        added = {**value["criteria"][0], "id": "fix.added"}
+        value["criteria"].append(added)
+        value["_fix_amendments"] = [{"criteria": [added]}]
+        schedule, _ = workflow.checked_slice_schedule(value, "api", self.schedule)
+        self.assertEqual(["fix.ac-1"], schedule["cross_slice_criteria"])
 
     def test_non_git_slice_enumeration_refuses_directory_symlink_swap(self):
         directory = self.repo / "src"

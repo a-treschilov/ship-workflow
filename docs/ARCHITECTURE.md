@@ -133,6 +133,11 @@ prerequisites and cross-repo bindings. Evidence records name a producer, kind, s
 environment, data scope, before/after manifests and bounded artifact paths. Hash freshness is not semantic
 proof; a matching manifest only shows that the evidence was captured against the current source.
 
+An explicitly approved requirement addition for a started multi-repository fix is a separate write-once
+run artifact bound to the frozen contract and each repository's audited state. Effective criteria include the
+addition. New criteria require current evidence and independent acceptance, with dependency manifests for
+cross-repository proof. Existing history, reviews, gates, grants and repair budgets remain authoritative.
+
 Optional contract read exclusions prune the untracked walk and filter tracked names in Git before it emits
 them. Restricted capture isolates the index, HEAD and ignore configuration, expands only allowed sparse
 trees and uses directory descriptors to prevent symlink swaps during reads. Nested policies apply to

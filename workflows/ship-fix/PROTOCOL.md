@@ -167,9 +167,56 @@ result. A crash or interruption leaves an open phase; never invent an end. A fai
 implementation. Retrying uses a fresh attempt ID and never overwrites events. `validate-contract` remains a
 read-only validation command for existing runs and does not create setup telemetry.
 
+### Adding requirements to a started multi-repository fix
+
+When a frozen multi-repository fix contract omitted requirements, present the exact additional mandatory
+criteria and their participating repositories to the user. Obtain an explicit decision and record the
+question, answer and reason in a run-local approval input. Each criterion uses the contract criterion fields,
+including a new unique ID, kind, source, requirement, verification, environment, data scope and participating
+repositories. A cross-repository criterion uses the ordinary dependency and `assessment_repo` rules.
+
+The approval input has `schema_version: 2`, `run_id`, `workflow: "fix"`, `contract_sha256`,
+`previous_amendment_sha256` (null for the first addition), `previous_states`, `approved_by: "user"`, `decision: "approve"`,
+`user_question`, `user_answer`, `reason`, `approved_at` and `criteria`. `previous_states` maps every contract
+repository to its latest state `path`, `sha256` and audited `history_sha256`. The input must reflect the actual
+user decision and current state. Publish it with the standalone helper:
+
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py amend-requirements --contract CONTRACT --file APPROVAL`
+
+The helper verifies the contract, approval and all repository histories under the run lock and publishes a
+write-once artifact in `requirement-amendments/`. The first contract repository records the registration in
+its next immutable state, sealing the approval and all repository state anchors. Publishing that state makes
+the addition effective. An approval left without a state by an interrupted attempt is not effective, and a
+retry must recognize an already published matching registration. It preserves the frozen contract, preceding artifacts, review
+rounds, repair budgets and existing grants. An amendment does not settle open findings, pass a gate, grant a
+repair pass or establish that a criterion is met. Source changes needed for the new requirements follow the
+ordinary repair, author, review, gate and budget rules.
+
+Collect new evidence for each added criterion after registration, bound to the amendment and current source.
+For a multi-repository criterion, bind the participating dependency manifests. A fresh independent plan-checker
+must assess the added requirements and their actual evidence before acceptance. Unchanged source may retain
+current reviews and checks when their existing bindings still validate. Completion revalidates the effective
+criteria, acceptance and dependency versions for the entire run.
+
+For an empirical addition, save the command as a JSON argv array and run
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py amendment-evidence --contract CONTRACT --repo REPO --criterion ID --argv-json ARGV_JSON --out-dir NEW_DIR --phase-id ID`.
+The runner captures the relevant source and dependency states before and after execution, records the actual
+command, exit status and log, and binds its output to the phase. Feed its `evidence_input_path` to
+`record-evidence` with a unique output path. A failed or interrupted check cannot certify the requirement.
+
+For a static addition, dispatch an independent checker with the criterion, amendment and source manifest.
+Record a checker phase before dispatch. Save its returned inspection as run-local JSON containing the normal
+evidence fields, `checker_phase_id`, `amendment_sha256` and nonempty `sites`. The phase-end names the actual
+checker `agent_id` and inspection as `checkpoint_path`. Record the same fields with `record-evidence`, adding
+`checker_inspection_path` pointing to the inspection. The helper validates the phase and source bindings.
+Before the final checker phase, invoke `phase --file` with `checker_evidence_paths` in the phase-start JSON and every evidence
+record that the assessment will cite. The assessment names the phase in `checker_phase_id` and includes
+`fix_requirement_amendment_sha256s` for all additions assessed by that repository. Its phase-end binds the
+actual checker ID and assessment checkpoint. An implementation author cannot serve as checker.
+
 ### Replacing a setup-only run
 
-When a frozen contract cannot represent the approved work, preserve the original run and create a new run with
+When a frozen setup-only contract cannot represent the approved work, preserve the original run and create a new run with
 `init-run`. Prepare its replacement contract as `RUN_DIR/inputs/replacement-contract.json`, including normal
 `budget_continuity` and `successor_scopes` for all actual lifecycle predecessors. Then invoke:
 

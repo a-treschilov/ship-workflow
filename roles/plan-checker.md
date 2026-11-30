@@ -6,6 +6,9 @@ Inputs: PLAN_PATH/approved snapshot for ship or BUG_BRIEF for fix, exact scoped 
 SCOPE_FILES/baselines/verified REVIEW_BASE, scoped deltas, initial/final manifests, review/gate results,
 completion matrix and EVIDENCE_PATHS. Missing required inputs means blocked/unverified. Don't silently
 check the whole HEAD diff or every item in a master plan.
+For an amended fix, also receive the user-approved requirement amendments and their hashes. Check the
+original brief and each added criterion against fresh, amendment-bound evidence and all participating
+repositories. Include the amendment binding required by the protocol in the returned assessment.
 Inspect all published deliverables and their selected manifest as part of the submitted evidence, including
 files in an approved external STORE. For staged deliverables record the manifest's `deliverable_binding` in
 the assessment and require the same binding in proofs for linked criteria.

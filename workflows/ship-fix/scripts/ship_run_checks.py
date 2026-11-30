@@ -194,6 +194,111 @@ def required_results(contract, repo, wanted):
     return selected, gate_results
 
 
+def run_amended_requirement(contract_path, repo, criterion_id, argv, out_dir, phase_id):
+    """Execute one empirical added requirement and preserve its actual execution artifacts."""
+    workflow = workflow_module()
+    value = workflow.contract(contract_path)
+    additions = [item for item in value.get("_fix_amendments", [])
+                 if criterion_id in {criterion["id"] for criterion in item["criteria"]}]
+    workflow.require(len(additions) == 1 and repo in value["repos"], "Unknown added requirement")
+    criterion = workflow.spec(value, repo, criterion_id)
+    workflow.require(criterion["kind"] == "empirical", "Requirement check requires empirical criterion")
+    workflow.require(isinstance(argv, list) and argv and all(isinstance(x, str) and x for x in argv),
+                     "Requirement check needs an argv array")
+    root = workflow.guarded_resolve(contract_path, value).parent
+    directory = workflow.guarded_resolve(Path(out_dir).absolute(), value)
+    workflow.require(directory.is_relative_to(root) and directory != root, "Check output must be run-local")
+    workflow.require(not any(directory.is_relative_to(Path(path).resolve()) for path in value["repo_paths"].values()),
+                     "Check output cannot be inside source")
+    workflow.require(isinstance(phase_id, str) and phase_id and all(c.isalnum() or c in "_.-" for c in phase_id)
+                     and phase_id not in {".", ".."}, "Invalid phase ID")
+    directory.mkdir(parents=True, exist_ok=False)
+    start_path = root / "telemetry" / f"{phase_id}-start.json"
+    end_path = root / "telemetry" / f"{phase_id}-end.json"
+    record_gate_boundary(workflow, contract_path, start_path, phase_id=phase_id, phase="requirement-check",
+                         event="phase-start", repo=repo)
+    status = "blocked"
+    result_path = directory / "execution-result.json"
+    try:
+        events = workflow.history(root / repo, value)
+        latest = events[-1][2]
+        scope = sorted(set(latest["scope"]) | set(latest["source_scope"]))
+        before_path, after_path = directory / "before.json", directory / "after.json"
+        capture(workflow.state, value["repo_paths"][repo], scope, before_path, latest["excludes"],
+                workflow.repo_read_excludes(value, repo), workflow.read_policy(value))
+        workflow.fresh(value, repo, str(before_path), scope, latest["excludes"])
+        started_state = workflow.state.load(start_path)["fix_checker_state"]
+        workflow.state.match_source(workflow.manifest(value, repo, str(before_path)),
+                                    workflow.event_manifest(value, repo, latest),
+                                    workflow.repo_read_excludes(value, repo))
+        dependency_manifests = {}
+        dependency_states = {}
+        for dependency in sorted(set(criterion["repos"]) - {repo}):
+            dep_events = workflow.history(root / dependency, value)
+            workflow.require(dep_events, "Missing dependency history")
+            dep_path, dep = dep_events[-1][1:]
+            dep_scope = sorted(set(dep["scope"]) | set(dep["source_scope"]))
+            snapshot = directory / f"dependency-{dependency}.json"
+            capture(workflow.state, value["repo_paths"][dependency], dep_scope, snapshot, dep["excludes"],
+                    workflow.repo_read_excludes(value, dependency), workflow.read_policy(value))
+            workflow.fresh(value, dependency, str(snapshot), dep_scope, dep["excludes"])
+            dependency_manifests[dependency] = str(snapshot)
+            dependency_states[dependency] = (str(dep_path), workflow.sha(dep_path))
+        completed = run(argv, cwd=value["repo_paths"][repo])
+        log_path = directory / "execution.log"
+        write_text_once(workflow.state, log_path, checks_module().sanitize(
+            (completed.stdout + "\n--- stderr ---\n" + completed.stderr).encode()))
+        capture(workflow.state, value["repo_paths"][repo], scope, after_path, latest["excludes"],
+                workflow.repo_read_excludes(value, repo), workflow.read_policy(value))
+        workflow.state.match_source(workflow.manifest(value, repo, str(before_path)),
+                                    workflow.manifest(value, repo, str(after_path)),
+                                    workflow.repo_read_excludes(value, repo))
+        workflow.state.match_source(workflow.manifest(value, repo, str(after_path)),
+                                    workflow.event_manifest(value, repo, latest),
+                                    workflow.repo_read_excludes(value, repo))
+        current = workflow.contract(contract_path)
+        workflow.require([item["sha256"] for item in current.get("_fix_amendments", [])]
+                         == [item["sha256"] for item in value["_fix_amendments"]],
+                         "Requirements changed during check")
+        current_events = workflow.history(root / repo, current)
+        workflow.require(current_events and current_events[-1][1].resolve() == Path(started_state["path"]).resolve()
+                         and workflow.sha(current_events[-1][1]) == started_state["sha256"],
+                         "Repository state changed during check")
+        for dependency, snapshot in dependency_manifests.items():
+            dep_events = workflow.history(root / dependency, current)
+            dep_path, dep = dep_events[-1][1:]
+            workflow.require((str(dep_path), workflow.sha(dep_path)) == dependency_states[dependency],
+                             "Dependency state changed during check")
+            dep_scope = sorted(set(dep["scope"]) | set(dep["source_scope"]))
+            workflow.fresh(current, dependency, snapshot, dep_scope, dep["excludes"])
+        result = {"schema_version": 2, "run_id": value["run_id"], "repo": repo,
+                  "criterion_id": criterion_id, "amendment_sha256": additions[0]["sha256"],
+                  "phase_start_path": str(start_path), "phase_start_sha256": workflow.sha(start_path),
+                  "command": shlex.join(argv), "exit_code": completed.returncode,
+                  "before_manifest": str(before_path), "after_manifest": str(after_path),
+                  "artifact_paths": [str(log_path)], "dependency_manifests": dependency_manifests}
+        workflow.bind_amended_dependencies(current, repo, result, criterion)
+        result["artifact_hashes"] = workflow.seal_files([str(before_path), str(after_path), str(log_path),
+                                                         *dependency_manifests.values()], current)
+        workflow.state.write_once(result_path, result)
+        status = "passed" if completed.returncode == 0 else "failed"
+    finally:
+        record_gate_boundary(workflow, contract_path, end_path, phase_id=phase_id, phase="requirement-check",
+                             event="phase-end", repo=repo, status=status,
+                             checkpoint_path=str(result_path) if result_path.exists() else None)
+    evidence = {"claims": [{"id": criterion_id, "assertion": criterion["verification"]}],
+                "kind": "empirical", "producer": "orchestrator", "status": status,
+                "command": result["command"], "exit_code": result["exit_code"],
+                "environment": criterion["environment"], "data_scope": criterion["data_scope"],
+                "before_manifest": result["before_manifest"], "after_manifest": result["after_manifest"],
+                "artifact_paths": result["artifact_paths"], "dependency_manifests": result["dependency_manifests"],
+                "amendment_sha256": result["amendment_sha256"], "amended_execution_path": str(result_path)}
+    if status != "passed":
+        evidence["reason"] = "The requirement check exited with a nonzero status"
+    workflow.state.write_once(directory / "evidence-input.json", evidence)
+    return status, str(result_path)
+
+
 def report_required(gate_results, stop_on_fail):
     if stop_on_fail and any(result["status"] == "failed" for result in gate_results.values()):
         for result in gate_results.values():
@@ -287,7 +392,7 @@ def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", nargs="?", choices=("checks", "gates"), default="checks")
+    parser.add_argument("command", nargs="?", choices=("checks", "gates", "amendment-evidence"), default="checks")
     parser.add_argument("--contract", required=True)
     parser.add_argument("--repo")
     parser.add_argument("--repos", help="Comma-separated repo names for a batched gates run")
@@ -302,10 +407,22 @@ def main():
     parser.add_argument("--ids", default="")
     parser.add_argument("--stop-on-fail", action="store_true")
     parser.add_argument("--phase-id")
+    parser.add_argument("--criterion")
+    parser.add_argument("--argv-json", help="Absolute path to a JSON array of command arguments")
     parser.add_argument("--phase-id-template", default="{repo}-gates-1")
     parser.add_argument("--session-id")
     parser.add_argument("--at")
     args = parser.parse_args()
+    if args.command == "amendment-evidence":
+        if not args.repo or not args.criterion or not args.phase_id or not args.argv_json:
+            raise SystemExit("amendment-evidence requires --repo, --criterion, --phase-id and --argv-json")
+        workflow = workflow_module()
+        value = workflow.contract(args.contract)
+        argv = workflow.guarded_load(workflow.absolute_file(args.argv_json, value), value)
+        status, path = run_amended_requirement(args.contract, args.repo, args.criterion, argv, args.out_dir, args.phase_id)
+        print(json.dumps({"status": status, "execution_path": path,
+                          "evidence_input_path": str(Path(path).parent / "evidence-input.json")}))
+        sys.exit(0 if status == "passed" else 1)
     if args.command == "gates":
         if args.deliverable_manifest or args.slice or args.schedule:
             raise SystemExit("gates uses the reviewed whole-repo deliverable manifest")

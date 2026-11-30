@@ -126,6 +126,9 @@ Large ship plans can record a slicer proposal and obtain human schedule approval
 When a frozen setup-only contract needs replacement, `replace-setup` preserves its artifacts and binds a new
 contract to it. The successor carries the audited budgets of all related lifecycle histories. See the
 [replacement procedure](workflows/ship-fix/PROTOCOL.md#replacing-a-setup-only-run).
+For a started multi-repository fix, approved omitted requirements can be recorded as a separate run-bound
+amendment. The added criteria need new evidence and independent acceptance. See
+[adding requirements to a started multi-repository fix](workflows/ship-fix/PROTOCOL.md#adding-requirements-to-a-started-multi-repository-fix).
 Use `replace-setup --check` to inspect a proposed replacement before publication.
 Closed unsuccessful repair attempts can be reconciled when their recorded source observations and subsequent
 repair evidence establish their effect and budget use. For legacy phases without source captures, the

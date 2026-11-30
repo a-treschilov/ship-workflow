@@ -65,6 +65,11 @@ actual runtime source/mount, safe test DB, dependencies and permissions. An unav
 blocks before edits. Explicit user-authorized code-only work stays implemented/unverified, never success.
 If a frozen setup-only contract needs replacement, follow the protocol's `replace-setup` procedure and carry
 every actual predecessor's budget and history into the new contract.
+For omitted requirements in a started multi-repository fix, obtain the user's explicit decision on the added
+mandatory criteria and follow the protocol's `amend-requirements` procedure. Pass the original brief, frozen
+contract, all amendments and current evidence to the independent plan-checker. Keep existing histories,
+review rounds, budgets, grants and outstanding findings. New requirements need new bound evidence and
+independent acceptance. Source edits still require the normal repair budget, review and gates.
 Preserve unrelated dirty WIP; first-touch snapshots isolate same-file pre-existing edits.
 Validate the submission with the protocol's `validate-submission` command before dispatching each reviewer.
 Pass the selected manifest to pre-review checks, reviewer and assessment. Report pending and stale bindings
