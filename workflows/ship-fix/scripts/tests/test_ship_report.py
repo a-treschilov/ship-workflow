@@ -31,6 +31,44 @@ analyzer = load("analyze")
 
 
 class ReportTests(unittest.TestCase):
+    def test_analysis_does_not_read_run_artifact_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            run = root / 'plans/.fix-runs/sample'
+            (run / 'api').mkdir(parents=True)
+            private_meta = root / 'private-meta.json'
+            private_meta.write_text(json.dumps({'run_id': 'sample', 'plan_path': 'private-meta-secret',
+                                                'schema_version': 2, 'usage_schema_version': 1,
+                                                'workflow': 'fix', 'repos': ['api']}))
+            private_state = root / 'private-state.json'
+            private_state.write_text(json.dumps({'status': 'private-state-secret'}))
+            (run / 'run.json').symlink_to(private_meta)
+            (run / 'api/state-1.json').symlink_to(private_state)
+            (run / 'contract.json').write_text(json.dumps({'schema_version': 2, 'run_id': 'sample',
+                                                          'workflow': 'fix', 'repos': ['api']}))
+            result = subprocess.run([sys.executable, '-I', '-B', str(DIRECTORY / 'analyze.py'),
+                                     '--workspace', str(root), '--workflow', 'fix', '--run', 'sample', '--no-cost'],
+                                    capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertNotIn('private-meta-secret', result.stdout)
+            self.assertNotIn('private-state-secret', result.stdout)
+            report_data = json.loads(result.stdout)
+            self.assertIsNone(report_data['plan_path'])
+            self.assertIsNone(report_data['telemetry']['repo_status']['api']['status'])
+
+    def test_latest_run_handles_naive_start_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old = root / 'old'
+            current = root / 'current'
+            old.mkdir()
+            current.mkdir()
+            (old / 'run.json').write_text(json.dumps({'started_at': '2020-01-01T00:00:00'}))
+            (current / 'run.json').write_text(json.dumps({'started_at': '2099-01-01T00:00:00Z'}))
+            with patch.object(analyzer, 'RUNS_DIR', root):
+                selected, _ = analyzer.resolve_run('latest')
+            self.assertEqual(current, selected)
+
     def test_cost_display_rounds_only_after_aggregation(self):
         data = self.sample()
         cost = {"estimated_usd": 0.004, "known_usd": 0.004, "complete": True}

@@ -269,6 +269,19 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(workflow.sha(str(self.run_dir / "telemetry/gates-1-start.json")),
                          end["start_sha256"])
 
+    def test_gate_records_actual_exit_when_child_output_is_not_decodable(self):
+        self.setup_code("import os,sys; os.write(1,b'out\\xff\\n'); os.write(2,b'err\\xfe\\n'); sys.exit(19)")
+        out = self.run_dir / "binary-output"
+        results, status = runner.gates(str(self.path), "api", self.scope, str(out), "binary-output")
+        self.assertEqual("failed", status)
+        self.assertEqual(19, results["gate.tests"][0])
+        record = state.load(out / "gate.tests-record.json")
+        self.assertEqual(("failed", 19), (record["status"], record["exit_code"]))
+        log = (out / "gate.tests.log").read_text(encoding="utf-8")
+        self.assertIn("out", log)
+        self.assertIn("err", log)
+        self.assertIn("\ufffd", log)
+
     def test_gates_cli_reports_all_required_checks(self):
         legacy = {"id": "gate.legacy", "kind": "empirical", "command": "false", "verification": "exit zero"}
         argv = [self.entry("gate.one"), self.entry("gate.two")]

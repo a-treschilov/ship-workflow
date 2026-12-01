@@ -431,6 +431,7 @@ mount, effective DSN/database, and idle probes that exit non-zero when the scrat
 immediately before the DB-backed gates (also usable with `--group required_gates` / `pre_review_checks`). It runs each declared argv
 unchanged, saves the log and real exit code, captures before/after manifests and records orchestrator evidence through
 `record-evidence`, keeping failed results with a `reason`. Output directories are write-once; use a new one per run.
+Undecodable command-output bytes are replaced in the sanitized log; the actual exit code remains authoritative.
 
 Both `gates` and `checks --group required_gates` report every required ID, its selection and status. For
 `gates`, phase-end includes `gate_results` for every required ID, with selection, status and actual exit code.

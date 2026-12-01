@@ -294,6 +294,7 @@ class TrustedHelpersTests(unittest.TestCase):
         hook_copy.parent.mkdir()
         shutil.copyfile(HOOK, hook_copy)
         shutil.copyfile(HOOK.parent / "trusted_policy.py", hook_dir / "trusted_policy.py")
+        shutil.copyfile(HOOK.parent / "hook_adapter.py", hook_dir / "hook_adapter.py")
         for body, allowed in (
             (json.dumps(self.payload("python3 -I -B .agents/workflows/ship-fix/scripts/agent_models.py check")), True),
             (json.dumps(self.payload("python3 -I -B .agents/workflows/ship-fix/scripts/agent_models.py check; pwd")), False),

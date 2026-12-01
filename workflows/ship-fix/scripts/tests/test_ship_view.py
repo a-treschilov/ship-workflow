@@ -2,10 +2,13 @@
 import importlib.util
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
 from http.server import ThreadingHTTPServer
@@ -74,6 +77,64 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual('passed', second['phases'][0]['end']['status'])
         self.assertNotEqual(first['signature'], second['signature'])
 
+    def test_metadata_symlink_does_not_expose_files_outside_run(self):
+        private = self.root / 'private.json'
+        private.write_text(json.dumps({'description': 'outside run'}))
+        (self.run / 'run.json').unlink()
+        (self.run / 'run.json').symlink_to(private)
+        snapshot = self.viewer.snapshot('ship', 'example')
+        self.assertEqual({}, snapshot['meta'])
+        self.assertTrue(any('run.json' in warning for warning in snapshot['warnings']))
+        self.assertNotEqual('outside run', self.viewer.runs()[0]['goal'])
+
+    def test_artifact_swap_to_symlink_is_rejected_at_open(self):
+        artifact = (self.run / 'api/state-2.json').resolve()
+        private = self.root / 'private.json'
+        private.write_text('outside run')
+        original_open = view._state.capture_open
+
+        @contextmanager
+        def swap_before_open(path):
+            if path == artifact:
+                artifact.unlink()
+                artifact.symlink_to(private)
+            with original_open(path) as handle:
+                yield handle
+
+        with patch.object(view._state, 'capture_open', side_effect=swap_before_open):
+            with self.assertRaisesRegex(ValueError, 'Invalid artifact'):
+                self.viewer.artifact('ship', 'example', 'api/state-2.json')
+
+    def test_disappearing_file_does_not_abort_snapshot(self):
+        disappearing = (self.run / 'api/disappearing.json').resolve()
+        disappearing.write_text('{}')
+        original_stat = Path.stat
+
+        def remove_during_scan(path, *, follow_symlinks=True):
+            if path == disappearing and not follow_symlinks:
+                disappearing.unlink()
+                raise FileNotFoundError('disappeared during scan')
+            return original_stat(path, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, 'stat', remove_during_scan):
+            snapshot = self.viewer.snapshot('ship', 'example')
+        self.assertEqual('p1', snapshot['phases'][0]['id'])
+        self.assertEqual('blocked', snapshot['states'][0]['data']['status'])
+        self.assertTrue(any('disappearing.json' in warning for warning in snapshot['warnings']))
+
+    def test_artifact_growing_after_stat_remains_bounded(self):
+        artifact = self.run / 'growing.log'
+        artifact.write_bytes(b'x' * 2_000_001)
+        original_fstat = os.fstat
+
+        def report_small_size(fd):
+            info = original_fstat(fd)
+            return SimpleNamespace(st_mode=info.st_mode, st_size=0)
+
+        with patch.object(view.os, 'fstat', side_effect=report_small_size):
+            with self.assertRaisesRegex(ValueError, 'exceeds 2 MB'):
+                self.viewer.artifact('ship', 'example', 'growing.log')
+
     def test_http_rejects_external_artifacts_and_serves_static(self):
         server = ThreadingHTTPServer(('127.0.0.1', 0), view.handler(self.viewer))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -83,6 +144,10 @@ class ViewerTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         base = f'http://127.0.0.1:{server.server_port}'
         self.assertIn(b'Run Explorer', urlopen(base + '/').read())
+        for asset in ('app.js', 'api.js', 'common.js', 'activity.js', 'analytics.js', 'overview.js'):
+            with urlopen(base + '/' + asset) as response:
+                self.assertEqual(200, response.status)
+                self.assertIn('javascript', response.headers['Content-Type'])
         query = urlencode({'workflow': 'ship', 'id': 'example', 'path': '../../secret'})
         with self.assertRaises(HTTPError):
             urlopen(base + '/api/artifact?' + query)

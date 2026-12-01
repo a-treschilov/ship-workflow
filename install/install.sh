@@ -205,25 +205,29 @@ if [[ "$model_mode" == ocx && ! -e "$project_root/.agents/agent-models.yaml" ]] 
   exit 0
 fi
 
-if [[ -f "$src/workflows/ship-fix/view/ship-view" ]]; then
-  if [[ -e "$project_root/ship-view" || -L "$project_root/ship-view" ]]; then
-    python3 - "$project_root" <<'PY'
+launcher_owned=0
+if python3 - "$project_root" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 launcher = root / 'ship-view'
-marker = root / '.agents/.ship-version'
 try:
-    expected = json.loads(marker.read_text()).get('managed_files', {}).get('ship-view')
+    expected = json.loads((root / '.agents/.ship-version').read_text()).get('managed_files', {}).get('ship-view')
     actual = hashlib.sha256(launcher.read_bytes()).hexdigest() if launcher.is_file() and not launcher.is_symlink() else None
-except (OSError, ValueError):
+except (OSError, ValueError, AttributeError):
     expected = actual = None
-if not expected or expected != actual:
-    sys.exit('Conflicting existing ship-view; refusing to overwrite it.')
+sys.exit(0 if expected and expected == actual else 1)
 PY
-  fi
-  managed+=(ship-view)
+then
+  launcher_owned=1
 fi
+if [[ -f "$src/workflows/ship-fix/view/ship-view" ]]; then
+  if [[ ( -e "$project_root/ship-view" || -L "$project_root/ship-view" ) && "$launcher_owned" -eq 0 ]]; then
+    echo 'Conflicting existing ship-view; refusing to overwrite it.' >&2
+    exit 1
+  fi
+fi
+if [[ "$launcher_owned" -eq 1 || -f "$src/workflows/ship-fix/view/ship-view" ]]; then managed+=(ship-view); fi
 
 txn="$(mktemp -d)"
 for item in "${managed[@]}"; do
@@ -257,6 +261,9 @@ copy "$src/workflows/ship-fix" "$project_root/.agents/workflows/ship-fix"
 if [[ -f "$src/workflows/ship-fix/view/ship-view" ]]; then
   cp "$src/workflows/ship-fix/view/ship-view" "$project_root/ship-view"
   chmod +x "$project_root/ship-view"
+elif [[ "$launcher_owned" -eq 1 && -f "$project_root/ship-view" && ! -L "$project_root/ship-view" ]] &&
+     cmp -s "$project_root/ship-view" "$txn/files/ship-view"; then
+  rm "$project_root/ship-view"
 fi
 mkdir -p "$project_root/.agents/skills"
 for skill in ship fix ship-analyze; do
@@ -369,6 +376,8 @@ relatives = [f'.agents/roles/{role.name}' for role in (Path(sys.argv[8]) / 'role
 relatives += ['.agents/platforms/claude/roles.json', '.agents/platforms/codex/roles.json']
 if (Path(sys.argv[8]) / 'workflows/ship-fix/view/ship-view').is_file():
     relatives.append('ship-view')
+else:
+    files.pop('ship-view', None)
 for relative in relatives:
     path = root / relative
     if path.is_file() and not path.is_symlink():

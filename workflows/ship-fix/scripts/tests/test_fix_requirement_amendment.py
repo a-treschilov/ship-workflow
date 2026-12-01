@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import test_ship_workflow as fixtures
+import test_ship_slices as slice_fixtures
 
 
 workflow = fixtures.workflow
@@ -694,7 +695,7 @@ class SlicedFixRequirementAmendmentTests(unittest.TestCase):
     amend = FixRequirementAmendmentTests.amend
 
     def setUp(self):
-        self.fixture = fixtures.SliceLifecycleTests("test_slices_accept_in_order_and_gate_covers_every_change")
+        self.fixture = slice_fixtures.SliceLifecycleTests("test_slices_accept_in_order_and_gate_covers_every_change")
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.run = self.fixture.run

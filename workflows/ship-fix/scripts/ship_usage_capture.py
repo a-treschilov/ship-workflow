@@ -45,7 +45,7 @@ def capture_locked(run_dir, policies=()):
         dated = [path for path in dated if allowed(path, "Codex session directory")]
         flat = [path for path in flat if allowed(path, "Codex archived directory")]
         telemetry.codex_roots = lambda: (dated, flat)
-    meta = telemetry.read(run_dir / "run.json") or {}
+    meta = telemetry.read_run(run_dir / "run.json", run_dir) or {}
     if meta.get("usage_schema_version") != 1:
         return False
     observations = []

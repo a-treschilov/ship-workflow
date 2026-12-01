@@ -12,6 +12,7 @@ workflows/ship-fix/
   DEFAULT-REVIEW.md    fallback review criteria with stable pass IDs
   HOST-ADAPTERS.md     mapping from workflow operations to host capabilities
   scripts/             lifecycle validators, artifact helpers and run-check executor
+  lib/                 internal criteria and scope validation and state CLI parsing
   hooks/               trusted-command adapters
 skills/
   ship/                approved-plan workflow
@@ -39,9 +40,15 @@ project root from `SHIP_ROOT`, then from the nearest marker (`.agents/agent-mode
 Run Explorer is an optional read-only local HTTP viewer. The project-root `./ship-view` launcher starts
 `ship_view.py`, which reads run artifacts and invokes the installed `ship-analyze` in the background for
 metrics and evidence. It binds loopback, serves bundled browser assets and does not write run history. A recorded
-open phase is an incomplete boundary, not proof that an agent is active. Artifact reads are confined to the run.
+open phase is an incomplete boundary, not proof that an agent is active. The raw artifact endpoint is confined to the run.
 When a JSON artifact cannot be read, the viewer identifies it as unavailable or labels its own last readable
 copy; unrelated artifacts continue to update. It never repairs or changes run files.
+Run-local artifact reads use descriptor-pinned directories and reject symlinks, including when a file changes
+between enumeration and opening. Run analysis uses the same restriction for run-local metadata and qualitative evidence.
+The analyzer also hashes paths named by recorded artifact seals, which can include source files outside the run.
+The browser uses separate modules for API requests, shared UI state and the overview, analytics and activity views.
+The analyzer treats JSON values of an unexpected type as unavailable. Run selection falls back to directory
+modification time when a recorded start time has no timezone. Phase validation hashes the bytes it parsed.
 The overview summarizes the observation window, estimated run cost, token usage and repository and slice progress. Analytics shows phase and orchestrator usage and pricing details. Activity shows repository states, findings and recorded phase durations, with raw artifacts on demand. Repository costs aggregate all attributed agent phases for that repository, including its slices. Slice costs aggregate attributed agent phases by repository and slice. Run-wide phases and orchestrator usage remain in the observed run total. USD is rounded to cents for display while underlying amounts retain precision.
 New runs store normalized usage observations in `usage.json`. Lifecycle helpers and host hooks publish them
 under the run lock, while the analyzer and Explorer read retained measurements without modifying the run.
@@ -54,6 +61,31 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `ship_run_checks.py` | Orchestrator-side execution of declared `argv` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
 | `ship_checks.py` | Opt-in single declared check execution with an explicit execution spec and digest | Become the default `/ship` executor |
 | `ship_workflow.py`, `ship_store.py` | Versioned lifecycle validation, transition rules and descriptor-based STORE observations | Launch agents or execute project code |
+| `lib/guarded_artifacts.py` | Apply inherited read policies to artifact and path access | Execute project checks or publish state |
+| `lib/store_bindings.py` | Validate external STORE declarations and guarded file bindings | Publish deliverables or bypass read exclusions |
+| `lib/check_inputs.py` | Snapshot and compare declared check inputs at execution boundaries | Execute checks or certify their results |
+| `lib/deliverables.py` | Select, snapshot and validate local and STORE deliverables | Decide semantic acceptance |
+| `lib/evidence_bindings.py` | Validate execution and check-input bindings in evidence | Execute checks or judge acceptance |
+| `lib/evidence_proofs.py` | Validate requirement, gate and finding evidence against bound source | Execute checks or judge semantic acceptance |
+| `lib/scope.py` | Match approved path scopes and detect potentially overlapping scopes | Read repository files or validate lifecycle state |
+| `lib/contract_rules.py` | Validate checks, prerequisites and acceptance criteria | Register amendments or alter run history |
+| `lib/gate_lineage.py` | Account for gate-fix work across audited predecessor histories | Read history without the caller's inherited read policy |
+| `lib/slice_history.py` | Audit slice transitions, seals and predecessor budgets | Rewrite historical slice states |
+| `lib/repo_history.py` | Audit recorded repository transitions, counters and recovery seals | Recapture historical source or publish state |
+| `lib/history_reader.py` | Read ordered repository and slice lifecycle events under inherited policies | Mutate historical artifacts |
+| `lib/git_index.py` | Parse Git index, tree and configuration data during guarded capture | Enumerate repository paths or execute Git |
+| `lib/predecessor_telemetry.py` | Validate predecessor phase envelopes during setup replacement | Publish reservations or change history |
+| `lib/predecessor_phases.py` | Reconcile predecessor repair phases with charged states and retry evidence | Publish reservations or rewrite history |
+| `lib/phase_events.py` | Validate and record phase boundaries and their evidence bindings | Rewrite published phase records or lifecycle history |
+| `lib/recovery_reservation.py` | Inspect pending repository repair reservations and their phase status | Spend repair budget or publish state |
+| `lib/recovery_dependencies.py` | Validate repository and writer observations bound to a repair retry | Change the observed repositories or their history |
+| `lib/review_budget.py` | Derive repository review-fix budgets from sealed grants and predecessor history | Create approvals or change repair counters |
+| `lib/budget_continuity.py` | Validate approved budget carryover against predecessor audits | Reset budgets or rewrite predecessor history |
+| `lib/related_runs.py` | Reconcile locally discovered related runs and replacement lineages | Modify related run history |
+| `lib/lifecycle_rules.py` | Define versioned transition maps and repair budget defaults | Apply transitions or certify work |
+| `lib/transition_inputs.py` | Validate repository and slice transition inputs | Capture source or publish lifecycle state |
+| `lib/repo_edits.py` | Apply repository repair transition rules and collect evidence seals | Publish lifecycle state or execute project checks |
+| `lib/state_cli.py` | Define the state helper command-line arguments | Execute commands or apply lifecycle rules |
 | `ship_usage_capture.py`, `ship_usage_store.py` | Normalize host usage and atomically merge run-local observations under the lifecycle lock | Persist prompts or raw transcripts |
 | `roundtrip_audit.py` | Read-only transcript audit for batching and tool-call patterns | Rewrite transcripts or run state |
 | `agent_models.py` | Validate and initialize model profiles, generate native Claude and Codex role files, and detect drift | Guess an unavailable model or alias |
@@ -61,8 +93,12 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `trusted_policy.py` | Conservative auto-approval for a simple helper or repository-bound test/lint command | Approve shell composition, expansion, redirection or unknown commands |
 
 The trusted-command policy is an allowlist, not a sandbox. Commands outside it fall through to the host's normal
-permission prompt. The hook adapters `claude_pre_tool_use.py` and `codex_pre_tool_use.py` normalize host payloads
-and return the native response shape.
+permission prompt. The hook entry points `claude_pre_tool_use.py` and `codex_pre_tool_use.py` use
+`hook_adapter.py` to normalize their common payload and return the native response shape.
+Codex transcript discovery, attribution and cumulative request accounting live in
+`skills/ship-analyze/codex_accounting.py`. The analyzer merges retained usage observations in
+`skills/ship-analyze/usage_merge.py`. Shared usage fields and agent-phase names are defined in
+`skills/ship-analyze/usage_types.py`; the analyzer loads these modules from the installed skill directory.
 
 Workflow dispatch omits worktree isolation so the author and reviewer share the current source. Claude retains its normal worktree behavior for other tasks.
 

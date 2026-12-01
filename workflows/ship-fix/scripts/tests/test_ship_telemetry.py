@@ -19,6 +19,38 @@ spec.loader.exec_module(telemetry)
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_run_local_seal_rejects_symlink_through_root_alias(self):
+        private = self.root / "private.log"
+        private.write_bytes(b"outside run")
+        link = self.run / "linked.log"
+        link.symlink_to(private)
+        expected = hashlib.sha256(b"outside run").hexdigest()
+        audit = telemetry.seal_audit({str(link): expected}, self.run.resolve())
+        self.assertFalse(audit["intact"])
+        self.assertEqual(str(link), audit["unreadable"][0]["path"])
+
+    def test_non_object_artifacts_do_not_abort_analysis(self):
+        self.save(self.run / "completion.json", [1])
+        self.save(self.run / "api/state-1.json", [1])
+        result = self.analyze()
+        self.assertFalse(result["run_completed"])
+        self.assertIsNone(result["repo_status"]["api"]["status"])
+
+    def test_phase_start_is_read_once_for_validation_and_hash(self):
+        self.phase("p", "setup", "2026-10-12T00:00:00Z", "2026-10-12T00:00:01Z")
+        start = self.run / "telemetry/p-start.json"
+        original_read = telemetry.read_run
+
+        def remove_start(path, run_dir):
+            value = original_read(path, run_dir)
+            if path == (self.run / "telemetry/p-end.json").resolve():
+                start.unlink(missing_ok=True)
+            return value
+
+        with patch.object(telemetry, "read_run", side_effect=remove_start):
+            result = self.analyze()
+        self.assertTrue(result["phases"][0]["event_valid"])
+
     def test_repository_and_slice_accounting_keeps_scopes_distinct(self):
         self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", slice_id="part")
         self.phase("b", "review", "2026-10-12T00:02:00Z", "2026-10-12T00:03:00Z")
@@ -369,6 +401,19 @@ class TelemetryTests(unittest.TestCase):
                             for item in data["observations"].values() if item.get("kind") == "capture_limitation"
                             for reason in item["reasons"]))
         self.assertFalse(any(item.get("request_id") == "one" for item in data["observations"].values()))
+
+    def test_usage_capture_does_not_follow_run_metadata_symlink(self):
+        metadata = self.run / "run.json"
+        external = self.root / "external-metadata.json"
+        external.write_text(json.dumps({"run_id": "run-1", "usage_schema_version": 1,
+                                        "workflow": "fix", "repos": ["api"]}))
+        metadata.unlink()
+        metadata.symlink_to(external)
+        capture_spec = importlib.util.spec_from_file_location("capture_linked_metadata", HERE.parents[1] / "ship_usage_capture.py")
+        capture = importlib.util.module_from_spec(capture_spec)
+        capture_spec.loader.exec_module(capture)
+        self.assertFalse(capture.capture_locked(self.run))
+        self.assertFalse((self.run / "usage.json").exists())
 
     def test_incomplete_or_missing_telemetry(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z")
@@ -811,6 +856,41 @@ class CodexTelemetryTests(unittest.TestCase):
 
     def analyze(self):
         return telemetry.analyze(self.run, self.project)
+
+    def test_capture_does_not_read_excluded_codex_rollouts(self):
+        workspace = self.root / "workspace"
+        run = workspace / "plans/.fix-runs/run-1"
+        run.parent.mkdir(parents=True)
+        self.run.rename(run)
+        self.run = run
+        meta = json.loads((run / "run.json").read_text())
+        meta.update(session_id="root-1", usage_schema_version=1)
+        self.save(run / "run.json", meta)
+        self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z",
+                   agent="/root/author", session_id="root-1")
+        self.rollout("root-1", cwd=str(workspace))
+        self.rollout("child-1", session_id="root-1", agent_path="/root/author", parent="root-1",
+                     events=[("2026-10-12T00:00:30Z", self.usage(), {"total_tokens": 23})])
+        self.assertEqual(1, telemetry.analyze(run, self.project, workspace=workspace)["phases"][0]["requests"])
+
+        capture_spec = importlib.util.spec_from_file_location("capture_excluded_codex", HERE.parents[1] / "ship_usage_capture.py")
+        capture = importlib.util.module_from_spec(capture_spec)
+        capture_spec.loader.exec_module(capture)
+        original_open = Path.open
+
+        def guarded_open(path, *args, **kwargs):
+            if path.is_relative_to(self.catalog):
+                raise AssertionError("Excluded Codex rollout was opened")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", guarded_open):
+            capture.capture_locked(run, ((str(self.root.resolve()), ("catalog",)),))
+        data = json.loads((run / "usage.json").read_text())
+        self.assertTrue(any("Codex archived directory intersects read_excludes" in reason
+                            for item in data["observations"].values() if item.get("kind") == "capture_limitation"
+                            for reason in item["reasons"]))
+        self.assertFalse(any(item.get("kind") == "request" and item.get("host") == "codex"
+                             for item in data["observations"].values()))
 
     def test_codex_context_snapshot_uses_window_and_request_input(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")

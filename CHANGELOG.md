@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- Preserve the managed Run Explorer launcher when an installation rolls back and remove it when the selected snapshot does not provide it.
+- Continue run analysis when artifacts contain invalid JSON object types and handle historical timestamps without time zones.
+- Preserve declared check exit codes and evidence when command output contains undecodable bytes.
+- Prevent symlinked run-local metadata and qualitative artifacts from exposing files outside the run.
+
 ## v1.13.1 - 2026-12-01
 
 ### Bug Fixes

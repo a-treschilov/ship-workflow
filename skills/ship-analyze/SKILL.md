@@ -35,6 +35,9 @@ When a run continues on another host, host-bound phases and sessions use their r
 the request-level results are combined.
 
 Contract and append-only telemetry identify exact run, repo, phase, agent instance and start/end boundaries.
+JSON artifacts with unexpected top-level types are unavailable to analysis. A run start time without a timezone
+uses the run directory's modification time when selecting the latest run.
+Run-local metadata and qualitative artifacts are read without following symlinks; unreadable entries remain unavailable.
 Phases include slicer proposals, setup validation, resumed review-fix/gate-fix, gates and checkpoint waits. Setup success only
 validates run metadata and contract; it does not prove preflight or project checks passed. Script joins actual agent transcripts
 by agent_id/tool_use_id, deduplicates request/message chunks/replays and reads usage per phase, not cumulative

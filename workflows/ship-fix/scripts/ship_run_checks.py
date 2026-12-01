@@ -47,7 +47,7 @@ def record_gate_boundary(workflow, contract_path, out, **boundary):
 
 
 def run(argv, **kwargs):
-    return subprocess.run(argv, capture_output=True, text=True, **kwargs)
+    return subprocess.run(argv, capture_output=True, text=True, errors="replace", **kwargs)
 
 
 def capture(state, repo_path, scope, out, excludes, read_excludes, policies):

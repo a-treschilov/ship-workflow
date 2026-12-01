@@ -9,6 +9,7 @@ Strictly read-only. Opens every sqlite database in immutable mode.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +18,10 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+_run_io_spec = importlib.util.spec_from_file_location("ship_analyze_run_io", Path(__file__).with_name("run_io.py"))
+_run_io = importlib.util.module_from_spec(_run_io_spec)
+_run_io_spec.loader.exec_module(_run_io)
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 DEFAULT_PROJECT_DIR = Path.home() / ".claude/projects" / str(WORKSPACE).replace("/", "-")
@@ -80,10 +85,14 @@ def iter_jsonl(path):
         return
 
 
-def load_json(path):
+def load_json(path, run_dir=None):
     try:
+        if run_dir is not None:
+            value = _run_io.read_json(path, run_dir)
+            return value if isinstance(value, dict) else None
         with Path(path).open(encoding="utf-8") as fh:
-            return json.load(fh)
+            value = json.load(fh)
+            return value if isinstance(value, dict) else None
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -167,12 +176,14 @@ def _run_recency_key(run_dir):
     it can't be skewed by a later `/ship-analyze` read); fall back to the
     directory's mtime for runs whose run.json is missing or malformed.
     """
-    meta = load_json(run_dir / "run.json") or {}
+    meta = load_json(run_dir / "run.json", run_dir) or {}
     started_at = meta.get("started_at")
     if started_at:
         try:
-            return datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-        except ValueError:
+            parsed = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                return parsed
+        except (ValueError, AttributeError):
             pass
     return datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc)
 
@@ -199,7 +210,7 @@ def resolve_run(run_arg):
         if len(matches) > 1:
             sys.exit(f"error: ambiguous run prefix {run_arg!r} in {RUNS_DIR}")
         run_dir = matches[0]
-    return run_dir, load_json(run_dir / "run.json") or {}
+    return run_dir, load_json(run_dir / "run.json", run_dir) or {}
 
 
 # --------------------------------------------------------------------------- #
@@ -445,7 +456,7 @@ def scan_run_history(run_dir):
         rounds = {}
         for f in sorted(repo_dir.glob("round-*-findings.json")):
             m = re.search(r"round-(\d+)-findings", f.name)
-            data = load_json(f)
+            data = load_json(f, run_dir)
             if not m:
                 continue
             if (not isinstance(data, dict) or not isinstance(data.get("findings"), list)
@@ -467,12 +478,12 @@ def scan_run_history(run_dir):
             }
         for f in sorted(repo_dir.glob("round-*-meta.json")):
             m = re.fullmatch(r"round-(\d+)-meta\.json", f.name)
-            data = load_json(f)
+            data = load_json(f, run_dir)
             if m and data is not None:
                 rounds.setdefault(int(m.group(1)), {})["accepted"] = data.get("accepted")
         for f in sorted(repo_dir.glob("round-*-applied.json")):
             m = re.search(r"round-(\d+)-applied", f.name)
-            data = load_json(f)
+            data = load_json(f, run_dir)
             if not m or data is None:
                 continue
             rounds.setdefault(int(m.group(1)), {})["applied"] = {
@@ -486,7 +497,7 @@ def scan_run_history(run_dir):
             states = []
             for f in repo_dir.glob("state-*.json"):
                 m = re.fullmatch(r"state-(\d+)\.json", f.name)
-                data = load_json(f)
+                data = load_json(f, run_dir)
                 if m and data is not None:
                     states.append((int(m.group(1)), data))
             latest_state = max(states, key=lambda entry: entry[0])[1] if states else None
@@ -840,7 +851,7 @@ def main():
     RUNS_DIR = WORKSPACE / "plans" / (".fix-runs" if args.workflow == "fix" else ".ship-runs")
 
     run_dir, run_meta = resolve_run(args.run)
-    if run_dir and ((load_json(run_dir / "contract.json") or {}).get("schema_version") == 2
+    if run_dir and ((load_json(run_dir / "contract.json", run_dir) or {}).get("schema_version") == 2
                     or run_meta.get("schema_version") == 2 and run_meta.get("usage_schema_version") == 1):
         import importlib.util
         spec = importlib.util.spec_from_file_location("run_telemetry", Path(__file__).with_name("telemetry.py"))

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Capture source state and validate immutable workflow artifacts without running gates."""
 
-import argparse
-import codecs
 from contextlib import contextmanager, ExitStack
 import difflib
 import fcntl
@@ -15,11 +13,37 @@ import re
 import secrets
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
 import unicodedata
+
+
+import importlib.util
+
+_git_spec = importlib.util.spec_from_file_location("ship_git_index", Path(__file__).resolve().parent.parent / "lib" / "git_index.py")
+git_index = importlib.util.module_from_spec(_git_spec)
+_git_spec.loader.exec_module(git_index)
+nul_paths = git_index.nul_paths
+isolated_git_env = git_index.isolated_git_env
+exclude_index_entry = git_index.exclude_index_entry
+git_wildmatch = git_index.git_wildmatch
+
+
+def isolated_index_exclusions(data, oid_length, names, pathspecs):
+    return git_index.isolated_index_exclusions(data, oid_length, names, pathspecs, require=require)
+
+
+def git_config_path(value, parent):
+    return git_index.git_config_path(value, parent, require=require)
+
+
+def unquote_git_path(path):
+    return git_index.unquote_git_path(path, require=require)
+
+
+def tree_entries(data, oid_length):
+    return git_index.tree_entries(data, oid_length, require=require)
 
 
 DEFAULT_EXCLUDES = (".claude/review-findings.json", ".claude/review-applied.json")
@@ -582,14 +606,8 @@ def git_paths(root, *args):
     return nul_paths(git(root, "ls-files", "-z", *args))
 
 
-def nul_paths(output):
-    return {os.fsdecode(path) for path in output.split(b"\0") if path}
 
 
-def isolated_git_env():
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
-    return env
 
 
 def directory_status(path, pinned):
@@ -620,83 +638,8 @@ def git_directories(marker, guard):
     return git_dir, common, spelling
 
 
-def exclude_index_entry(path):
-    # A literal pathspec also matches descendants. Force an exact glob for a file
-    # that shadows an excluded descendant, leaving other stages below it visible.
-    tail = path[-1:]
-    if tail in (b"\\", b"[", b"]", b"-", b"!", b"^"):
-        tail = b"\\" + tail
-    prefix = re.sub(rb"([*?\[\]\\])", rb"\\\1", path[:-1])
-    return ":(top,exclude,glob)" + os.fsdecode(prefix + b"[" + tail + b"]")
 
 
-def isolated_index_exclusions(data, oid_length, names, pathspecs):
-    """Match index spellings to exclusion prefixes before Git can emit any tracked names.
-
-    Git's literal pathspecs compare bytes and its icase pathspecs only fold ASCII.
-    Inspect the private index snapshot with the same spelling policy as the walk.
-    Keep only matched boundary prefixes and the split-index pointer, never a path list.
-    """
-    end = len(data) - oid_length
-    require(end >= 12 and data[:4] == b"DIRC", "Invalid Git index header")
-    version, count = struct.unpack_from(">II", data, 4)
-    require(version in (2, 3, 4), "Unsupported Git index version")
-    cursor, previous = 12, b""
-    sparse, collapsed = False, {}
-    depths = sorted({name.count("/") + 1 for name in names.read_excludes})
-    for _ in range(count):
-        start = cursor
-        flags_at = start + 40 + oid_length
-        require(flags_at + 2 <= end, "Truncated Git index entry")
-        flags = struct.unpack_from(">H", data, flags_at)[0]
-        cursor = flags_at + (4 if flags & 0x4000 else 2)
-        strip = 0
-        if version == 4:
-            while True:
-                require(cursor < end and strip <= len(previous), "Invalid Git index path compression")
-                byte = data[cursor]
-                cursor += 1
-                strip = strip * 128 + (byte & 0x7f)
-                if not byte & 0x80:
-                    break
-                strip += 1
-            require(strip <= len(previous), "Invalid Git index path prefix")
-        stop = data.find(b"\0", cursor, end)
-        require(stop >= 0, "Unterminated Git index entry")
-        previous = previous[:len(previous) - strip] + data[cursor:stop] if version == 4 else data[cursor:stop]
-        require(min(len(previous), 0xfff) == (flags & 0xfff), "Invalid Git index path length")
-        cursor = stop + 1 if version == 4 else start + ((stop + 8 - start) & ~7)
-        if previous:  # Split-index replacements may inherit a name from the shared index.
-            is_sparse = previous.endswith(b"/")
-            sparse |= is_sparse
-            raw = previous.removesuffix(b"/")
-            require(not {b"", b".", b"..", b".git"}.intersection(raw.split(b"/")), "Unsafe Git index path")
-            for depth in depths:
-                components = raw.split(b"/", depth)
-                boundary = os.fsdecode(b"/".join(components[:depth]))
-                prefix = names.excluded_prefix(boundary)
-                if prefix is not None:
-                    pathspecs.add(f":(top,exclude,literal){prefix}")
-                    break
-            else:
-                if is_sparse:
-                    name = os.fsdecode(raw)
-                    pathspecs.add(f":(top,exclude,literal){name}")
-                    collapsed[name] = data[flags_at - oid_length:flags_at].hex()
-                elif depths and len(components) <= depth and names.excluded(boundary, include_ancestors=True):
-                    pathspecs.add(exclude_index_entry(raw))
-    shared = None
-    while cursor < end:
-        require(cursor + 8 <= end, "Truncated Git index extension")
-        kind, size = struct.unpack_from(">4sI", data, cursor)
-        cursor += 8
-        require(cursor + size <= end, "Truncated Git index extension payload")
-        if kind == b"link":
-            require(shared is None and size >= oid_length, "Invalid split Git index extension")
-            shared = data[cursor:cursor + oid_length]
-        cursor += size
-    require(cursor == end, "Invalid Git index padding")
-    return shared.hex() if shared and any(shared) else None, sparse, collapsed
 
 
 def guarded_file(path, guard):
@@ -712,77 +655,12 @@ def guarded_file(path, guard):
     return path
 
 
-def git_config_path(value, parent):
-    value = os.fsdecode(value)
-    require(not value.startswith("%(prefix)"), "Unsupported Git config path interpolation")
-    expanded = os.path.expanduser(value)
-    require(not expanded.startswith("~"), "Cannot resolve Git config path")
-    return parent / expanded
 
 
-def git_wildmatch(pattern, value, *, fold=False, pathname=True):
-    """Match Git condition globs, keeping ordinary wildcards inside a component."""
-    pattern, value = os.fsencode(pattern), os.fsencode(value)
-    if fold:
-        pattern, value = pattern.lower(), value.lower()
-    tokens = re.finditer(rb"\\.|\[(?:\[:[a-z]+:\]|[^\]])+\]|\*+|\?|.", pattern, re.DOTALL)
-    regex, skip = [], 0
-    for match in tokens:
-        if match.start() < skip:
-            continue
-        token = match[0]
-        if token == b"?" or token.startswith(b"*"):
-            if token == b"?":
-                regex.append(b"[^/]" if pathname else b".")
-            elif not pathname:
-                regex.append(b".*")
-            elif (len(token) > 1 and (match.start() == 0 or pattern[match.start() - 1] == 47) and
-                  (match.end() == len(pattern) or pattern[match.end()] == 47)):
-                if match.end() == len(pattern):
-                    regex.append(b".*")
-                else:
-                    regex.append(b"(?:[^/]*/)*")
-                    skip = match.end() + 1
-            else:
-                regex.append(b"[^/]*")
-        elif token.startswith(b"[") and len(token) > 1:
-            classes = {b"alnum": b"A-Za-z0-9", b"alpha": b"A-Za-z", b"blank": b" \t",
-                       b"digit": b"0-9", b"lower": b"a-z", b"space": b" \t\r\n\f\v",
-                       b"upper": b"A-Z", b"xdigit": b"A-Fa-f0-9", b"cntrl": b"\x00-\x1f\x7f",
-                       b"graph": b"!-~", b"print": b" -~", b"punct": rb"!-/: -@\[-`{-~".replace(b" ", b"")}
-            body = token[1:-1]
-            negated = body.startswith((b"!", b"^"))
-            body = body[1:] if negated else body
-            body = re.sub(rb"\[:([a-z]+):\]", lambda m: classes.get(m[1], rb"\b\B"), body)
-            if negated:
-                body = b"^" + body
-            regex.append((b"(?!/)" if pathname else b"") + b"[" + body + b"]")
-        else:
-            regex.append(re.escape(token[-1:]))
-    try:
-        return re.fullmatch(b"".join(regex), value, re.DOTALL) is not None
-    except re.error:
-        return False
 
 
-def unquote_git_path(path):
-    if path.startswith(b'"'):
-        require(path.endswith(b'"'), "Invalid quoted Git object directory")
-        return codecs.escape_decode(path[1:-1])[0]
-    return path
 
 
-def tree_entries(data, oid_length):
-    position = 0
-    while position < len(data):
-        space = data.find(b" ", position)
-        end = data.find(b"\0", position)
-        require(position < space < end and end + oid_length < len(data), "Invalid Git tree entry")
-        mode, name = data[position:space], data[space + 1:end]
-        require(b"/" not in name and name not in {b"", b".", b"..", b".git"}, "Unsafe Git tree entry")
-        require(mode in {b"40000", b"100644", b"100755", b"120000", b"160000"}, "Unsupported Git tree mode")
-        position = end + 1 + oid_length
-        yield mode, os.fsdecode(name), data[end + 1:position].hex()
 
 
 def guarded_git_executable(cwd, guard):
@@ -1639,203 +1517,11 @@ def evidence(value, final, read_excludes=(), *, historical=False, guard=Path, lo
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    sub = commands.add_parser("review-rubric")
-    source = sub.add_mutually_exclusive_group(required=True)
-    source.add_argument("--repo-path")
-    source.add_argument("--contract")
-    sub.add_argument("--repo")
-    sub = commands.add_parser("init-run")
-    sub.add_argument("--run-dir", required=True)
-    sub.add_argument("--workflow", choices=("ship", "fix"), required=True)
-    sub.add_argument("--repo", action="append", required=True)
-    sub.add_argument("--description", required=True)
-    sub.add_argument("--plan-path")
-    sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or "")
-    sub = commands.add_parser("usage-session")
-    sub.add_argument("--run-dir", required=True)
-    sub.add_argument("--event", required=True, choices=("enter", "leave"))
-    sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or "")
-    sub.add_argument("--host", choices=("claude", "codex", "unknown"), default="unknown")
-    sub.add_argument("--read-policy")
-    sub = commands.add_parser("usage-dispatch")
-    sub.add_argument("--run-dir", required=True)
-    sub.add_argument("--phase-id", required=True)
-    sub.add_argument("--agent-id", required=True)
-    sub.add_argument("--tool-use-id")
-    sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or "")
-    sub.add_argument("--host", choices=("claude", "codex", "unknown"), default="unknown")
-    sub.add_argument("--read-policy")
-    sub = commands.add_parser("validate-run")
-    sub.add_argument("--contract", required=True)
-    sub.add_argument("--attempt-id", required=True)
-    for name in ("slicer-proposal", "seal-slicer-contract"):
-        sub = commands.add_parser(name)
-        sub.add_argument("--run-dir", required=True)
-        sub.add_argument("--read-policy", required=True)
-        if name == "slicer-proposal":
-            sub.add_argument("--repo", required=True)
-            sub.add_argument("--attempt-id", required=True)
-            sub.add_argument("--event", choices=("start", "end"), required=True)
-            sub.add_argument("--session-id", default=os.environ.get("CODEX_SESSION_ID")
-                             or os.environ.get("CODEX_THREAD_ID") or "")
-            sub.add_argument("--status", choices=("passed", "failed", "blocked", "interrupted"))
-            sub.add_argument("--end-reason", choices=sorted(END_REASONS))
-            sub.add_argument("--agent-id")
-            sub.add_argument("--tool-use-id")
-            sub.add_argument("--result")
-        else:
-            sub.add_argument("--decisions", required=True)
-    sub = commands.add_parser("replace-setup")
-    sub.add_argument("--contract", required=True)
-    sub.add_argument("--successor-draft", required=True)
-    sub.add_argument("--reason", required=True)
-    sub.add_argument("--read-policy", required=True)
-    sub.add_argument("--bootstrap-read-policy")
-    check_mode = sub.add_mutually_exclusive_group()
-    check_mode.add_argument("--check", action="store_true")
-    check_mode.add_argument("--expect-check-sha256")
-    sub.add_argument("--exclude-related-run", action="append", default=[])
-    sub.add_argument("--legacy-repair-recovery", action="append", default=[], metavar="ABS_PATH@SHA256")
-    sub.add_argument("--legacy-host-signers", metavar="ABS_PATH@SHA256")
-    for name in ("capture", "delta"):
-        sub = commands.add_parser(name)
-        sub.add_argument("--repo", required=True)
-        sub.add_argument("--scope", required=True)
-        sub.add_argument("--out", required=True)
-        if name == "capture":
-            sub.add_argument("--exclude", action="append", default=[])
-            sub.add_argument("--read-exclude", action="append", default=[])
-        else:
-            sub.add_argument("--baseline", required=True)
-    sub = commands.add_parser("baseline")
-    for flag in ("repo", "baseline", "path"):
-        sub.add_argument("--" + flag, required=True)
-    sub = commands.add_parser("match")
-    sub.add_argument("--left", required=True)
-    sub.add_argument("--right", required=True)
-    sub = commands.add_parser("project-ignored-dependencies")
-    for flag in ("manifest", "dependencies", "out"):
-        sub.add_argument("--" + flag, required=True)
-    sub = commands.add_parser("validate-findings")
-    for flag in ("file", "repo", "manifest"):
-        sub.add_argument("--" + flag, required=True)
-    sub.add_argument("--round", type=int, required=True)
-    sub.add_argument("--prior", action="append", default=[])
-    sub = commands.add_parser("validate-applied")
-    sub.add_argument("--file", required=True)
-    sub.add_argument("--findings", required=True)
-    sub = commands.add_parser("validate-slices")
-    for flag in ("contract", "repo", "file"):
-        sub.add_argument("--" + flag, required=True)
-    sub = commands.add_parser("slice-transition")
-    for flag in ("contract", "repo", "slice", "schedule", "file", "out"):
-        sub.add_argument("--" + flag, required=True)
-    sub = commands.add_parser("batch-start")
-    for flag in ("contract", "repo", "schedule", "base", "baseline", "out"):
-        sub.add_argument("--" + flag, required=True)
-    sub.add_argument("--member", action="append", required=True)
-    sub.add_argument("--scope", default=None)
-    sub = commands.add_parser("batch-barrier")
-    for flag in ("contract", "repo", "schedule", "start", "manifest", "results", "out"):
-        sub.add_argument("--" + flag, required=True)
-    sub.add_argument("--scope", default=None)
-    sub = commands.add_parser("slice-gate")
-    for flag in ("contract", "repo", "schedule", "initial", "manifest", "out"):
-        sub.add_argument("--" + flag, required=True)
-    sub.add_argument("--amendment", default=None)
-    sub = commands.add_parser("validate-evidence")
-    sub.add_argument("--file", required=True)
-    sub.add_argument("--manifest", required=True)
-    sub = commands.add_parser("validate-submission")
-    for flag in ("contract", "repo", "matrix", "manifest"):
-        sub.add_argument("--" + flag, required=True)
-    sub.add_argument("--slice")
-    sub.add_argument("--schedule")
-    sub.add_argument("--deliverable-manifest")
-    sub = commands.add_parser("review-fix-next")
-    sub.add_argument("--contract", required=True)
-    sub.add_argument("--repo", required=True)
-    sub.add_argument("--capsule-path")
-    recovery_source = sub.add_mutually_exclusive_group()
-    recovery_source.add_argument("--blocked-phase-id")
-    recovery_source.add_argument("--failed-retry-phase-id")
-    sub.add_argument("--retry-phase-id")
-    sub = commands.add_parser("snapshot-deliverables")
-    for flag in ("contract", "repo", "out-dir"):
-        sub.add_argument("--" + flag, required=True)
-    sub.add_argument("--slice")
-    sub.add_argument("--schedule")
-    sub = commands.add_parser("amend-requirements")
-    sub.add_argument("--contract", required=True)
-    sub.add_argument("--file", required=True)
-    for name in ("validate-contract", "validate-history", "review-budget", "transition", "complete", "packet"):
-        sub = commands.add_parser(name)
-        sub.add_argument("--contract", required=True)
-        if name in ("transition", "packet", "validate-history", "review-budget"):
-            sub.add_argument("--repo", required=True)
-        if name == "transition":
-            sub.add_argument("--file", required=True)
-        if name in ("review-budget", "validate-history"):
-            sub.add_argument("--slice")
-        if name == "packet":
-            sub.add_argument("--scope", required=True)
-            sub.add_argument("--baseline", required=True)
-        if name not in ("validate-contract", "validate-history", "review-budget"):
-            sub.add_argument("--out", required=True)
-    sub = commands.add_parser("phase")
-    sub.add_argument("--contract", required=True)
-    sub.add_argument("--file")
-    sub.add_argument("--repo")
-    sub.add_argument("--phase-id")
-    sub.add_argument("--phase")
-    sub.add_argument("--event")
-    sub.add_argument("--status")
-    sub.add_argument("--end-reason")
-    sub.add_argument("--agent-id")
-    sub.add_argument("--round", type=int)
-    sub.add_argument("--tool-use-id")
-    sub.add_argument("--attempt", type=int)
-    sub.add_argument("--session-id")
-    sub.add_argument("--at")
-    sub.add_argument("--action")
-    sub.add_argument("--previous-state-path")
-    sub.add_argument("--previous-state-sha256")
-    sub.add_argument("--checkpoint-path")
-    sub.add_argument("--capsule-path")
-    sub.add_argument("--repair-recovery-path")
-    sub.add_argument("--recovery-phase-id")
-    sub.add_argument("--finding-id")
-    sub.add_argument("--slice-id")
-    sub.add_argument("--out", required=True)
-    sub = commands.add_parser("record-evidence")
-    sub.add_argument("--contract", required=True)
-    sub.add_argument("--repo")
-    sub.add_argument("--batch")
-    sub.add_argument("--stop-on-fail", action="store_true")
-    sub.add_argument("--from-file", "--file", dest="from_file")
-    sub.add_argument("--claim-id")
-    sub.add_argument("--claim-assertion")
-    sub.add_argument("--kind")
-    sub.add_argument("--producer")
-    sub.add_argument("--status")
-    sub.add_argument("--command", dest="evidence_command")
-    sub.add_argument("--exit-code", type=int)
-    sub.add_argument("--assertion")
-    sub.add_argument("--environment")
-    sub.add_argument("--data-scope")
-    sub.add_argument("--before-manifest")
-    sub.add_argument("--after-manifest")
-    sub.add_argument("--artifact", action="append", default=[])
-    sub.add_argument("--reason")
-    sub.add_argument("--out")
-    sub = commands.add_parser("digest")
-    sub.add_argument("--contract", required=True)
-    mode = sub.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--repo")
-    mode.add_argument("--all-repos", action="store_true")
-    sub.add_argument("--verbose", action="store_true")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ship_state_cli", Path(__file__).resolve().parent.parent / "lib" / "state_cli.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    parser = cli.build_parser(__doc__, END_REASONS)
     args = parser.parse_args()
     if args.command != "replace-setup" and getattr(args, "contract", None):
         policies = contract_read_policy(args.contract)
@@ -1904,13 +1590,19 @@ def main():
     return dispatch(args)
 
 
+def load_workflow():
+    """Load the lifecycle implementation from the installed helper directory."""
+    path = Path(__file__).resolve().with_name("ship_workflow.py")
+    spec = importlib.util.spec_from_file_location("ship_workflow", path)
+    workflow = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(workflow)
+    return workflow
+
+
 def dispatch(args):
     if args.command == "review-rubric":
         if args.contract:
-            import importlib.util
-            module_spec = importlib.util.spec_from_file_location("ship_workflow", Path(__file__).with_name("ship_workflow.py"))
-            workflow = importlib.util.module_from_spec(module_spec)
-            module_spec.loader.exec_module(workflow)
+            workflow = load_workflow()
             contract = workflow.contract(args.contract)
             require(args.repo in contract["repos"], "Unknown rubric repo")
             repo = Path(contract["repo_paths"][args.repo])
@@ -2016,19 +1708,13 @@ def dispatch(args):
             print(json.dumps(record))
         return
     if args.command in {"validate-run", "slicer-proposal", "seal-slicer-contract"}:
-        import importlib.util
-        module_spec = importlib.util.spec_from_file_location("ship_workflow", Path(__file__).with_name("ship_workflow.py"))
-        workflow = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(workflow)
+        workflow = load_workflow()
         result = (validate_run(args.contract, args.attempt_id, workflow) if args.command == "validate-run"
                   else workflow.slicer.execute(workflow, args))
         print(json.dumps(result))
         return
     if args.command == "replace-setup":
-        import importlib.util
-        module_spec = importlib.util.spec_from_file_location("ship_workflow", Path(__file__).with_name("ship_workflow.py"))
-        workflow = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(workflow)
+        workflow = load_workflow()
         policy_bytes = args.read_policy.encode("utf-8")
         policy_path = None
         if Path(args.read_policy).is_absolute():
@@ -2072,11 +1758,7 @@ def dispatch(args):
             sys.exit(1)
         return
     if args.command in {"slice-transition", "slice-gate", "batch-start", "batch-barrier"}:
-        import importlib.util
-        module_spec = importlib.util.spec_from_file_location(
-            "ship_workflow", Path(__file__).with_name("ship_workflow.py"))
-        workflow = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(workflow)
+        workflow = load_workflow()
         if args.command == "batch-start":
             workflow.batch_start(args.contract, args.repo, args.schedule, args.member, args.base, args.baseline,
                                  scope_paths(args.scope) if args.scope else [], args.out)
@@ -2089,19 +1771,11 @@ def dispatch(args):
             workflow.slice_gate(args.contract, args.repo, args.schedule, args.initial, args.manifest, args.out,
                                 args.amendment)
     elif args.command == "validate-slices":
-        import importlib.util
-        module_spec = importlib.util.spec_from_file_location(
-            "ship_workflow", Path(__file__).with_name("ship_workflow.py"))
-        workflow = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(workflow)
+        workflow = load_workflow()
         print(json.dumps(workflow.slice_schedule(args.contract, args.repo, args.file), indent=1))
     elif args.command in {"validate-contract", "validate-history", "review-budget", "review-fix-next", "transition", "validate-submission", "snapshot-deliverables", "amend-requirements",
                           "complete", "packet", "phase", "record-evidence", "digest"}:
-        import importlib.util
-        module_spec = importlib.util.spec_from_file_location(
-            "ship_workflow", Path(__file__).with_name("ship_workflow.py"))
-        workflow = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(workflow)
+        workflow = load_workflow()
         if args.command == "amend-requirements":
             value = workflow.contract(args.contract)
             approval = workflow.guarded_load(workflow.absolute_file(args.file, value), value)

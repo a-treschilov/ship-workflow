@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve()
@@ -87,6 +89,43 @@ class InsightsTests(unittest.TestCase):
         self.assertEqual('unsealed', result['handoffs'][0]['seal'])
         self.assertEqual(1, result['handoffs'][0]['release_statements'][0]['line'])
 
+    def test_symlinked_handoff_does_not_expose_external_content(self):
+        private = Path(self.tmp.name) / 'private.md'
+        private.write_text('run1: releasable private-secret\n')
+        (self.run / 'handoff-note.md').symlink_to(private)
+        result = insights.analyze(self.run, {})
+        self.assertEqual([], result['handoffs'])
+        self.assertTrue(any('Unreadable or unsafe handoff' in item for item in result['limitations']))
+
+    def test_run_root_alias_keeps_local_artifacts_readable(self):
+        alias = Path(self.tmp.name) / 'run-alias'
+        alias.symlink_to(self.run, target_is_directory=True)
+        self.assertEqual('run1', insights._run_io.read_json(alias / 'contract.json', self.run.resolve())['run_id'])
+        private = Path(self.tmp.name) / 'private.json'
+        private.write_text('{"secret": "outside"}')
+        (self.run / 'linked.json').symlink_to(private)
+        self.assertIsNone(insights._run_io.read_json(alias / 'linked.json', self.run.resolve()))
+
+    def test_handoff_swapped_to_symlink_before_open_is_unavailable(self):
+        handoff = (self.run / 'handoff-note.md').resolve()
+        handoff.write_text('run1: releasable original\n')
+        private = Path(self.tmp.name) / 'private.md'
+        private.write_text('run1: releasable private-secret\n')
+        original_open = insights._run_io._state.capture_open
+
+        @contextmanager
+        def swap_before_open(path):
+            if path == handoff:
+                handoff.unlink()
+                handoff.symlink_to(private)
+            with original_open(path) as handle:
+                yield handle
+
+        with patch.object(insights._run_io._state, 'capture_open', side_effect=swap_before_open):
+            result = insights.analyze(self.run, {})
+        self.assertEqual([], result['handoffs'])
+        self.assertNotIn('private-secret', json.dumps(result))
+
     def test_accepted_review_does_not_imply_closure(self):
         self.write('api/rounds-1/round-1-findings.json', {'run_id': 'run1', 'repo': 'api', 'round': 1,
             'findings': [{'id': 'f1', 'description': 'ordinary issue'}]})
@@ -105,6 +144,40 @@ class InsightsTests(unittest.TestCase):
         findings = insights.analyze(self.run, {})['open_findings']
         self.assertEqual([('repo', True), ('slice/part', False)],
                          [(f['scope'], f['accepted_by_user']) for f in findings])
+
+    def test_run_local_symlinks_cannot_substitute_review_or_bound_manifest(self):
+        review = self.write('api/review.json', {'run_id': 'run1', 'repo': 'api',
+            'round': 1, 'findings': [{'id': 'substituted'}]})
+        linked_review = self.run / 'api/linked-review.json'
+        linked_review.symlink_to(review)
+        self.write('api/state-1.json', {'review_path': str(linked_review)})
+        self.assertEqual([], insights.analyze(self.run, {})['open_findings'])
+
+        manifest = self.write('api/source.json', {'repo_path': '/repo', 'head': 'abc', 'files': {}})
+        linked_manifest = self.run / 'api/linked-source.json'
+        linked_manifest.symlink_to(manifest)
+        proof = self.write('api/proof.json', {'run_id': 'run1', 'repo': 'api', 'status': 'passed',
+            'claims': [{'id': 'f1'}], 'artifact_hashes': {str(linked_manifest): hashlib.sha256(manifest.read_bytes()).hexdigest()}})
+        self.write('api/rounds-1/round-1-findings.json', {'run_id': 'run1', 'repo': 'api', 'round': 1,
+            'findings': [{'id': 'f1'}]})
+        self.write('api/rounds-2/round-2-findings.json', {'run_id': 'run1', 'repo': 'api', 'round': 2,
+            'findings': [], 'dispositions': [{'id': 'f1', 'status': 'resolved', 'evidence_paths': [str(proof)]}]})
+        result = insights.analyze(self.run, {})
+        inspection = result['findings'][0]['dispositions'][0]['proof_inspection'][0]
+        self.assertEqual('invalid', inspection['embedded_hashes'])
+
+    def test_malformed_historical_state_does_not_hide_later_review(self):
+        review = self.write('api/round-1-findings.json', {'run_id': 'run1', 'repo': 'api',
+            'round': 1, 'findings': [{'id': 'api-1', 'severity': 'Warning'}]})
+        self.write('api/state-1.json', ['invalid state'])
+        self.write('api/state-2.json', {'review_path': str(review)})
+        result = insights.analyze(self.run, {})
+        self.assertEqual(['api-1'], [item['id'] for item in result['open_findings']])
+
+    def test_invalid_repository_list_is_reported(self):
+        self.write('contract.json', {'run_id': 'run1', 'repos': None})
+        result = insights.analyze(self.run, {})
+        self.assertIn('Invalid repository list in contract.', result['limitations'])
 
     def test_deferral_is_visible_in_open_findings_and_history(self):
         review = self.write('api/round-1-findings.json', {'run_id': 'run1', 'repo': 'api',

@@ -31,9 +31,43 @@ adapters.
 The Run Explorer server and its bundled browser UI live under `workflows/ship-fix/`; the installer manages
 the project-root `ship-view` launcher. Viewer changes should test partial artifacts, read-only access, evidence
 semantics and installation/upgrade/uninstall behavior. Run `make test` and verify an installed project.
+The browser's `api.js` and `common.js` provide API requests and shared state. `overview.js`, `analytics.js` and
+`activity.js` render the corresponding views. The server explicitly lists the static files it serves.
+Run-local analyzer reads are confined by `skills/ship-analyze/run_io.py` using the state helper's guarded file access.
 Usage capture is split between the host hooks, `ship_usage_capture.py`, `ship_usage_store.py` and the shared
 analyzer. Exercise both installed hosts, log rotation, concurrent publication and read-only report paths when
 changing the usage schema or source selection.
+Path scope matching is in `workflows/ship-fix/lib/scope.py`, outside the trusted helper command directory.
+Guarded artifact access and STORE declaration checks are in `workflows/ship-fix/lib/guarded_artifacts.py` and
+`workflows/ship-fix/lib/store_bindings.py`.
+The check executors share input snapshots and external input observations through
+`workflows/ship-fix/lib/check_inputs.py`.
+Deliverable selection, snapshots and validation are in `workflows/ship-fix/lib/deliverables.py`.
+Evidence execution and input bindings are checked in `workflows/ship-fix/lib/evidence_bindings.py`.
+Requirement, gate and finding evidence is validated in `workflows/ship-fix/lib/evidence_proofs.py`.
+The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`.
+Git index and configuration parsing for guarded capture is in `workflows/ship-fix/lib/git_index.py`.
+Contract rule validation is in `workflows/ship-fix/lib/contract_rules.py`. Codex transcript discovery and
+cumulative token accounting are in `skills/ship-analyze/codex_accounting.py`. Retained observations are
+reconciled in `skills/ship-analyze/usage_merge.py`.
+Gate-fix lineage accounting is in `workflows/ship-fix/lib/gate_lineage.py`; its caller supplies guarded history
+access and recursive auditing for each operation. Setup replacement phase-envelope checks are in
+`workflows/ship-fix/lib/predecessor_telemetry.py`; repair phase reconciliation is in
+`workflows/ship-fix/lib/predecessor_phases.py`. Slice history auditing is in
+`workflows/ship-fix/lib/slice_history.py` and receives the guarded operations and continuity validator from its caller.
+Phase boundary validation and recording are in `workflows/ship-fix/lib/phase_events.py`.
+Repository transition counter and recovery-seal audits are in `workflows/ship-fix/lib/repo_history.py`.
+Ordered lifecycle event reads are in `workflows/ship-fix/lib/history_reader.py`.
+Pending repository repair reservations are inspected by `workflows/ship-fix/lib/recovery_reservation.py`.
+Retry dependency observations and writer checks are validated by `workflows/ship-fix/lib/recovery_dependencies.py`.
+Repository review-fix budgets and applied grant validation are in `workflows/ship-fix/lib/review_budget.py`.
+Approved predecessor budget continuity is checked by `workflows/ship-fix/lib/budget_continuity.py`.
+Related-run discovery and replacement lineage reconciliation are in `workflows/ship-fix/lib/related_runs.py`.
+Transition maps and repair budget defaults are in `workflows/ship-fix/lib/lifecycle_rules.py`.
+Repository and slice transition input restrictions are in `workflows/ship-fix/lib/transition_inputs.py`.
+Repository repair transition rules and their evidence collection are in `workflows/ship-fix/lib/repo_edits.py`.
+Repository lifecycle scenarios are in `test_ship_workflow.py`; slice, parallel batch and predecessor
+provenance scenarios are in `test_ship_slices.py`.
 
 | Change | Files to update |
 | --- | --- |
@@ -71,6 +105,7 @@ Helpers are intentionally narrow:
 - `ship_artifacts.py` performs implementer-side file mechanics. It must not decide semantic success.
 - `ship_run_checks.py` executes declared `argv` checks and records the real result. It must not convert a
   failure into a pass.
+  Undecodable command-output bytes are replaced before log sanitization so they do not prevent exit-code recording.
 
 When adding a command, keep output machine-readable, use write-once output paths, reject paths outside the run
 directory where the contract requires that, and add focused tests for refusal paths as well as the happy path.
@@ -92,6 +127,7 @@ Do not introduce a fixed install-depth lookup, a variable script path, or a wrap
 
 Keep host-specific tool names, model syntax and permission registration in `HOST-ADAPTERS.md`, the platform
 metadata, host hook files, and install templates. Shared lifecycle text must not name a host tool.
+The hook entry points share payload normalization and response handling in `hooks/hook_adapter.py`.
 
 An adapter change needs a test for the native response shape and the path-resolution behavior. If a host cannot
 provide fresh-context dispatch or a required user decision, the workflow records the phase blocked or handed off;

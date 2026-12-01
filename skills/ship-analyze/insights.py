@@ -15,6 +15,9 @@ _state_path = next(path for path in _candidates if path.is_file())
 _state_spec = importlib.util.spec_from_file_location('ship_state_for_insights', _state_path)
 _state = importlib.util.module_from_spec(_state_spec)
 _state_spec.loader.exec_module(_state)
+_run_io_spec = importlib.util.spec_from_file_location('ship_insights_run_io', _here.with_name('run_io.py'))
+_run_io = importlib.util.module_from_spec(_run_io_spec)
+_run_io_spec.loader.exec_module(_run_io)
 
 
 def read(path):
@@ -26,8 +29,18 @@ def read(path):
 
 def analyze(run_dir, telemetry):
     run_dir = Path(run_dir).resolve()
-    contract = read(run_dir / 'contract.json')
-    completion = read(run_dir / 'completion.json')
+    def read_run(path):
+        value = _run_io.read_json(path, run_dir)
+        return value if isinstance(value, dict) else None
+
+    def local_path(path):
+        target = _run_io.local_path(path, run_dir)
+        if target is None:
+            raise ValueError('Artifact must be run-local')
+        return target
+
+    contract = read_run(run_dir / 'contract.json')
+    completion = read_run(run_dir / 'completion.json')
     contract = contract if isinstance(contract, dict) else {}
     completion = completion if isinstance(completion, dict) else {}
     run_id = contract.get('run_id')
@@ -40,22 +53,21 @@ def analyze(run_dir, telemetry):
     resolved_seals = {}
     for key, value in seals.items():
         try:
-            resolved_seals[str(Path(key).resolve())] = value
-        except (OSError, ValueError):
+            resolved_seals[str(local_path(key))] = value
+        except (OSError, ValueError, TypeError):
             resolved_seals[key] = value
     seals = resolved_seals
 
     def evidence(path):
         path = Path(path)
         try:
-            resolved = path.resolve()
-            resolved.relative_to(run_dir)
+            resolved = local_path(path)
             expected = seals.get(str(resolved), seals.get(str(path)))
             if not resolved.is_file():
                 return 'missing'
             if not isinstance(expected, str):
                 return 'unsealed'
-            if hashlib.sha256(resolved.read_bytes()).hexdigest() != expected:
+            if hashlib.sha256(_run_io.read_bytes(resolved, run_dir)).hexdigest() != expected:
                 return 'invalid-seal'
             return 'sealed' if telemetry.get('run_completed') is True else 'hash-matches-unverified-certificate'
         except (OSError, ValueError):
@@ -72,7 +84,7 @@ def analyze(run_dir, telemetry):
                        'manifest_binding': 'unknown', 'embedded_hashes': 'unknown'}
         if result_item['seal'] in {'invalid-seal', 'missing'}:
             return result_item
-        record = read(Path(path))
+        record = read_run(Path(path))
         if not isinstance(record, dict):
             return result_item
         result_item['identity'] = 'match' if record.get('run_id') == run_id and record.get('repo') == repo else 'mismatch'
@@ -88,9 +100,8 @@ def analyze(run_dir, telemetry):
                     valid = False
                     break
                 try:
-                    target = Path(key).resolve()
-                    target.relative_to(run_dir)
-                    if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                    target = local_path(key)
+                    if hashlib.sha256(_run_io.read_bytes(target, run_dir)).hexdigest() != expected:
                         valid = False
                         break
                 except (OSError, ValueError):
@@ -104,9 +115,8 @@ def analyze(run_dir, telemetry):
             try:
                 checked = []
                 for item in manifests:
-                    target = Path(item).resolve()
-                    target.relative_to(run_dir)
-                    checked.append(_state.checked_manifest(target))
+                    target = local_path(item)
+                    checked.append(_state.checked_manifest(target, loader=read_run))
                 repo_paths = contract.get('repo_paths')
                 expected_repo = repo_paths.get(repo) if isinstance(repo_paths, dict) else None
                 if not isinstance(expected_repo, str):
@@ -120,14 +130,18 @@ def analyze(run_dir, telemetry):
         return result_item
 
     def load(path, repo):
-        value = read(path)
+        value = read_run(path)
         if not isinstance(value, dict) or value.get('run_id') != run_id or value.get('repo') != repo:
             result['limitations'].append(f'Invalid or mismatched artifact: {path}')
             return None
         return value
 
-    for repo in contract.get('repos', []):
-        if not isinstance(repo, str) or Path(repo).name != repo or repo in {'.', '..'}:
+    repositories = contract.get('repos', [])
+    if not isinstance(repositories, list):
+        result['limitations'].append('Invalid repository list in contract.')
+        repositories = []
+    for repo in repositories:
+        if not isinstance(repo, str) or not repo or Path(repo).name != repo or repo in {'.', '..'}:
             result['limitations'].append('Invalid repository identity in contract.')
             continue
         base = run_dir / repo
@@ -140,21 +154,24 @@ def analyze(run_dir, telemetry):
                     states.append((int(suffix), state_path))
             if not states:
                 continue
-            current = read(max(states)[1]) or {}
+            current = read_run(max(states)[1]) or {}
             if not isinstance(current, dict):
                 continue
             scope = 'repo' if directory == base else 'slice/' + directory.name
-            active_paths = {str(Path(path).resolve()) for path in current.get('review_deferral_paths', [])
-                            if isinstance(path, str)}
+            active_paths = set()
+            for path in current.get('review_deferral_paths', []):
+                try:
+                    active_paths.add(str(local_path(path)))
+                except (OSError, ValueError, TypeError):
+                    continue
             for _, state_path in sorted(states):
-                event = read(state_path) or {}
+                event = read_run(state_path) or {}
                 paths = event.get('review_deferral_paths') or []
                 if not event.get('deferral_applied') or not paths:
                     continue
                 try:
-                    decision_target = Path(paths[-1]).resolve()
-                    decision_target.relative_to(run_dir)
-                    decision = read(decision_target) or {}
+                    decision_target = local_path(paths[-1])
+                    decision = read_run(decision_target) or {}
                     result['review_deferrals'].append({'repo': repo, 'scope': scope,
                         'finding_id': decision.get('finding_id'), 'reason': decision.get('reason'),
                         'review_round': decision.get('review_round'), 'decision_path': str(decision_target),
@@ -165,9 +182,8 @@ def analyze(run_dir, telemetry):
             if not isinstance(review_path, str):
                 continue
             try:
-                target = Path(review_path).resolve()
-                target.relative_to(run_dir)
-                review = read(target) or {}
+                target = local_path(review_path)
+                review = read_run(target) or {}
             except (OSError, ValueError):
                 continue
             if not isinstance(review, dict) or not isinstance(review.get('findings'), list):
@@ -175,9 +191,8 @@ def analyze(run_dir, telemetry):
             deferrals = {}
             for decision_path in current.get('review_deferral_paths', []):
                 try:
-                    decision_target = Path(decision_path).resolve()
-                    decision_target.relative_to(run_dir)
-                    decision = read(decision_target) or {}
+                    decision_target = local_path(decision_path)
+                    decision = read_run(decision_target) or {}
                     if decision.get('finding_id') in current.get('deferred_finding_ids', []):
                         deferrals[decision['finding_id']] = {'reason': decision.get('reason'),
                             'review_round': decision.get('review_round'), 'decision_path': str(decision_target),
@@ -221,7 +236,7 @@ def analyze(run_dir, telemetry):
                 # Applied records bind by repo, round, and ID, never by filename alone.
                 parent = path.parent.parent
                 for applied_path in ([] if ambiguous else sorted(parent.glob('rounds*/round-*-applied.json'))):
-                    applied = read(applied_path)
+                    applied = read_run(applied_path)
                     if not isinstance(applied, dict) or applied.get('run_id') != run_id or applied.get('repo') != repo or applied.get('round') != data['round']:
                         continue
                     entries = applied.get('applied')
@@ -274,7 +289,7 @@ def analyze(run_dir, telemetry):
     for path in sorted(run_dir.glob('handoff*.md')):
         try:
             path.resolve().relative_to(run_dir)
-            text = path.read_text(encoding='utf-8')
+            text = _run_io.read_bytes(path, run_dir).decode('utf-8')
         except (OSError, UnicodeError, ValueError):
             result['limitations'].append(f'Unreadable or unsafe handoff: {path}')
             continue

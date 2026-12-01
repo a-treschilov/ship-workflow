@@ -160,6 +160,7 @@ The viewer is read-only and listens on loopback. An open phase only means its en
 does not prove the agent is active. Legacy or incomplete runs show the data available, with limitations. Metrics
 and certification use `ship-analyze`; unavailable usage is not zero and recorded completion is not a fresh
 certification of the current source.
+Malformed JSON objects are treated as unavailable, so other readable run data can still appear in the report.
 
 ## Configure models
 

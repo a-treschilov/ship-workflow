@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -92,12 +93,58 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertFalse(launcher.exists())
 
+    def test_helpers_load_internal_modules_through_host_script_links(self):
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        for host in ('.claude', '.codex'):
+            for helper in ('ship_state.py', 'ship_artifacts.py'):
+                result = subprocess.run(['python3', '-I', '-B', f'{host}/scripts/{helper}', '--help'],
+                                        cwd=self.project, capture_output=True, text=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_view_launcher_conflict_is_preserved(self):
         launcher = self.project / 'ship-view'
         launcher.write_text('user file')
         result = self.install()
         self.assertNotEqual(0, result.returncode)
         self.assertEqual('user file', launcher.read_text())
+
+    def test_old_snapshot_launcher_cleanup_and_failed_switch_rollback(self):
+        config = (PACKAGE / 'install/templates/agent-models.yaml').read_bytes()
+        (self.project / '.agents/agent-models.yaml').write_bytes(config)
+        self.assertEqual(0, self.install(host='claude').returncode)
+        launcher = self.project / 'ship-view'
+        original = launcher.read_bytes()
+        old_source = Path(self.temp.name) / 'old-source'
+        shutil.copytree(PACKAGE, old_source, ignore=shutil.ignore_patterns('.git', '.agents', '.claude', '__pycache__'))
+        shutil.rmtree(old_source / 'workflows/ship-fix/view')
+        subprocess.run(['git', 'init', '-q', str(old_source)], check=True)
+        subprocess.run(['git', '-C', str(old_source), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(old_source), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                        'commit', '-qm', 'Fixture'], check=True)
+        env = {**os.environ, 'SHIP_SRC': str(old_source)}
+        (self.project / '.agents/agent-models.yaml').write_text('invalid configuration\n')
+        failure = subprocess.run([str(INSTALLER), 'HEAD', '--dev', '--host', 'codex'], cwd=self.project,
+                                 env=env, capture_output=True, text=True)
+        self.assertNotEqual(0, failure.returncode)
+        self.assertEqual(original, launcher.read_bytes())
+
+        (self.project / '.agents/agent-models.yaml').write_bytes(config)
+        self.assertEqual(0, self.install(host='claude').returncode)
+        result = subprocess.run([str(INSTALLER), 'HEAD', '--dev', '--host', 'codex'], cwd=self.project,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertFalse(launcher.exists())
+        marker = json.loads((self.project / '.agents/.ship-version').read_text())
+        self.assertNotIn('ship-view', marker.get('managed_files', {}))
+
+        self.assertEqual(0, self.install(host='claude').returncode)
+        result = subprocess.run([str(INSTALLER), 'HEAD', '--dev', '--host', 'claude'], cwd=self.project,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertFalse(launcher.exists())
+        marker = json.loads((self.project / '.agents/.ship-version').read_text())
+        self.assertNotIn('ship-view', marker.get('managed_files', {}))
 
     def test_installs_portable_roles_and_resolvable_links(self):
         result = self.install()

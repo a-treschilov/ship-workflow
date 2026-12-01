@@ -2,11 +2,13 @@
 """Read-only local browser for installed ship/fix run artifacts."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import mimetypes
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -16,23 +18,40 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 ASSETS = Path(__file__).resolve().parent.parent / 'view'
+_state_spec = importlib.util.spec_from_file_location('ship_view_state', Path(__file__).resolve().with_name('ship_state.py'))
+_state = importlib.util.module_from_spec(_state_spec)
+_state_spec.loader.exec_module(_state)
 
 
 def read_json(path, warnings, cache=None):
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
+        with _state.capture_open(path) as handle:
+            data = json.loads(handle.read().decode('utf-8'))
         if not isinstance(data, dict):
             raise ValueError('expected object')
         if cache is not None:
             cache[path] = data
         return data
     except (OSError, ValueError) as error:
-        cached = cache is not None and path in cache and path.is_file()
+        cached = cache is not None and path in cache and not path.is_symlink() and path.is_file()
         suffix = ' (showing last readable version of this file)' if cached else ' (data unavailable)'
         warnings.append(f'{path.name}: {error}{suffix}')
         if cached:
             return cache[path]
         return {}
+
+
+def run_files(run, warnings):
+    """List regular run-local files with one metadata observation per file."""
+    files = []
+    for path in run.rglob('*'):
+        try:
+            info = path.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and path.resolve().is_relative_to(run):
+                files.append((path, info))
+        except OSError as error:
+            warnings.append(f'{path.name}: {error} (data unavailable)')
+    return sorted(files, key=lambda item: item[0])
 
 
 class Viewer:
@@ -45,7 +64,7 @@ class Viewer:
     def runs(self):
         result = []
         for workflow in ('ship', 'fix'):
-            root = self.workspace / 'plans' / f'.{workflow}-runs'
+            root = (self.workspace / 'plans' / f'.{workflow}-runs').resolve()
             if not root.is_dir():
                 continue
             for run in root.iterdir():
@@ -59,7 +78,7 @@ class Viewer:
                 warnings = []
                 meta = read_json(run / 'run.json', warnings)
                 contract = read_json(run / 'contract.json', warnings)
-                times = [p.stat().st_mtime for p in run.rglob('*') if p.is_file() and not p.is_symlink()]
+                times = [info.st_mtime for _, info in run_files(run, warnings)]
                 latest = {}
                 for path in run.glob('*/state-*.json'):
                     match = re.fullmatch(r'state-(\d+)\.json', path.name)
@@ -88,11 +107,10 @@ class Viewer:
         meta = read_json(run / 'run.json', warnings, self.json_cache)
         contract = read_json(run / 'contract.json', warnings, self.json_cache)
         phases, states, artifacts, schedules = {}, [], [], []
-        files = sorted(p for p in run.rglob('*') if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(run))
-        for path in files:
+        files = run_files(run, warnings)
+        for path, info in files:
             rel = path.relative_to(run).as_posix()
-            stat = path.stat()
-            artifacts.append({'id': rel, 'size': stat.st_size})
+            artifacts.append({'id': rel, 'size': info.st_size})
             if path.parent.name == 'telemetry' and path.suffix == '.json':
                 event = read_json(path, warnings, self.json_cache)
                 phase_id = event.get('phase_id')
@@ -112,7 +130,7 @@ class Viewer:
             if not path.is_absolute():
                 path = run / path
             resolved = path.resolve()
-            known = next((item for item in files if item.resolve() == resolved), None)
+            known = next((item for item, _ in files if item.resolve() == resolved), None)
             if known is not None and all(item['path'] != known.relative_to(run).as_posix() for item in schedules):
                 schedules.append({'path': known.relative_to(run).as_posix(), 'data': read_json(known, warnings, self.json_cache)})
         timeline = []
@@ -133,7 +151,8 @@ class Viewer:
                              for repo in repos if isinstance(repo, str)],
                    'slices': [{'path': path, 'state': value} for path, value in latest.items()
                               if '/slices/' in path]}
-        signature = hashlib.sha256(json.dumps([(p.relative_to(run).as_posix(), p.stat().st_mtime_ns, p.stat().st_size) for p in files]).encode()).hexdigest()
+        signature = hashlib.sha256(json.dumps([(path.relative_to(run).as_posix(), info.st_mtime_ns, info.st_size)
+                                               for path, info in files]).encode()).hexdigest()
         result = {'workflow': workflow, 'id': name, 'meta': meta, 'contract': contract, 'phases': timeline,
                   'states': states, 'schedules': schedules, 'artifacts': artifacts, 'warnings': warnings, 'signature': signature, 'summary': summary,
                   'completion': read_json(run / 'completion.json', warnings, self.json_cache) if (run / 'completion.json').is_file() else None}
@@ -170,16 +189,23 @@ class Viewer:
 
     def artifact(self, workflow, name, rel):
         run = self.resolve(workflow, name)
-        candidate = run / rel
-        if not rel or candidate.is_absolute() and not candidate.resolve().is_relative_to(run):
+        if not isinstance(rel, str) or not rel:
             raise ValueError('Invalid artifact')
-        if not candidate.resolve().is_relative_to(run) or any(p.is_symlink() for p in [candidate, *candidate.parents] if p != run and p.is_relative_to(run)):
+        candidate = Path(os.path.abspath(run / rel))
+        if not candidate.is_relative_to(run):
             raise ValueError('Invalid artifact')
-        if not candidate.is_file():
-            raise ValueError('Artifact not found')
-        if candidate.stat().st_size > 2_000_000:
+        try:
+            with _state.capture_open(candidate) as handle:
+                if os.fstat(handle.fileno()).st_size > 2_000_000:
+                    raise ValueError('Artifact exceeds 2 MB')
+                content = handle.read(2_000_001)
+        except FileNotFoundError as error:
+            raise ValueError('Artifact not found') from error
+        except OSError as error:
+            raise ValueError('Invalid artifact') from error
+        if len(content) > 2_000_000:
             raise ValueError('Artifact exceeds 2 MB')
-        return candidate.read_text(encoding='utf-8', errors='replace')
+        return content.decode('utf-8', errors='replace')
 
 
 def handler(viewer):
@@ -198,7 +224,8 @@ def handler(viewer):
                     self.send_json(viewer.analysis(arg('workflow'), arg('id'), arg('signature')))
                 elif parsed.path == '/api/artifact':
                     self.send_json({'content': viewer.artifact(arg('workflow'), arg('id'), arg('path'))})
-                elif parsed.path in ('/', '/app.js', '/style.css'):
+                elif parsed.path in ('/', '/app.js', '/api.js', '/common.js', '/activity.js',
+                                     '/analytics.js', '/overview.js', '/style.css'):
                     path = ASSETS / ('index.html' if parsed.path == '/' else parsed.path[1:])
                     body = path.read_bytes()
                     self.send_response(200)
