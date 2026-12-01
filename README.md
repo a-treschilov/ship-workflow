@@ -22,7 +22,9 @@ After completion, inspect `git status` and `git diff`, then run `./ship-view` fr
 
 Related ship and fix runs preserve review-fix budgets through stable work-item identifiers and explicit,
 audited continuity. The protocol describes recovery when independent run histories omitted that continuity.
-The protocol also describes continuing a blocked repository review fix from recorded partial edits.
+The protocol also describes continuing a blocked repository review fix from recorded partial edits and
+continuing an unsuccessful reserved retry against the unchanged source with fresh finding evidence.
+Budget reports and the run digest show reserved retry passes and their observed phase status.
 
 Contracts can declare read exclusions, stage deliverables by slice or whole-repo review, and bind large
 deliverables and check inputs in an approved external STORE through streaming hashes. Source capture applies

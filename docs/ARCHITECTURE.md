@@ -151,6 +151,9 @@ sealed retry records and, for partial slice repairs, the recorded unfinished-fin
 evidence to reconcile actual repair work with lifecycle counters. Ambiguous histories remain blocked.
 Repo partial review-fix recovery binds the original review and blocked attempt to one reserved retry pass,
 then seals both attempts and their finding evidence in the charged lifecycle state.
+Budget and digest reports subtract the reservation and show the retry's observed phase status. A failed
+reserved retry can continue against the unchanged source through a sealed chain, retaining one pass until
+the successful transition. New finding observations bind the active retry and participating repo states.
 Related-run discovery belongs to active contract validation. The repo gate-fix budget follows the historical links and counts each predecessor's local
 repair events once. The combined allowance is two attempts. A contract can assign a deliverable to slice
 pre-review or whole-repo pre-review. Whole-repo certification includes every deliverable. Small files use

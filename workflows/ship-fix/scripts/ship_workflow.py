@@ -1121,7 +1121,7 @@ def reserve_predecessors(draft, new_path, successor_hash, policy_value, *, linea
                         "Unbound predecessor slicer telemetry")
                 return
             require(event.get("phase") in {"setup", "preflight", "implement", "pre-review", "review", "review-fix",
-                                           "gate-fix", "checker", "gates", "checkpoint-wait"},
+                                           "gate-fix", "checker", "requirement-check", "gates", "checkpoint-wait"},
                     "Unknown predecessor telemetry phase")
             if event.get("repo") in {None, repo} and event.get("action") in {"review-fix", "plan-gap", "gate-fix"}:
                 expected_phase = "gate-fix" if event["action"] == "gate-fix" else "review-fix"
@@ -1203,10 +1203,15 @@ def reserve_predecessors(draft, new_path, successor_hash, policy_value, *, linea
                         f"Predecessor repair phase {start['phase_id']} has invalid repo")
                 events = histories(phase_slice)
                 if phase_slice is None:
-                    recovered = [(index, event) for index, (_, _, event) in enumerate(events)
-                                 if event.get("repo_repair_recovery_path")
-                                 and (event.get("repair_phase_id") == phase_id or
-                                      guarded_load(event["repo_repair_recovery_path"], old).get("phase_id") == phase_id)]
+                    recovered = []
+                    for index, (_, _, event) in enumerate(events):
+                        if not event.get("repo_repair_recovery_path"):
+                            continue
+                        declaration = guarded_load(event["repo_repair_recovery_path"], old)
+                        included = (declaration.get("kind") == "ship-repo-partial-retry-continuation-v1"
+                                    and str(guarded_resolve(start_path, old)) in declaration.get("artifact_hashes", {}))
+                        if event.get("repair_phase_id") == phase_id or declaration.get("phase_id") == phase_id or included:
+                            recovered.append((index, event))
                     if recovered:
                         require(len(recovered) == 1, "Repo partial repair phase reused")
                         index, event = recovered[0]
@@ -1225,8 +1230,11 @@ def reserve_predecessors(draft, new_path, successor_hash, policy_value, *, linea
                         require(set(record["finding_ids"]) <= {item["id"] for item in applied["applied"]}
                                 and set(proofs) <= event.get("artifact_hashes", {}).keys(),
                                 "Repo partial repair finding proof is missing")
-                        validate_repo_finding_freshness(old, applied,
-                            source.parent / "telemetry" / f"{event['repair_phase_id']}-start.json", event["at"])
+                        observations = validate_repo_finding_freshness(old, applied,
+                            source.parent / "telemetry" / f"{event['repair_phase_id']}-start.json",
+                            event["at"], historical=True)
+                        require(set(observations) <= event.get("artifact_hashes", {}).keys(),
+                                "Repo partial repair observation is not sealed")
                         matched_repairs.add((phase_slice, index))
                         return
                 integration = start.get("action") == "integration-fix"
@@ -5011,6 +5019,17 @@ def check_repair_capsule(contract_path, value, repo, path, events, current, fing
         used = start.get("capsule_path")
         require(not used or guarded_resolve(used, value) != guarded_resolve(capsule_file, value),
                 "Capsule already consumed by a partial repair handoff")
+        if recovery.get("kind") == "ship-repo-partial-retry-continuation-v1":
+            for artifact in recovery.get("artifact_hashes", {}):
+                artifact_path = Path(artifact)
+                if (guarded_resolve(artifact_path.parent, value)
+                        != guarded_resolve(Path(contract_path).parent / "telemetry", value)
+                        or not artifact_path.name.endswith("-start.json")):
+                    continue
+                boundary = guarded_load(artifact_path, value)
+                used = boundary.get("capsule_path")
+                require(not used or guarded_resolve(used, value) != guarded_resolve(capsule_file, value),
+                        "Capsule already consumed by a partial repair handoff")
     if require_local_manifest:
         used_paths = (event.get("capsule_handoff", {}).get("capsule_path") for _, _, event in events)
         require(not any(isinstance(used, str) and Path(used).resolve() == capsule_file.resolve()
@@ -5729,7 +5748,7 @@ def transition(contract_path, repo, request_path, out):
                     evidence_paths = [p for item in applied["applied"] for p in item.get("evidence_paths", [])]
                     require(not {sha(absolute_file(p, value)) for p in evidence_paths} & set(inherited_seals.values()),
                             "Partial repair requires fresh finding evidence")
-                    validate_repo_finding_freshness(value, applied, pending[0], data["at"])
+                    sealed += validate_repo_finding_freshness(value, applied, pending[0], data["at"])
                 sealed += proofs
         if action == "plan-gap":
             require(data["review_fix_count"] < budget_limit, "Plan-gap repair budget exhausted")
@@ -7579,8 +7598,10 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
                                                historical_seals=inherited)
             require(set(record["finding_ids"]) <= {item["id"] for item in applied["applied"]}
                     and set(proofs) <= inherited.keys(), "Historical repo partial findings lack proof")
-            validate_repo_finding_freshness(value, applied,
-                contract_file.parent / "telemetry" / f"{event['repair_phase_id']}-start.json", event["at"])
+            observations = validate_repo_finding_freshness(value, applied,
+                contract_file.parent / "telemetry" / f"{event['repair_phase_id']}-start.json",
+                event["at"], historical=True)
+            require(set(observations) <= inherited.keys(), "Historical recovery observation is not sealed")
         recovery_path = event.get("slice_repair_recovery_path")
         if recovery_path:
             require(index and event["status"] == "edited-unverified" and event["action"] == "review-fix",
@@ -7642,7 +7663,8 @@ def pending_repo_recovery(contract_path, value, repo, events, *, ignore_invalid=
     directory = Path(contract_path).parent / "telemetry"
     consumed = {event.get("repair_phase_id") for _, _, event in events
                 if event.get("repo_repair_recovery_path") and event.get("status") == "edited-unverified"}
-    pending = []
+    starts = {}
+    parents = {}
     names = guarded_names(directory, value)
     known_names = set(names)
     if events and events[-1][2].get("status") == "blocked":
@@ -7672,16 +7694,71 @@ def pending_repo_recovery(contract_path, value, repo, events, *, ignore_invalid=
                 continue
             raise
         if (start.get("repo") == repo and start.get("slice_id") is None
-                and start.get("repair_recovery_path") and start.get("phase_id") not in consumed):
+                and start.get("repair_recovery_path")):
             recovery_path = run_local_evidence_path(start["repair_recovery_path"], Path(contract_path).parent,
                                                     value, "Repo partial repair recovery")
             require(guarded_sha(recovery_path, value) == start.get("repair_recovery_sha256"),
                     "Reserved partial recovery changed")
-            if guarded_load(recovery_path, value).get("kind") != "ship-repo-partial-repair-recovery-v1":
+            recovery = guarded_load(recovery_path, value)
+            kind = recovery.get("kind")
+            if kind not in {"ship-repo-partial-repair-recovery-v1",
+                            "ship-repo-partial-retry-continuation-v1"}:
                 continue
-            pending.append((path, start))
-    require(len(pending) <= 1, "Multiple pending repo partial repair reservations")
-    return pending[0] if pending else None
+            identifier = start.get("phase_id")
+            require(isinstance(identifier, str) and name == f"{identifier}-start.json"
+                    and identifier not in starts, "Invalid reserved retry phase ID")
+            require(recovery.get("retry_phase_id") == identifier, "Reserved retry declaration ID mismatch")
+            starts[identifier] = (path, start)
+            if kind == "ship-repo-partial-retry-continuation-v1":
+                parents[identifier] = recovery.get("failed_phase_id")
+    for identifier, parent in parents.items():
+        require(parent in starts and parent != identifier, "Reserved retry predecessor is missing")
+    for identifier in list(consumed):
+        seen = set()
+        while identifier in parents:
+            require(identifier not in seen, "Reserved retry chain contains a cycle")
+            seen.add(identifier)
+            identifier = parents[identifier]
+            consumed.add(identifier)
+    remaining = set(starts) - consumed
+    children = {}
+    for identifier in remaining:
+        parent = parents.get(identifier)
+        if parent is not None:
+            require(parent in remaining, "Reserved retry predecessor is already consumed")
+            children.setdefault(parent, []).append(identifier)
+    require(all(len(items) == 1 for items in children.values()), "Competing reserved retry continuations")
+    roots = remaining - set(parents)
+    require(len(roots) <= 1, "Multiple pending repo partial repair reservations")
+    if not remaining:
+        return None
+    require(roots, "Reserved retry chain contains a cycle")
+    current = next(iter(roots))
+    visited = set()
+    while current in children:
+        require(current not in visited, "Reserved retry chain contains a cycle")
+        visited.add(current)
+        current = children[current][0]
+    visited.add(current)
+    require(visited == remaining, "Disconnected reserved retry chain")
+    return starts[current]
+
+
+def repo_recovery_reservation_status(contract_path, value, reservation):
+    """Describe a reservation without treating a phase end as repair proof."""
+    start_path, start = reservation
+    end_path = Path(contract_path).parent / "telemetry" / f"{start['phase_id']}-end.json"
+    result = {"reserved_passes": 1, "reserved_phase_id": start["phase_id"],
+              "reserved_phase_status": "open"}
+    if guarded_exists(end_path, value):
+        end = guarded_load(end_path, value)
+        require(end.get("event") == "phase-end" and end.get("start_sha256") == guarded_sha(start_path, value)
+                and all(end.get(key) == start.get(key) for key in
+                        ("run_id", "workflow", "repo", "phase_id", "phase", "session_id", "slice_id"))
+                and end.get("status") in {"passed", "failed", "blocked", "interrupted"},
+                "Invalid reserved retry phase end")
+        result["reserved_phase_status"] = end["status"]
+    return result
 
 
 def review_budget_status(contract_path, repo, slice_id=None):
@@ -7748,10 +7825,9 @@ def review_budget_status(contract_path, repo, slice_id=None):
     if slice_id is None:
         reservation = pending_repo_recovery(contract_file, value, repo, events)
         if reservation:
-            result["reserved_passes"] = 1
+            result.update(repo_recovery_reservation_status(contract_file, value, reservation))
             result["remaining_passes"] = max(0, result["remaining_passes"] - 1)
             result["exhausted"] = result["remaining_passes"] == 0
-            result["reserved_phase_id"] = reservation[1]["phase_id"]
     if slice_id is not None:
         result["slice_id"] = slice_id
     elif latest["status"] == "needs-fix" and not source_matches and repo in value.get("slice_schedules", {}):
@@ -7917,15 +7993,529 @@ def repo_partial_recovery(contract_path, value, repo, events, phase_id, retry_id
             "artifact_hashes": seal_files([str(guarded_resolve(p, value)) for p in paths], value)}
 
 
-def validate_repo_finding_freshness(value, applied, start_path, settled_at):
+def validate_retry_predecessor_dependencies(contract_path, value, repo, predecessor, snapshots, *, through=None):
+    if through is not None:
+        require_no_retry_dependency_writers(contract_path, value, repo, snapshots, predecessor["at"], through)
+    prior = predecessor.get("repo_recovery_dependencies")
+    if prior is not None:
+        require(prior == snapshots, "Retry dependencies changed since the preceding attempt")
+        return
+    for name, snapshot in snapshots.items():
+        if name != repo:
+            observed = guarded_load(snapshot["state_path"], value)
+            require(timestamp(observed["at"]) <= timestamp(predecessor["at"]),
+                    f"Recovery dependency state advanced after the failed retry started: {name}")
+
+
+def validate_retry_dependencies(contract_path, value, repo, previous, finding_ids, snapshots, at, *, historical):
+    root = Path(contract_path).parent
+    require(isinstance(snapshots, dict), "Retry dependency observations are missing")
+    criteria = list(value.get("criteria", []))
+    for registration in fix_amendment_records(contract_path, value):
+        if timestamp(registration["at"]) <= timestamp(at):
+            criteria.extend(registration["criteria"])
+    findings = guarded_load(previous["review_path"], value)["findings"]
+    selected = [item for item in findings if item.get("id") in finding_ids]
+    require(len(selected) == len(set(finding_ids)), "Retry dependency findings are missing")
+    expected = {repo}
+    for finding in selected:
+        for identifier in finding.get("criterion_ids", []):
+            criterion = next((item for item in criteria if item.get("id") == identifier and repo in item["repos"]), None)
+            require(criterion is not None, "Retry dependency criterion is missing")
+            expected.update(criterion["repos"])
+    require(set(snapshots) == expected, "Retry dependency observations are incomplete")
+    paths = []
+    for name, snapshot in snapshots.items():
+        require(name in value["repos"] and isinstance(snapshot, dict), "Invalid retry dependency")
+        path = run_local_evidence_path(snapshot.get("state_path"), root, value, "Retry dependency state")
+        observed_events = history(root / name, value)
+        require(any(guarded_resolve(item, value) == guarded_resolve(path, value) for _, item, _ in observed_events)
+                and guarded_sha(path, value) == snapshot.get("state_sha256"), "Retry dependency state changed")
+        event = guarded_load(path, value)
+        require(event_manifest(value, name, event) == snapshot.get("source"), "Retry dependency source changed")
+        if not historical:
+            require(guarded_resolve(observed_events[-1][1], value) == guarded_resolve(path, value),
+                    "Retry dependency state is stale")
+            scope = sorted(set(event.get("scope", [])) | set(event.get("source_scope", [])))
+            fresh(value, name, event["source_manifest"], scope, event.get("excludes", []))
+        paths.extend([str(path), event["source_manifest"]])
+    return paths
+
+
+def inspect_failed_repo_retry(contract_path, value, repo, events, start_path, *, visited=None):
+    """Validate a failed reserved retry and return its actual author and sealed inputs."""
+    root = Path(contract_path).parent
+    start_path = absolute_file(start_path, value)
+    start = guarded_load(start_path, value)
+    phase_id = start.get("phase_id")
+    require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id)
+            and phase_id not in {".", ".."}
+            and start_path == root / "telemetry" / f"{phase_id}-start.json",
+            "Invalid reserved retry start path")
+    visited = set(visited or ())
+    require(phase_id not in visited, "Reserved retry chain contains a cycle")
+    visited.add(phase_id)
+    recovery_path = run_local_evidence_path(start.get("repair_recovery_path"), root, value,
+                                            "Repo partial repair recovery")
+    require(guarded_sha(recovery_path, value) == start.get("repair_recovery_sha256"),
+            "Reserved partial recovery changed")
+    recovery = guarded_load(recovery_path, value)
+    bound(value, repo, recovery)
+    if recovery.get("kind") == "ship-repo-partial-repair-recovery-v1":
+        rebuilt = repo_partial_recovery(contract_path, value, repo, events, recovery.get("phase_id"),
+                                        phase_id, recovery.get("capsule_path"), historical=True)
+    else:
+        require(recovery.get("kind") == "ship-repo-partial-retry-continuation-v1",
+                "Unsupported reserved recovery declaration")
+        previous_id = recovery.get("failed_phase_id")
+        require(isinstance(previous_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", previous_id)
+                and previous_id not in {".", ".."}, "Invalid predecessor retry phase ID")
+        predecessor_path = root / "telemetry" / f"{previous_id}-start.json"
+        predecessor = inspect_failed_repo_retry(contract_path, value, repo, events, predecessor_path,
+                                                visited=visited)
+        rebuilt = repo_retry_continuation_declaration(contract_path, value, repo, events, predecessor,
+                                                       phase_id, recovery.get("capsule_path"))
+        predecessor_end = guarded_load(root / "telemetry" / f"{previous_id}-end.json", value)
+        require(timestamp(predecessor_end["repair_source"]["observed_at"]) <= timestamp(start["at"]),
+                "Retry continuation overlaps its predecessor")
+        for name in guarded_names(root / "telemetry", value):
+            if not name.endswith("-start.json"):
+                continue
+            other_path = root / "telemetry" / name
+            if str(other_path) in predecessor["artifact_hashes"] or other_path == start_path:
+                continue
+            other = guarded_load(other_path, value)
+            if (other.get("phase") in {"implement", "review-fix", "gate-fix"}
+                    and other.get("repo") in {None, repo}
+                    and timestamp(predecessor_end["repair_source"]["observed_at"]) <= timestamp(other.get("at"))
+                    <= timestamp(start["at"])):
+                raise ValueError("Another writer overlaps the retry continuation")
+    require(recovery == rebuilt, "Reserved recovery declaration does not match its observations")
+    end_path = absolute_file(root / "telemetry" / f"{phase_id}-end.json", value)
+    end = guarded_load(end_path, value)
+    previous_path, previous = events[-1][1:]
+    expected = {"schema_version": VERSION, "run_id": value["run_id"], "workflow": value["workflow"],
+                "repo": repo, "phase_id": phase_id, "phase": "review-fix", "action": "review-fix",
+                "previous_state_sha256": guarded_sha(previous_path, value),
+                "round": previous["latest_review_round"], "slice_id": None,
+                "capsule_path": recovery.get("capsule_path")}
+    require(all(guarded_resolve(boundary.get("previous_state_path"), value)
+                == guarded_resolve(previous_path, value) for boundary in (start, end))
+            and all(all(boundary.get(k) == v for k, v in expected.items()) for boundary in (start, end))
+            and start.get("event") == "phase-start" and end.get("event") == "phase-end"
+            and start.get("agent_id") == recovery["author_agent_id"]
+            and end.get("start_sha256") == guarded_sha(start_path, value)
+            and start.get("session_id") == end.get("session_id")
+            and end.get("status") in {"blocked", "failed", "interrupted"}
+            and end.get("end_reason") in END_REASONS - {"done"},
+            "Invalid failed reserved retry boundaries")
+    author = end.get("agent_id")
+    state.text(author, "actual retry author")
+    require((author != recovery["author_agent_id"]) if recovery.get("capsule_path")
+            else (author == recovery["author_agent_id"]), "Failed retry author mismatch")
+    partial = event_manifest(value, repo, previous)
+    captures = [boundary.get("repair_source") for boundary in (start, end)]
+    for capture in captures:
+        require(isinstance(capture, dict) and capture.get("contract_sha256") == guarded_sha(contract_path, value)
+                and capture.get("manifest") == partial, "Failed retry source observation mismatch")
+    require(timestamp(previous["at"]) <= timestamp(start["at"]) <= timestamp(captures[0]["observed_at"])
+            <= timestamp(end["at"]) <= timestamp(captures[1]["observed_at"]) <= datetime.now(timezone.utc),
+            "Failed retry observation times invalid")
+    for name in guarded_names(root / "telemetry", value):
+        if not name.endswith("-start.json"):
+            continue
+        other_path = root / "telemetry" / name
+        if other_path == start_path or str(guarded_resolve(other_path, value)) in recovery["artifact_hashes"]:
+            continue
+        other = guarded_load(other_path, value)
+        if (other.get("phase") not in {"implement", "review-fix", "gate-fix"}
+                or other.get("repo") not in {None, repo}
+                or timestamp(other.get("at")) > timestamp(captures[1]["observed_at"])):
+            continue
+        other_end_path = other_path.with_name(name.replace("-start.json", "-end.json"))
+        require(guarded_exists(other_end_path, value), "Open writer overlaps the failed retry")
+        other_end = guarded_load(other_end_path, value)
+        require(timestamp(other_end.get("repair_source", {}).get("observed_at", other_end.get("at")))
+                <= timestamp(start["at"]), "Another writer overlaps the failed retry")
+    checkpoint_path = run_local_evidence_path(end.get("checkpoint_path"), root, value, "Retry checkpoint")
+    require(guarded_sha(checkpoint_path, value) == end.get("checkpoint_sha256"),
+            "Failed retry checkpoint seal mismatch")
+    checkpoint = guarded_load(checkpoint_path, value)
+    bound(value, repo, checkpoint)
+    findings = guarded_load(previous["review_path"], value)
+    state.applied(checkpoint, findings)
+    require(not checkpoint["applied"]
+            and {item["id"] for item in checkpoint["failed"]} == set(recovery["finding_ids"])
+            and {item["id"] for item in checkpoint["skipped"]} == set(previous.get("deferred_finding_ids", [])),
+            "Failed retry checkpoint does not retain all unfinished findings")
+    paths = [str(start_path), str(end_path), str(recovery_path), str(checkpoint_path),
+             *recovery["artifact_hashes"]]
+    if recovery.get("kind") == "ship-repo-partial-retry-continuation-v1":
+        snapshots = start.get("repo_recovery_dependencies")
+        require(snapshots is not None and snapshots == end.get("repo_recovery_dependencies"),
+                "Failed retry dependency observations differ")
+        require_no_retry_dependency_writers(contract_path, value, repo, snapshots, start["at"],
+                                             end["repair_source"]["observed_at"])
+        predecessor = guarded_load(root / "telemetry" / f"{recovery['failed_phase_id']}-start.json", value)
+        validate_retry_predecessor_dependencies(contract_path, value, repo, predecessor, snapshots, through=start["at"])
+        paths += validate_retry_dependencies(contract_path, value, repo, previous, recovery["finding_ids"],
+                                             snapshots, start["at"], historical=True)
+    if recovery.get("capsule_path"):
+        capsule = guarded_load(recovery["capsule_path"], value)
+        for field, path in (("capsule_sha256", recovery["capsule_path"]),
+                            ("capsule_manifest_sha256", capsule["manifest_path"])):
+            require(start.get(field) == end.get(field) == guarded_sha(path, value),
+                    "Failed retry capsule seal mismatch")
+    return {"phase_id": phase_id, "author_agent_id": author, "finding_ids": recovery["finding_ids"],
+            "source_fingerprint": partial["fingerprint"],
+            "artifact_hashes": seal_files([str(guarded_resolve(path, value)) for path in paths], value)}
+
+
+def repo_retry_continuation_declaration(contract_path, value, repo, events, inspected, retry_id, capsule_path):
+    paths = list(inspected["artifact_hashes"])
+    if value.get("author_rotation", "resume") == "capsule":
+        require(capsule_path, "Actual retry author capsule is required")
+        require(str(guarded_resolve(capsule_path, value)) not in inspected["artifact_hashes"],
+                "Retry capsule was already used")
+        paths += check_repair_capsule(contract_path, value, repo, capsule_path, events,
+                                      inspected["author_agent_id"], inspected["source_fingerprint"],
+                                      require_local_manifest=True)
+    else:
+        require(not capsule_path, "Resume policy does not use a handoff capsule")
+    return {"schema_version": VERSION, "kind": "ship-repo-partial-retry-continuation-v1",
+            "run_id": value["run_id"], "repo": repo, "phase_id": inspected["phase_id"],
+            "failed_phase_id": inspected["phase_id"], "retry_phase_id": retry_id,
+            "author_agent_id": inspected["author_agent_id"], "capsule_path": capsule_path,
+            "source_fingerprint": inspected["source_fingerprint"], "finding_ids": inspected["finding_ids"],
+            "artifact_hashes": seal_files(paths, value)}
+
+
+def prepare_repo_retry_continuation(contract_path, value, repo, events, failed_phase_id, retry_id, capsule_path=None):
+    """Prepare a declaration for the next attempt against the unchanged blocked source."""
+    for identifier in (failed_phase_id, retry_id):
+        require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", identifier)
+                and identifier not in {".", ".."}, "Invalid recovery phase ID")
+    require(failed_phase_id != retry_id, "Retry phase ID must be unique")
+    telemetry = Path(contract_path).parent / "telemetry"
+    pending = pending_repo_recovery(contract_path, value, repo, events)
+    require(pending and pending[1].get("phase_id") == failed_phase_id,
+            "Failed retry does not hold the current reservation")
+    inspected = inspect_failed_repo_retry(contract_path, value, repo, events, pending[0])
+    budget = review_budget_status(contract_path, repo)
+    require(budget["used_passes"] < budget["limit"], "Reserved review-fix pass exceeds budget")
+    require(budget["source_matches_state"], "Current source differs from blocked state")
+    latest = events[-1][2]
+    stale = [item.get("check_id") for item in check_input_status(value, repo, latest)
+             if item.get("status") == "stale"]
+    require(not stale, "Stale check inputs: " + ", ".join(stale))
+    scope = sorted(set(latest.get("scope", [])) | set(latest.get("source_scope", [])))
+    current = state.capture(value["repo_paths"][repo], scope, latest.get("excludes", []),
+                            repo_read_excludes(value, repo), policies=read_policy(value))
+    require(current == event_manifest(value, repo, latest), "Current source capture differs from blocked state")
+    dependencies = repo_retry_dependency_snapshots(contract_path, value, repo, inspected["finding_ids"])
+    validate_retry_predecessor_dependencies(contract_path, value, repo, pending[1], dependencies,
+                                            through=datetime.now(timezone.utc).isoformat())
+    end = guarded_load(telemetry / f"{failed_phase_id}-end.json", value)
+    end_at = timestamp(end["repair_source"]["observed_at"])
+    for name in guarded_names(telemetry, value):
+        if not name.endswith(("-start.json", "-end.json")):
+            continue
+        path = telemetry / name
+        boundary = guarded_load(path, value)
+        require(boundary.get("phase_id") != retry_id, "Retry phase ID already used")
+        if (name.endswith("-start.json") and boundary.get("phase") in {"implement", "review-fix", "gate-fix"}
+                and boundary.get("repo") in {None, repo} and timestamp(boundary.get("at")) >= end_at):
+            raise ValueError("Another writer started after the failed retry")
+        if capsule_path and boundary.get("capsule_path"):
+            require(guarded_resolve(boundary["capsule_path"], value) != guarded_resolve(capsule_path, value),
+                    "Retry capsule was already used")
+    return repo_retry_continuation_declaration(contract_path, value, repo, events, inspected, retry_id, capsule_path)
+
+
+def repo_retry_dependency_snapshots(contract_path, value, repo, finding_ids, *, require_current=True):
+    """Capture the current lifecycle states and source of repositories used by the findings."""
+    root = Path(contract_path).parent
+    require(repo in value["repos"], "Unknown recovery evidence repo")
+    events = history(root / repo, value)
+    require(events, "Recovery evidence requires repository history")
+    findings = guarded_load(events[-1][2]["review_path"], value)["findings"]
+    selected = [item for item in findings if item.get("id") in finding_ids]
+    require(len(selected) == len(set(finding_ids)), "Recovery finding is missing")
+    repositories = {repo}
+    for finding in selected:
+        for criterion_id in finding.get("criterion_ids", []):
+            repositories.update(spec(value, repo, criterion_id).get("repos", []))
+    snapshots = {}
+    for name in sorted(repositories):
+        require(name in value["repos"], "Recovery finding has an unknown dependency")
+        observed_events = history(root / name, value)
+        require(observed_events, f"Recovery dependency has no state: {name}")
+        state_path, observed = observed_events[-1][1:]
+        bound(value, name, observed)
+        if name != repo and require_current:
+            audited = validate_history(contract_path, name)
+            require(audited["state_sha256"] == guarded_sha(state_path, value),
+                    f"Recovery dependency history changed: {name}")
+            telemetry = root / "telemetry"
+            for entry in guarded_names(telemetry, value):
+                if not entry.endswith("-start.json"):
+                    continue
+                phase_start = guarded_load(telemetry / entry, value)
+                if (phase_start.get("repo") not in {None, name}
+                        or phase_start.get("phase") not in {"implement", "review-fix", "gate-fix"}):
+                    continue
+                phase_end_path = telemetry / entry.replace("-start.json", "-end.json")
+                require(guarded_exists(phase_end_path, value), f"Recovery dependency has an open writer: {name}")
+                phase_end = guarded_load(phase_end_path, value)
+                require(phase_end.get("start_sha256") == guarded_sha(telemetry / entry, value),
+                        f"Recovery dependency writer boundaries mismatch: {name}")
+        scope = sorted(set(observed.get("scope", [])) | set(observed.get("source_scope", [])))
+        capture = state.capture(value["repo_paths"][name], scope, observed.get("excludes", []),
+                                repo_read_excludes(value, name), policies=read_policy(value))
+        if require_current:
+            require(capture == event_manifest(value, name, observed),
+                    f"Recovery dependency source differs from its state: {name}")
+        snapshots[name] = {"state_path": str(guarded_resolve(state_path, value)),
+                           "state_sha256": guarded_sha(state_path, value),
+                           "source": capture}
+    return snapshots
+
+
+def require_no_retry_dependency_writers(contract_path, value, repo, snapshots, start_at, end_at):
+    """Reject writers that overlap the complete observation interval."""
+    telemetry = Path(contract_path).parent / "telemetry"
+    dependencies = set(snapshots) - {repo}
+    if not dependencies:
+        return
+    for name in guarded_names(telemetry, value):
+        if not name.endswith("-start.json"):
+            continue
+        path = telemetry / name
+        start = guarded_load(path, value)
+        if (start.get("repo") not in dependencies | {None}
+                or start.get("phase") not in {"implement", "review-fix", "gate-fix"}
+                or timestamp(start["at"]) > timestamp(end_at)):
+            continue
+        end_path = telemetry / name.replace("-start.json", "-end.json")
+        require(guarded_exists(end_path, value), "Recovery dependency writer overlaps observation")
+        end = guarded_load(end_path, value)
+        require(end.get("event") == "phase-end" and start.get("event") == "phase-start"
+                and end.get("start_sha256") == guarded_sha(path, value)
+                and all(end.get(key) == start.get(key) for key in
+                        ("run_id", "workflow", "repo", "phase_id", "phase", "session_id", "slice_id"))
+                and end.get("status") in {"passed", "failed", "blocked", "interrupted"}
+                and timestamp(end.get("at")) >= timestamp(start.get("at")),
+                "Recovery dependency writer boundary changed")
+        finished = end.get("repair_source", {}).get("observed_at", end.get("at"))
+        require(timestamp(finished) >= timestamp(end["at"]), "Recovery dependency observation time is invalid")
+        require(timestamp(finished) <= timestamp(start_at), "Recovery dependency writer overlaps observation")
+
+
+def repo_retry_evidence_context(contract_path, value, repo, retry_id, finding_id):
+    """Capture the active retry and every repository needed by one finding."""
+    root = Path(contract_path).parent
+    require(repo in value["repos"], "Unknown recovery evidence repo")
+    events = history(root / repo, value)
+    require(events, "Recovery evidence requires repository history")
+    pending = pending_repo_recovery(contract_path, value, repo, events)
+    require(pending and pending[1].get("phase_id") == retry_id, "Recovery evidence phase is not reserved")
+    telemetry = root / "telemetry"
+    require(not guarded_exists(telemetry / f"{retry_id}-end.json", value),
+            "Recovery evidence requires an open retry phase")
+    declaration_path = run_local_evidence_path(pending[1].get("repair_recovery_path"), root, value,
+                                               "Repo partial retry continuation")
+    declaration = guarded_load(declaration_path, value)
+    require(declaration.get("kind") == "ship-repo-partial-retry-continuation-v1",
+            "Recovery evidence requires a retry continuation")
+    require(finding_id in declaration.get("finding_ids", []), "Finding is not part of the reserved retry")
+    findings = guarded_load(events[-1][2]["review_path"], value)["findings"]
+    finding = next((item for item in findings if item.get("id") == finding_id), None)
+    require(finding is not None, "Recovery finding is missing")
+    snapshots = repo_retry_dependency_snapshots(contract_path, value, repo, [finding_id])
+    start_dependencies = pending[1].get("repo_recovery_dependencies")
+    require(isinstance(start_dependencies, dict)
+            and all(start_dependencies.get(name) == snapshot for name, snapshot in snapshots.items()),
+            "Recovery dependencies changed since retry start")
+    require(snapshots[repo]["source"]["fingerprint"] == declaration["source_fingerprint"],
+            "Recovery evidence source differs from the reserved retry")
+    return {"retry_phase_id": retry_id, "retry_start_sha256": guarded_sha(pending[0], value),
+            "finding_id": finding_id, "verification_kind": finding["verification_kind"],
+            "contract_sha256": guarded_sha(contract_path, value), "repositories": snapshots}
+
+
+def repo_retry_observation_paths(value, repo, evidence, finding_id, retry_start_path, *, historical=False):
+    """Validate evidence against a source-bound observation inside a retry."""
+    root = Path(retry_start_path).parent.parent
+    observation_id = evidence.get("recovery_observation_phase_id")
+    require(isinstance(observation_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", observation_id)
+            and observation_id not in {".", ".."}, "Finding evidence lacks a recovery observation phase")
+    paths = [absolute_file(root / "telemetry" / f"{observation_id}-{suffix}.json", value)
+             for suffix in ("start", "end")]
+    start, end = [guarded_load(path, value) for path in paths]
+    retry_start = guarded_load(retry_start_path, value)
+    retry_id = retry_start["phase_id"]
+    expected_phase = "checker" if evidence.get("kind") == "static" else "requirement-check"
+    context = start.get("recovery_evidence_context")
+    require(isinstance(context, dict) and context == end.get("recovery_evidence_context")
+            and start.get("event") == "phase-start" and end.get("event") == "phase-end"
+            and start.get("phase") == end.get("phase") == expected_phase
+            and start.get("repo") == end.get("repo") == repo
+            and start.get("run_id") == end.get("run_id") == value["run_id"]
+            and start.get("workflow") == end.get("workflow") == value["workflow"]
+            and start.get("phase_id") == end.get("phase_id") == observation_id
+            and start.get("session_id") == end.get("session_id")
+            and start.get("finding_id") == end.get("finding_id") == finding_id
+            and start.get("recovery_phase_id") == end.get("recovery_phase_id") == retry_id
+            and context.get("retry_phase_id") == retry_id and context.get("finding_id") == finding_id
+            and context.get("verification_kind") == evidence.get("kind")
+            and context.get("retry_start_sha256") == guarded_sha(retry_start_path, value)
+            and context.get("contract_sha256") == guarded_sha(root / "contract.json", value)
+            and end.get("start_sha256") == guarded_sha(paths[0], value)
+            and end.get("status") == "passed", "Invalid recovery evidence phase")
+    require(timestamp(retry_start["at"]) <= timestamp(start["at"])
+            <= timestamp(start.get("recovery_evidence_observed_at"))
+            <= timestamp(end["at"]) <= timestamp(end.get("recovery_evidence_observed_at")),
+            "Recovery observation predates the retry")
+    retry_end_path = root / "telemetry" / f"{retry_id}-end.json"
+    retry_end = guarded_load(retry_end_path, value) if guarded_exists(retry_end_path, value) else None
+    if retry_end is not None:
+        require(timestamp(end["recovery_evidence_observed_at"]) <= timestamp(retry_end["at"]),
+                "Recovery observation ended after retry")
+    checkpoint = run_local_evidence_path(end.get("checkpoint_path"), root, value, "Recovery observation")
+    require(guarded_sha(checkpoint, value) == end.get("checkpoint_sha256"),
+            "Recovery observation checkpoint changed")
+    observation = guarded_load(checkpoint, value)
+    bound(value, repo, observation)
+    require(observation.get("recovery_observation_phase_id") == observation_id,
+            "Recovery observation checkpoint names a different phase")
+    for field in ("claims", "kind", "producer", "status", "environment", "data_scope",
+                  "before_manifest", "after_manifest", "artifact_paths"):
+        require(observation.get(field) == evidence.get(field), "Recovery observation differs: " + field)
+    fields = ("assertion",) if expected_phase == "checker" else ("command", "exit_code")
+    for field in fields:
+        require(observation.get(field) == evidence.get(field), "Recovery observation differs: " + field)
+    if expected_phase == "checker":
+        checker = end.get("agent_id")
+        state.text(checker, "recovery checker agent ID")
+        require(evidence.get("producer") == "checker" and checker != retry_start.get("agent_id")
+                and (retry_end is None or checker != retry_end.get("agent_id")),
+                "Recovery checker must be independent of the repair author")
+        sites = observation.get("sites")
+        require(isinstance(sites, list) and sites and all(isinstance(item, str) and item.strip() for item in sites),
+                "Recovery checker inspection needs observed sites")
+        for name in value["repos"]:
+            for _, _, event in history(root / name, value):
+                if timestamp(event["at"]) <= timestamp(start["at"]):
+                    require(checker not in {event.get("original_agent_id"), event.get("current_author_agent_id"),
+                                            event.get("author_agent_id")},
+                            "Recovery checker must be independent of implementation authors")
+    else:
+        require(evidence.get("producer") == "orchestrator" and evidence.get("exit_code") == 0,
+                "Recovery command did not pass independently")
+    snapshots = context.get("repositories")
+    require(isinstance(snapshots, dict) and repo in snapshots, "Recovery observation lacks source states")
+    require_no_retry_dependency_writers(root / "contract.json", value, repo, snapshots,
+                                        start["at"], end["recovery_evidence_observed_at"])
+    retry_dependencies = retry_start.get("repo_recovery_dependencies")
+    require(isinstance(retry_dependencies, dict)
+            and all(retry_dependencies.get(name) == snapshot for name, snapshot in snapshots.items()),
+            "Recovery observation dependency differs from retry start")
+    previous_path = run_local_evidence_path(retry_start.get("previous_state_path"), root, value,
+                                            "Recovery predecessor state")
+    require(guarded_sha(previous_path, value) == retry_start.get("previous_state_sha256"),
+            "Recovery predecessor state changed")
+    previous = guarded_load(previous_path, value)
+    inherited_paths = {str(guarded_resolve(path, value)) for path in previous.get("artifact_hashes", {})}
+    declaration = guarded_load(retry_start["repair_recovery_path"], value)
+    inherited_paths.update(str(guarded_resolve(path, value)) for path in declaration.get("artifact_hashes", {}))
+    if expected_phase == "checker":
+        for path in declaration.get("artifact_hashes", {}):
+            artifact = Path(path)
+            if (guarded_resolve(artifact.parent, value) != guarded_resolve(root / "telemetry", value)
+                    or not artifact.name.endswith(("-start.json", "-end.json"))):
+                continue
+            boundary = guarded_load(artifact, value)
+            if boundary.get("phase") in {"implement", "review-fix", "gate-fix"}:
+                require(checker != boundary.get("agent_id"),
+                        "Recovery checker must be independent of earlier repair authors")
+    prior_phase_ids = {Path(path).name.removesuffix("-start.json")
+                       for path in declaration.get("artifact_hashes", {})
+                       if guarded_resolve(Path(path).parent, value) == guarded_resolve(root / "telemetry", value)
+                       and path.endswith("-start.json")}
+    for name in guarded_names(root / "telemetry", value):
+        if not name.endswith("-end.json"):
+            continue
+        earlier = guarded_load(root / "telemetry" / name, value)
+        if (earlier.get("repo") != repo or earlier.get("recovery_phase_id") not in prior_phase_ids
+                or timestamp(earlier.get("at")) >= timestamp(start["at"]) or not earlier.get("checkpoint_path")):
+            continue
+        earlier_checkpoint = run_local_evidence_path(earlier["checkpoint_path"], root, value,
+                                                      "Earlier recovery observation")
+        earlier_start = absolute_file(root / "telemetry" / name.replace("-end.json", "-start.json"), value)
+        require(earlier.get("start_sha256") == guarded_sha(earlier_start, value),
+                "Earlier recovery observation phase changed")
+        require(guarded_sha(earlier_checkpoint, value) == earlier.get("checkpoint_sha256"),
+                "Earlier recovery observation changed")
+        prior_observation = guarded_load(earlier_checkpoint, value)
+        paths.extend([str(root / "telemetry" / name), str(earlier_start), str(earlier_checkpoint)])
+        for artifact in prior_observation.get("artifact_paths", []):
+            inherited_paths.add(str(guarded_resolve(absolute_file(artifact, value), value)))
+            paths.append(artifact)
+    require(not {str(guarded_resolve(absolute_file(path, value), value)) for path in evidence["artifact_paths"]}
+            & inherited_paths, "Recovery finding evidence reuses an earlier artifact")
+    findings = guarded_load(previous["review_path"], value)["findings"]
+    finding = next((item for item in findings if item.get("id") == finding_id), None)
+    require(finding is not None and finding.get("verification_kind") == evidence.get("kind"),
+            "Recovery observation does not match the finding")
+    criteria = list(value.get("criteria", []))
+    for registration in fix_amendment_records(root / "contract.json", value):
+        if timestamp(registration["at"]) <= timestamp(start["at"]):
+            criteria.extend(registration["criteria"])
+    expected_repos = {repo}
+    for identifier in finding.get("criterion_ids", []):
+        criterion = next((item for item in criteria if item.get("id") == identifier and repo in item["repos"]), None)
+        require(criterion is not None, "Recovery finding criterion is missing")
+        expected_repos.update(criterion["repos"])
+    require(set(snapshots) == expected_repos, "Recovery dependency observations are incomplete")
+    for name, snapshot in snapshots.items():
+        require(name in value["repos"] and isinstance(snapshot, dict), "Unknown recovery dependency")
+        state_path = run_local_evidence_path(snapshot.get("state_path"), root, value, "Recovery dependency state")
+        events = history(root / name, value)
+        require(any(guarded_resolve(path, value) == guarded_resolve(state_path, value) for _, path, _ in events)
+                and guarded_sha(state_path, value) == snapshot.get("state_sha256"),
+                "Recovery dependency state changed")
+        observed = guarded_load(state_path, value)
+        source = event_manifest(value, name, observed)
+        require(source == snapshot.get("source"), "Recovery dependency observation changed")
+        if not historical:
+            require(guarded_resolve(events[-1][1], value) == guarded_resolve(state_path, value),
+                    "Recovery dependency state is stale")
+            scope = sorted(set(observed.get("scope", [])) | set(observed.get("source_scope", [])))
+            fresh(value, name, observed["source_manifest"], scope, observed.get("excludes", []))
+        paths.append(str(state_path))
+    for field in ("before_manifest", "after_manifest"):
+        require(manifest(value, repo, evidence[field]) == snapshots[repo]["source"],
+                "Recovery evidence source differs from the observed source")
+    paths.append(str(checkpoint))
+    return [str(guarded_resolve(path, value)) for path in paths]
+
+
+def validate_repo_finding_freshness(value, applied, start_path, settled_at, *, historical=False):
     start = guarded_load(start_path, value)
     digest = guarded_sha(start_path, value)
+    recovery = guarded_load(start["repair_recovery_path"], value)
+    continuation = recovery.get("kind") == "ship-repo-partial-retry-continuation-v1"
+    paths = []
     for entry in applied["applied"]:
         for path in entry.get("evidence_paths", []):
             evidence = guarded_load(absolute_file(path, value), value)
             require(evidence.get("repo_repair_start_sha256") == digest
                     and timestamp(start["at"]) <= timestamp(evidence.get("repo_repair_recorded_at"))
                     <= timestamp(settled_at), "Finding evidence is not bound to the retry")
+            if continuation:
+                paths += repo_retry_observation_paths(value, start["repo"], evidence, entry["id"], start_path,
+                                                      historical=historical)
+    return paths
 
 
 def validate_repo_partial_retry(contract_path, value, repo, events, recovery_path, retry_id, final, applied_path, *,
@@ -7934,8 +8524,19 @@ def validate_repo_partial_retry(contract_path, value, repo, events, recovery_pat
     path = run_local_evidence_path(recovery_path, root, value, "Repo partial repair recovery")
     recovery = guarded_load(path, value)
     bound(value, repo, recovery)
-    rebuilt = repo_partial_recovery(contract_path, value, repo, events, recovery.get("phase_id"),
-                                    retry_id, recovery.get("capsule_path"), historical=historical)
+    if recovery.get("kind") == "ship-repo-partial-retry-continuation-v1":
+        failed_id = recovery.get("failed_phase_id")
+        require(isinstance(failed_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", failed_id)
+                and failed_id not in {".", ".."}, "Invalid predecessor retry phase ID")
+        prior_start = root / "telemetry" / f"{failed_id}-start.json"
+        inspected = inspect_failed_repo_retry(contract_path, value, repo, events, prior_start)
+        rebuilt = repo_retry_continuation_declaration(contract_path, value, repo, events, inspected,
+                                                       retry_id, recovery.get("capsule_path"))
+        require(final == event_manifest(value, repo, events[-1][2]),
+                "Retry continuation source differs from blocked state")
+    else:
+        rebuilt = repo_partial_recovery(contract_path, value, repo, events, recovery.get("phase_id"),
+                                        retry_id, recovery.get("capsule_path"), historical=historical)
     require(recovery == rebuilt, "Repo partial repair recovery changed or has invalid bindings")
     telemetry = root / "telemetry"
     start_path, end_path = [absolute_file(telemetry / f"{retry_id}-{suffix}.json", value)
@@ -7974,6 +8575,21 @@ def validate_repo_partial_retry(contract_path, value, repo, events, recovery_pat
     require(timestamp(previous["at"]) <= timestamp(start["at"]) <= timestamp(captures[0]["observed_at"])
             <= timestamp(end["at"]) <= timestamp(captures[1]["observed_at"]) <= datetime.now(timezone.utc),
             "Retry observation times invalid")
+    if recovery.get("kind") == "ship-repo-partial-retry-continuation-v1":
+        prior_end = guarded_load(telemetry / f"{recovery['failed_phase_id']}-end.json", value)
+        require(timestamp(prior_end["repair_source"]["observed_at"]) <= timestamp(start["at"]),
+                "Retry continuation overlaps its predecessor")
+        snapshots = start.get("repo_recovery_dependencies")
+        require(snapshots is not None and snapshots == end.get("repo_recovery_dependencies"),
+                "Retry dependency observations differ")
+        require_no_retry_dependency_writers(contract_path, value, repo, snapshots, start["at"],
+                                             end["repair_source"]["observed_at"])
+        predecessor = guarded_load(telemetry / f"{recovery['failed_phase_id']}-start.json", value)
+        validate_retry_predecessor_dependencies(contract_path, value, repo, predecessor, snapshots, through=start["at"])
+        dependency_paths = validate_retry_dependencies(contract_path, value, repo, previous,
+            recovery["finding_ids"], snapshots, start["at"], historical=historical)
+    else:
+        dependency_paths = []
     settlement = timestamp(settled_at) if settled_at else datetime.now(timezone.utc)
     require(timestamp(captures[1]["observed_at"]) <= settlement, "Retry settlement predates observation")
     for name in guarded_names(telemetry, value):
@@ -8001,13 +8617,31 @@ def validate_repo_partial_retry(contract_path, value, repo, events, recovery_pat
     require(all(in_scope(p, patterns, source_names(value, repo)) for p in changed),
             "Retry changed source outside write scope")
     return [str(guarded_resolve(p, value)) for p in
-            (path, start_path, end_path, checkpoint, *recovery["artifact_hashes"])], author, recovery
+            (path, start_path, end_path, checkpoint, *recovery["artifact_hashes"], *dependency_paths)], author, recovery
 
 
-def review_fix_next(contract_path, repo, capsule_path=None, blocked_phase_id=None, retry_phase_id=None):
+def review_fix_next(contract_path, repo, capsule_path=None, blocked_phase_id=None, retry_phase_id=None, *,
+                    failed_retry_phase_id=None):
     """Describe the next repo review repair without changing run state."""
     result = {"status": "blocked", "action": None, "role": None, "inputs": {}}
     try:
+        if failed_retry_phase_id is not None:
+            require(blocked_phase_id is None and retry_phase_id, "Continuation needs one failed retry and new ID")
+            value = contract(contract_path)
+            require_unreserved(value, contract_path, repo)
+            audit = validate_history(contract_path, repo)
+            events = history(Path(contract_path).parent / repo)
+            require(events and audit["state_sha256"] == guarded_sha(events[-1][1], value),
+                    "State changed during recovery inspection")
+            declaration = prepare_repo_retry_continuation(
+                contract_path, value, repo, events, failed_retry_phase_id, retry_phase_id, capsule_path)
+            budget = review_budget_status(contract_path, repo)
+            result.update(status="ready", action="spawn" if capsule_path else "resume", role="implementer",
+                          budget=budget, recovery=declaration,
+                          inputs={"state": str(events[-1][1]), "state_sha256": guarded_sha(events[-1][1], value),
+                                  "review": events[-1][2]["review_path"],
+                                  "current_author_agent_id": declaration["author_agent_id"]})
+            return result
         if blocked_phase_id is not None or retry_phase_id is not None:
             value = contract(contract_path)
             require(repo in value["repos"], "Unknown recovery repo")
@@ -8624,6 +9258,9 @@ def prepare_evidence_record(contract_path, repo, record):
     if pending:
         prepared["repo_repair_start_sha256"] = guarded_sha(pending[0], value)
         prepared["repo_repair_recorded_at"] = datetime.now(timezone.utc).isoformat()
+    if "recovery_observation_phase_id" in prepared:
+        require(pending and len(claimed) == 1, "Recovery observation needs one reserved finding")
+        repo_retry_observation_paths(value, repo, prepared, next(iter(claimed)), pending[0])
     return prepared
 
 
@@ -8709,7 +9346,7 @@ def phase_from_flags(contract_path, out, *, phase_id, phase, event, repo=None, s
                      end_reason=None, agent_id=None, round=None, attempt=None, session_id=None, at=None,
                      action=None, previous_state_path=None, previous_state_sha256=None,
                      checkpoint_path=None, capsule_path=None, slice_id=None, gate_results=None,
-                     tool_use_id=None, repair_recovery_path=None):
+                     tool_use_id=None, repair_recovery_path=None, recovery_phase_id=None, finding_id=None):
     record = {"phase_id": phase_id, "phase": phase, "event": event, "repo": repo,
               "at": at or datetime.now(timezone.utc).isoformat()}
     for key, value in (("status", status), ("end_reason", end_reason), ("agent_id", agent_id),
@@ -8717,7 +9354,8 @@ def phase_from_flags(contract_path, out, *, phase_id, phase, event, repo=None, s
                        ("previous_state_path", previous_state_path),
                        ("previous_state_sha256", previous_state_sha256),
                        ("checkpoint_path", checkpoint_path), ("capsule_path", capsule_path), ("slice_id", slice_id),
-                       ("tool_use_id", tool_use_id), ("repair_recovery_path", repair_recovery_path)):
+                       ("tool_use_id", tool_use_id), ("repair_recovery_path", repair_recovery_path),
+                       ("recovery_phase_id", recovery_phase_id), ("finding_id", finding_id)):
         if value is not None:
             record[key] = value
     if gate_results is not None:
@@ -8735,6 +9373,9 @@ def phase_from_record(contract_path, record, out):
     require("fix_amendment_sha256s" not in record and "fix_checker_state" not in record,
             "Checker bindings are generated by the helper")
     require("fix_checker_evidence_hashes" not in record, "Checker evidence bindings are generated by the helper")
+    require("recovery_evidence_context" not in record, "Recovery evidence bindings are generated by the helper")
+    require("recovery_evidence_observed_at" not in record, "Recovery observation time is generated by the helper")
+    require("repo_recovery_dependencies" not in record, "Recovery dependency observations are generated by the helper")
     require_unreserved(value, contract_path, record.get("repo"))
     record.setdefault("run_id", value["run_id"])
     record.setdefault("workflow", value["workflow"])
@@ -8748,6 +9389,12 @@ def phase_from_record(contract_path, record, out):
             and identifier not in {".", ".."}, "Invalid phase ID")
     require(not identifier.startswith(slicer.PREFIX), "Reserved slicer phase ID")
     require(record.get("repo") in value["repos"] or record.get("repo") is None, "Unknown phase repo")
+    recovery_evidence = record.get("recovery_phase_id") is not None or record.get("finding_id") is not None
+    if recovery_evidence:
+        require(record.get("phase") in {"checker", "requirement-check"} and record.get("slice_id") is None
+                and isinstance(record.get("recovery_phase_id"), str) and isinstance(record.get("finding_id"), str),
+                "Recovery evidence needs a retry phase and finding")
+        record["at"] = datetime.now(timezone.utc).isoformat()
     timestamp(record.get("at"))
     explicit_session = record.get("session_id")
     if isinstance(explicit_session, str) and explicit_session:
@@ -8760,6 +9407,24 @@ def phase_from_record(contract_path, record, out):
     directory = Path(contract_path).parent / "telemetry"
     name = record["phase_id"] + ("-start.json" if record["event"] == "phase-start" else "-end.json")
     require(Path(out).resolve() == (directory / name).resolve(), "Invalid telemetry output path")
+    if recovery_evidence:
+        context = repo_retry_evidence_context(contract_path, value, record.get("repo"),
+                                              record["recovery_phase_id"], record["finding_id"])
+        expected_kind = "static" if record["phase"] == "checker" else "empirical"
+        require(context["verification_kind"] == expected_kind, "Recovery finding verification kind mismatch")
+        if record["event"] == "phase-end":
+            recovery_start_path = absolute_file(directory / f"{identifier}-start.json", value)
+            recovery_start = guarded_load(recovery_start_path, value)
+            require(recovery_start.get("recovery_evidence_context") == context
+                    and recovery_start.get("recovery_phase_id") == record["recovery_phase_id"]
+                    and recovery_start.get("finding_id") == record["finding_id"],
+                    "Recovery evidence context changed during observation")
+            if record.get("status") == "passed":
+                checkpoint = run_local_evidence_path(record.get("checkpoint_path"), Path(contract_path).parent,
+                                                     value, "Recovery evidence checkpoint")
+                record["checkpoint_sha256"] = guarded_sha(checkpoint, value)
+        record["recovery_evidence_context"] = context
+        record["recovery_evidence_observed_at"] = datetime.now(timezone.utc).isoformat()
     slice_id = record.get("slice_id")
     if slice_id is not None:
         state.relative_path(slice_id)
@@ -8770,10 +9435,27 @@ def phase_from_record(contract_path, record, out):
     repair = (value.get("telemetry_policy", {}).get("repair_phase_required", False)
               and record["phase"] in {"review-fix", "gate-fix"} and not value.get("from_review")
               and slice_id is None)
+    continuation = None
+    if (repair and record["event"] == "phase-start" and record.get("repair_recovery_path")):
+        candidate_path = run_local_evidence_path(record["repair_recovery_path"], Path(contract_path).parent, value,
+                                                 "Repo partial repair recovery")
+        candidate = guarded_load(candidate_path, value)
+        if candidate.get("kind") == "ship-repo-partial-retry-continuation-v1":
+            prepared = review_fix_next(contract_path, record.get("repo"), record.get("capsule_path"),
+                                       retry_phase_id=identifier,
+                                       failed_retry_phase_id=candidate.get("failed_phase_id"))
+            require(prepared.get("status") == "ready", str(prepared.get("blocker")))
+            require(candidate == prepared.get("recovery"), "Repo retry continuation declaration mismatch")
+            failed_end = guarded_load(directory / f"{candidate['failed_phase_id']}-end.json", value)
+            require(timestamp(record["at"]) >= timestamp(failed_end["repair_source"]["observed_at"]),
+                    "Retry continuation predates its predecessor")
+            continuation = candidate
+            record["repo_recovery_dependencies"] = repo_retry_dependency_snapshots(
+                contract_path, value, record["repo"], candidate["finding_ids"])
     if (record["event"] == "phase-start" and record["phase"] in {"implement", "review-fix", "gate-fix"}
             and record.get("repo") in value["repos"]):
         repo_events = history(Path(contract_path).parent / record["repo"])
-        require(not pending_repo_recovery(contract_path, value, record["repo"], repo_events),
+        require(continuation or not pending_repo_recovery(contract_path, value, record["repo"], repo_events),
                 "A pending repo partial repair reserves this repo")
     elif (record["event"] == "phase-start" and record["phase"] in {"implement", "review-fix", "gate-fix"}
           and record.get("repo") is None):
@@ -8791,7 +9473,7 @@ def phase_from_record(contract_path, record, out):
         require(repo in value["repos"], "Repair phase requires a repo")
         events = history(Path(contract_path).parent / repo)
         require(events, "Repair phase requires lifecycle history")
-        require(not pending_repo_recovery(contract_path, value, repo, events),
+        require(continuation or not pending_repo_recovery(contract_path, value, repo, events),
                 "A pending repo partial repair reserves this repo")
         previous_path, previous = events[-1][1:]
         action = record.get("action")
@@ -8809,10 +9491,11 @@ def phase_from_record(contract_path, record, out):
             path = run_local_evidence_path(record["repair_recovery_path"], Path(contract_path).parent, value,
                                            "Repo partial repair recovery")
             declaration = guarded_load(path, value)
-            prepared = review_fix_next(contract_path, repo, record.get("capsule_path"),
-                                       declaration.get("phase_id"), identifier)
-            require(prepared.get("status") == "ready", str(prepared.get("blocker")))
-            require(declaration == prepared.get("recovery"), "Repo partial recovery declaration mismatch")
+            if not continuation:
+                prepared = review_fix_next(contract_path, repo, record.get("capsule_path"),
+                                           declaration.get("phase_id"), identifier)
+                require(prepared.get("status") == "ready", str(prepared.get("blocker")))
+                require(declaration == prepared.get("recovery"), "Repo partial recovery declaration mismatch")
             require(action == "review-fix" and previous.get("status") == "blocked",
                     "Repo partial recovery requires blocked review-fix")
             author = declaration["author_agent_id"]
@@ -8837,6 +9520,12 @@ def phase_from_record(contract_path, record, out):
         require(all(record.get(k) == start.get(k) for k in ("run_id", "workflow", "repo", "phase", "session_id", "slice_id")),
                 "Phase end/start mismatch")
         if repair:
+            if start.get("repo_recovery_dependencies") is not None:
+                declaration = guarded_load(start["repair_recovery_path"], value)
+                require(declaration.get("kind") == "ship-repo-partial-retry-continuation-v1",
+                        "Unexpected recovery dependency observation")
+                record["repo_recovery_dependencies"] = repo_retry_dependency_snapshots(
+                    contract_path, value, record["repo"], declaration["finding_ids"], require_current=False)
             require(all(record.get(k) == start.get(k) for k in
                         ("action", "previous_state_path", "previous_state_sha256", "round", "attempt", "capsule_path")),
                     "Repair phase end/start binding mismatch")
@@ -8860,7 +9549,8 @@ def phase_from_record(contract_path, record, out):
             run_root = guarded_resolve(Path(contract_path).parent, value)
             if checkpoint_path.is_relative_to(run_root) and guarded_exists(checkpoint, value):
                 record["checkpoint_sha256"] = guarded_sha(absolute_file(checkpoint, value), value)
-        if checkpoint is not None and record["phase"] in {"checker", "requirement-check"} and value.get("_fix_amendments"):
+        if (checkpoint is not None and record["phase"] in {"checker", "requirement-check"}
+                and value.get("_fix_amendments") and not recovery_evidence):
             checkpoint_path = run_local_evidence_path(checkpoint, Path(contract_path).parent, value,
                                                       "Checker result")
             record["checkpoint_sha256"] = guarded_sha(checkpoint_path, value)
@@ -9050,6 +9740,10 @@ def digest(contract_path, repo, verbose=False):
         carried_over = continuity["used_passes"] if continuity else historical_budget_used(grants)
         budget_summary = {"limit": limit, "used": used,
                           "remaining": max(0, limit - used), "grants": len(grants)}
+        reservation = pending_repo_recovery(contract_path, value, repo, events)
+        if reservation:
+            budget_summary.update(repo_recovery_reservation_status(contract_path, value, reservation))
+            budget_summary["remaining"] = max(0, budget_summary["remaining"] - 1)
         if carried_over:
             budget_summary.update({"historical_used": carried_over,
                                    "cumulative_used": carried_over + used})

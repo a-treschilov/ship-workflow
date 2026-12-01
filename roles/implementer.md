@@ -71,6 +71,8 @@ described in protocol §6. Bind it to the observed repair phase and report its p
 record it on the phase end and, if appropriate, continue the same repair with its recovery record.
 For a repo review-fix that stops with partial edits, report all findings in the ordinary applied result,
 mark unfinished findings failed, and return the capsule draft and actual blocker.
+For a continuation of a failed reserved retry, preserve the blocked source and report any unavailable
+finding evidence as failed. Use the protocol's new phase-bound evidence procedure.
 
 ## Provider or quota errors
 

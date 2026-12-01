@@ -1401,15 +1401,67 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py transition --cont
 ```
 
 The start seals the recovery and reserves one remaining review-fix pass for the entire unfinished repair.
+`review-budget` and `digest` subtract this reservation from remaining passes and report its phase ID and
+whether its phase is open, passed, failed, blocked or interrupted. These fields describe telemetry and do
+not establish finding proof.
 The original and retry phases remain separate observations. A retry start is single-use, including when
-the retry fails or its result is lost. No further repair dispatch may consume the reserved pass or bypass
-the open recovery. A completed retry is charged once in the `edited-unverified` transition, which names
+the retry fails or its result is lost. A completed retry is charged once in the `edited-unverified` transition, which names
 `repo_repair_recovery_path`, `repair_phase_id`, and a fresh `applied_path`. For a handoff, include the
 retry capsule and actual new author in `capsule_handoff`. The current author is the actual author at the
 interrupted phase end. The retry's applied entries require fresh finding proof on the retry source. Record
 each finding proof through `ship_state.py record-evidence` after the retry starts. The helper adds the retry
 start hash and recording time, and the transition checks those bindings along with the source and proof.
 Run independent pre-review, fresh review, final gates and acceptance afterwards.
+
+#### Continuing after a failed repo recovery retry
+
+When the reserved retry ended `blocked`, `failed` or `interrupted`, the same unfinished repair may
+continue against the exact blocked-state source, including HEAD and recorded source dependencies. Its
+start and end observations must both equal that source. The end must bind a run-local applied checkpoint
+with every actionable finding failed, all approved deferrals skipped and no applied finding. The actual
+phase-end author must be known. A missing end, result, checkpoint or source observation blocks the
+continuation. Do not infer the result or recreate a historical observation. A closed passed phase uses
+its own result and normal transition.
+
+For each continuation use a new phase ID, and for capsule rotation supply an unused run-local capsule and
+manifest written by the actual previous author for the observed source. Inspect from the project root:
+
+```text
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py review-fix-next --contract CONTRACT --repo REPO --failed-retry-phase-id FAILED_RETRY_ID --retry-phase-id NEW_ID --capsule-path CAPSULE_PATH
+```
+
+Omit `--capsule-path` for resume policy. Save the returned `recovery` object unchanged to a unique
+run-local file. Prepare the task with all findings, the blocked source and actual author's capsule.
+Start the new review-fix phase using the existing `phase` command with `--repair-recovery-path` naming
+that file, the blocked state's path and hash, the review round, actual previous author and new phase ID.
+Record the observed end and actual author. A further failed continuation follows this same procedure.
+The helper validates the immutable chain, rejects competing writers and reused IDs or capsules, and keeps
+one reservation for the whole chain. An open phase remains open until its actual result is available.
+The first continuation checks that each participating dependency still matches its current recorded state
+and that this state predates the failed retry start. Later continuations require the same dependency
+observations at every boundary. Source or dependency drift, incomplete observations and ambiguous authors
+block continuation. The reserved
+pass becomes one consumed pass only in the successful `edited-unverified` transition. It cannot be used
+by another repair, and no new pass is granted. Once exhausted, further independent repairs need the
+ordinary explicit budget decision.
+
+Obtain each finding's new proof inside the open continuation phase. For an empirical finding run:
+
+```text
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py recovery-evidence --contract CONTRACT --repo REPO --recovery-phase-id NEW_ID --finding-id FINDING_ID --phase-id OBSERVATION_ID --argv-json ARGV_JSON --out-dir NEW_DIR --assertion ASSERTION --environment ENVIRONMENT --data-scope DATA_SCOPE
+```
+
+The runner records the actual command, exit status, log and before/after source observations. For a static
+finding start an independent `checker` phase using `phase --recovery-phase-id NEW_ID --finding-id FINDING_ID`.
+The checker returns a run-local inspection containing the usual evidence fields, nonempty `sites` and
+`recovery_observation_phase_id` set to OBSERVATION_ID. Close the checker phase with the actual checker
+ID and inspection as `--checkpoint-path`. The start and end capture the source and all repositories named
+by the finding's criteria. Record the runner's evidence input or the inspection with `record-evidence`.
+An observation must end before the retry ends, match the current source and dependency states, and use
+new artifacts. Evidence from an earlier attempt does not establish a finding in the new attempt.
+The transition seals the chain, observation boundaries and proof, and still requires independent pre-review,
+fresh review, final gates and acceptance. Historical runs without these continuation records retain their
+existing validation rules.
 For the repo recovery transition after already accepted slice repairs, use the sealed slice evidence
 defined in "Recovering a repo review fix after slice acceptance".
 The guard does not mechanically prove host's continuation capability order.

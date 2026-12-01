@@ -299,6 +299,66 @@ def run_amended_requirement(contract_path, repo, criterion_id, argv, out_dir, ph
     return status, str(result_path)
 
 
+def run_recovery_evidence(contract_path, repo, retry_id, finding_id, argv, out_dir, phase_id,
+                          assertion, environment, data_scope):
+    """Run an empirical finding check inside an open recovery retry."""
+    workflow = workflow_module()
+    value = workflow.contract(contract_path)
+    workflow.require(isinstance(argv, list) and argv and all(isinstance(item, str) and item for item in argv),
+                     "Recovery check needs an argv array")
+    for label, item in (("assertion", assertion), ("environment", environment), ("data scope", data_scope)):
+        workflow.state.text(item, label)
+    root = workflow.guarded_resolve(contract_path, value).parent
+    directory = workflow.guarded_resolve(Path(out_dir).absolute(), value)
+    workflow.require(directory.is_relative_to(root) and directory != root, "Check output must be run-local")
+    workflow.require(not any(directory.is_relative_to(Path(path).resolve()) for path in value["repo_paths"].values()),
+                     "Check output cannot be inside source")
+    workflow.repo_retry_evidence_context(contract_path, value, repo, retry_id, finding_id)
+    directory.mkdir(parents=True, exist_ok=False)
+    start = root / "telemetry" / f"{phase_id}-start.json"
+    end = root / "telemetry" / f"{phase_id}-end.json"
+    record_gate_boundary(workflow, contract_path, start, phase_id=phase_id, phase="requirement-check",
+                         event="phase-start", repo=repo, recovery_phase_id=retry_id, finding_id=finding_id)
+    status = "blocked"
+    result_path = directory / "observation.json"
+    try:
+        latest = workflow.history(root / repo, value)[-1][2]
+        scope = sorted(set(latest.get("scope", [])) | set(latest.get("source_scope", [])))
+        before, after = directory / "before.json", directory / "after.json"
+        capture(workflow.state, value["repo_paths"][repo], scope, before, latest["excludes"],
+                workflow.repo_read_excludes(value, repo), workflow.read_policy(value))
+        completed = run(argv, cwd=value["repo_paths"][repo])
+        log_path = directory / "execution.log"
+        write_text_once(workflow.state, log_path, checks_module().sanitize(
+            (completed.stdout + "\n--- stderr ---\n" + completed.stderr).encode()))
+        capture(workflow.state, value["repo_paths"][repo], scope, after, latest["excludes"],
+                workflow.repo_read_excludes(value, repo), workflow.read_policy(value))
+        recorded = workflow.guarded_load(start, value)["recovery_evidence_context"]
+        workflow.require(workflow.repo_retry_evidence_context(contract_path, workflow.contract(contract_path),
+                          repo, retry_id, finding_id) == recorded, "Recovery evidence context changed")
+        for path in (before, after):
+            workflow.require(workflow.manifest(value, repo, str(path)) == recorded["repositories"][repo]["source"],
+                             "Recovery evidence source changed during execution")
+        status = "passed" if completed.returncode == 0 else "failed"
+        result = {"schema_version": workflow.VERSION, "run_id": value["run_id"], "repo": repo,
+                  "recovery_observation_phase_id": phase_id,
+                  "claims": [{"id": finding_id, "assertion": assertion}], "kind": "empirical",
+                  "producer": "orchestrator", "status": status, "command": shlex.join(argv),
+                  "exit_code": completed.returncode, "environment": environment, "data_scope": data_scope,
+                  "before_manifest": str(before), "after_manifest": str(after), "artifact_paths": [str(log_path)]}
+        if status != "passed":
+            result["reason"] = "The recovery finding check exited with a nonzero status"
+        workflow.state.write_once(result_path, result)
+    finally:
+        record_gate_boundary(workflow, contract_path, end, phase_id=phase_id, phase="requirement-check",
+                             event="phase-end", repo=repo, status=status,
+                             end_reason="unknown" if status != "passed" else None,
+                             checkpoint_path=str(result_path) if result_path.exists() else None,
+                             recovery_phase_id=retry_id, finding_id=finding_id)
+    workflow.state.write_once(directory / "evidence-input.json", result)
+    return status, str(result_path)
+
+
 def report_required(gate_results, stop_on_fail):
     if stop_on_fail and any(result["status"] == "failed" for result in gate_results.values()):
         for result in gate_results.values():
@@ -392,7 +452,8 @@ def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", nargs="?", choices=("checks", "gates", "amendment-evidence"), default="checks")
+    parser.add_argument("command", nargs="?", choices=("checks", "gates", "amendment-evidence",
+                                                       "recovery-evidence"), default="checks")
     parser.add_argument("--contract", required=True)
     parser.add_argument("--repo")
     parser.add_argument("--repos", help="Comma-separated repo names for a batched gates run")
@@ -408,11 +469,29 @@ def main():
     parser.add_argument("--stop-on-fail", action="store_true")
     parser.add_argument("--phase-id")
     parser.add_argument("--criterion")
+    parser.add_argument("--recovery-phase-id")
+    parser.add_argument("--finding-id")
+    parser.add_argument("--assertion")
+    parser.add_argument("--environment")
+    parser.add_argument("--data-scope")
     parser.add_argument("--argv-json", help="Absolute path to a JSON array of command arguments")
     parser.add_argument("--phase-id-template", default="{repo}-gates-1")
     parser.add_argument("--session-id")
     parser.add_argument("--at")
     args = parser.parse_args()
+    if args.command == "recovery-evidence":
+        if not all((args.repo, args.recovery_phase_id, args.finding_id, args.phase_id, args.argv_json,
+                    args.assertion, args.environment, args.data_scope)):
+            raise SystemExit("recovery-evidence requires repo, recovery phase, finding, phase, argv and context")
+        workflow = workflow_module()
+        value = workflow.contract(args.contract)
+        argv = workflow.guarded_load(workflow.absolute_file(args.argv_json, value), value)
+        status, path = run_recovery_evidence(args.contract, args.repo, args.recovery_phase_id, args.finding_id,
+                                             argv, args.out_dir, args.phase_id, args.assertion,
+                                             args.environment, args.data_scope)
+        print(json.dumps({"status": status, "observation_path": path,
+                          "evidence_input_path": str(Path(path).parent / "evidence-input.json")}))
+        sys.exit(0 if status == "passed" else 1)
     if args.command == "amendment-evidence":
         if not args.repo or not args.criterion or not args.phase_id or not args.argv_json:
             raise SystemExit("amendment-evidence requires --repo, --criterion, --phase-id and --argv-json")

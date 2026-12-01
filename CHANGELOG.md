@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.13.1 - 2026-12-01
+
+### Bug Fixes
+
+- Show reserved repo review-fix passes and their phase status in budget and digest reports.
+- Continue an unsuccessful reserved repo review-fix retry with a sealed attempt chain and fresh finding evidence.
+
 ## v1.13.0 - 2026-12-01
 
 ### New Features

@@ -105,7 +105,8 @@ names the observed fresh author. The --from-review author_handoff exception in t
 shared protocol remains an author handoff, not an invented resumed implementer.
 When a slice review-fix stops with partial changes, retain the actual unfinished-finding checkpoint and
 bind a partial repair recovery record to the retry as specified in protocol §6.
-For a blocked repo review-fix with partial changes, use the repo partial recovery procedure in protocol §6.
+For a blocked repo review-fix with partial changes, including a failed reserved retry, use the repo partial
+recovery procedure in protocol §6 and collect the required new phase-bound finding evidence.
 
 Follow protocol transitions: implemented → independent pre-review → fresh review → review-fix → fresh review → independent final gates. Prepare helper review packets and pass baseline scope,
 contract/brief, current/prior manifests, all prior findings/applied results. Validate coverage, fingerprints,
