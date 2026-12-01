@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Bug Fixes
+
+- Remove the empty Unreleased heading when preparing a release.
+
 ## v1.12.0 - 2026-11-30
 
 ### New Features

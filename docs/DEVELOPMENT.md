@@ -138,8 +138,8 @@ Include a pull request or issue link when available; never invent one. Omit inte
 `chore`, `style` and `refactor` changes unless they have a meaningful user-facing effect. Use the same grouping
 in release notes. Existing commits do not need to be renamed.
 Before the first release, keep changes under `v1.0.0`; afterwards, collect pending changes under `Unreleased`
-and move them to the new version when preparing a release. Never rewrite published release notes to conceal a
-later change.
+and move them to the new version when preparing a release. Remove the empty `Unreleased` heading at release time;
+create it again when recording subsequent changes. Never rewrite published release notes to conceal a later change.
 
 ## Release
 
@@ -148,7 +148,7 @@ The skill is part of the source checkout. Publishing uses the checkout's GitHub 
 Git and GitHub CLI access.
 
 1. Fetch and merge `origin/main` into the source checkout, then move the entries from `Unreleased` into a dated
-   `vX.Y.Z` section in `CHANGELOG.md`.
+   `vX.Y.Z` section in `CHANGELOG.md` and remove the empty `Unreleased` heading.
 2. Verify that the release contents contain no project-specific names or paths, then commit them.
 3. The publisher runs `make test`, creates an annotated tag, installs that tag in a scratch project,
    and runs `agent_models.py check`. It fast-forwards GitHub `main` and pushes the tag atomically, then

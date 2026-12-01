@@ -14,6 +14,8 @@ release commit's history. If the checkout is behind `origin/main`, update it bef
 The publisher later merges the tested history into `origin/main` by fast-forwarding it together with the tag.
 
 Prepare the requested version's dated `CHANGELOG.md` section from `Unreleased`, using the user's current date.
+Remove the `## Unreleased` heading when its entries have been moved and the section is empty. Create it again
+when recording subsequent unreleased changes.
 Inspect the staged and unstaged changes and commit the release contents. Keep unrelated work out of the release.
 If the version section is already committed and the user is resuming publication, use that same commit.
 
