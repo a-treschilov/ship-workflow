@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New Features
+
+- Continue a blocked repository review fix with sealed partial changes, author handoff and a reserved review pass.
+
 ### Bug Fixes
 
 - Remove the empty Unreleased heading when preparing a release.

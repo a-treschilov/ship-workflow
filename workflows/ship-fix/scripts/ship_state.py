@@ -1758,6 +1758,8 @@ def main():
     sub.add_argument("--contract", required=True)
     sub.add_argument("--repo", required=True)
     sub.add_argument("--capsule-path")
+    sub.add_argument("--blocked-phase-id")
+    sub.add_argument("--retry-phase-id")
     sub = commands.add_parser("snapshot-deliverables")
     for flag in ("contract", "repo", "out-dir"):
         sub.add_argument("--" + flag, required=True)
@@ -1800,6 +1802,7 @@ def main():
     sub.add_argument("--previous-state-sha256")
     sub.add_argument("--checkpoint-path")
     sub.add_argument("--capsule-path")
+    sub.add_argument("--repair-recovery-path")
     sub.add_argument("--slice-id")
     sub.add_argument("--out", required=True)
     sub = commands.add_parser("record-evidence")
@@ -2136,7 +2139,8 @@ def dispatch(args):
         elif args.command == "review-budget":
             print(json.dumps(workflow.review_budget_status(args.contract, args.repo, args.slice), indent=2))
         elif args.command == "review-fix-next":
-            result = workflow.review_fix_next(args.contract, args.repo, args.capsule_path)
+            result = workflow.review_fix_next(args.contract, args.repo, args.capsule_path,
+                                              args.blocked_phase_id, args.retry_phase_id)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             if result["status"] != "ready":
                 sys.exit(1)
@@ -2194,6 +2198,7 @@ def dispatch(args):
                     previous_state_path=args.previous_state_path,
                     previous_state_sha256=args.previous_state_sha256,
                     checkpoint_path=args.checkpoint_path, capsule_path=args.capsule_path, slice_id=args.slice_id,
+                    repair_recovery_path=args.repair_recovery_path,
                     tool_use_id=args.tool_use_id)
         elif args.command == "digest":
             result = (workflow.digest_all_repos(args.contract, args.verbose) if args.all_repos

@@ -1353,10 +1353,63 @@ unfinished in the checkpoint. Supply the recovery record's absolute path as
 `edited-unverified` request names the retry as `repair_phase_id` and seals the recovery record. Its normal
 `applied_path` must contain the affected findings with matching independent proof. The retry spends one
 slice repair pass and the usual fresh review remains required. Partial changes without this chain remain
-blocked. Repo-level partial repairs continue to require a recorded charged repair for each operation.
-For a capsule handoff, the checkpoint and recovery record identify the actual author recorded at phase-end.
+blocked. Repo-level partial review repairs use the recovery procedure below.
+For a slice capsule handoff, the checkpoint and recovery record identify the actual author recorded at phase-end.
 The capsule and its manifest must be run-local. Both phase boundaries bind them by file hash, and replacement checks their hashes,
 the author and source fingerprint.
+
+#### Continuing a partially completed repo review fix
+
+When a repo review-fix ends blocked, failed or interrupted with partial edits, keep its original
+`needs-fix` and subsequent `blocked` state. The end checkpoint must account for the original review's
+findings, with no finding reported applied. Every actionable finding must be marked failed. A checkpoint
+that reports completed work needs separate accounting. The phase start and end must retain their native
+source observations and, for a handoff, the original capsule and manifest seals. The observed end must
+match the blocked state and the current source, including the Git HEAD and dependencies. Changed paths
+must be in the recorded touched scope and approved write scope. Missing observations block recovery.
+For a non-Git repository, the approved write scope must enumerate exact files and both observations must
+include each file. An open repo recovery reservation also blocks slice transitions in that repository.
+
+Run `review-fix-next` with `--blocked-phase-id` and a new `--retry-phase-id`, plus the actual author's
+new capsule for capsule rotation. Save its returned `recovery` object to a new run-local JSON file.
+Invoke the precheck as a standalone helper command from the project root:
+
+```text
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py review-fix-next --contract CONTRACT --repo REPO --blocked-phase-id OLD_ID --retry-phase-id NEW_ID --capsule-path CAPSULE_PATH
+```
+
+Omit `--capsule-path` when the contract uses `resume`. The returned object binds the phase IDs, actual
+author, capsule, before/partial fingerprints, changed paths, finding IDs and SHA-256 hashes of the
+contract, states, observations, review, checkpoint and capsules. Do not edit the object. Prepare a new
+task with the original findings, the partial source and the actual author's capsule.
+Record the retry phase-start using `--repair-recovery-path` and the blocked state's path and hash.
+The standalone command is:
+
+```text
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py phase --contract CONTRACT --repo REPO --phase-id NEW_ID --phase review-fix --event phase-start --agent-id ACTUAL_PREVIOUS_AUTHOR --action review-fix --round ROUND --previous-state-path BLOCKED_STATE --previous-state-sha256 BLOCKED_STATE_SHA256 --capsule-path CAPSULE_PATH --repair-recovery-path RECOVERY_PATH --out RUN_DIR/telemetry/NEW_ID-start.json
+```
+
+For `resume`, omit `--capsule-path`. Record phase-end with the actual result, the same state and round
+bindings, and the actual author. Include the same capsule path for a handoff. Use a fresh result and new
+finding evidence in the transition request. Supply the actual applied result as `--checkpoint-path` on the
+retry phase-end. The helper seals it, and the transition requires the same result and hash. Keep the existing
+scope and dependencies. Prepare the request
+outside `telemetry/` and run:
+
+```text
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py transition --contract CONTRACT --repo REPO --file REQUEST --out NEXT_STATE
+```
+
+The start seals the recovery and reserves one remaining review-fix pass for the entire unfinished repair.
+The original and retry phases remain separate observations. A retry start is single-use, including when
+the retry fails or its result is lost. No further repair dispatch may consume the reserved pass or bypass
+the open recovery. A completed retry is charged once in the `edited-unverified` transition, which names
+`repo_repair_recovery_path`, `repair_phase_id`, and a fresh `applied_path`. For a handoff, include the
+retry capsule and actual new author in `capsule_handoff`. The current author is the actual author at the
+interrupted phase end. The retry's applied entries require fresh finding proof on the retry source. Record
+each finding proof through `ship_state.py record-evidence` after the retry starts. The helper adds the retry
+start hash and recording time, and the transition checks those bindings along with the source and proof.
+Run independent pre-review, fresh review, final gates and acceptance afterwards.
 For the repo recovery transition after already accepted slice repairs, use the sealed slice evidence
 defined in "Recovering a repo review fix after slice acceptance".
 The guard does not mechanically prove host's continuation capability order.

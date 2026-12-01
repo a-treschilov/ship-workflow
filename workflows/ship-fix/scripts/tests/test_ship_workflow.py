@@ -2875,6 +2875,325 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNone(blocked["action"])
         self.assertIn("phase is still open", blocked["blocker"]["message"])
 
+    def exercise_repo_partial_review_fix(self, rotation=False, exhausted=False, failed_retry=False,
+                                         evidence_only=False, unbound_evidence=False):
+        if rotation:
+            subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+            subprocess.run(["git", "-C", str(self.repo), "add", "source.txt"], check=True)
+            subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Initial"], check=True)
+            self.initial = self.capture("initial-git.json")
+        other = self.root / "other-repo"
+        other.mkdir()
+        self.c["repos"].append("web")
+        self.c["repo_paths"]["web"] = str(other)
+        self.c["criteria"].append({**self.c["criteria"][0], "id": "web.ac-1", "repos": ["web"]})
+        for group in ("required_gates", "pre_review_checks", "preflight_checks", "required_passes"):
+            self.c[group]["web"] = copy.deepcopy(self.c[group]["api"])
+        self.enable_policy()
+        if rotation:
+            self.c["author_rotation"] = "capsule"
+            self.save("contract.json", self.c)
+        self.ready()
+        self.implement()
+        if exhausted:
+            for number in range(3):
+                self.move("reviewed", review_path=self.review())
+                self.source.write_text(f"plan-gap-{number}\n")
+                phase = self.repair_pair(f"prior-gap-{number}", action="plan-gap")
+                self.move("edited-unverified", action="plan-gap", repair_phase_id=phase)
+                self.move("pre-review-passed", pre_review_evidence_paths=[self.evidence("early.tests")])
+        finding = {"id": "api-1", "file": "source.txt", "line": 1, "severity": "Warning",
+                   "status": "new", "category": "Logic", "description": "wrong output",
+                   "recommendation": "fix result", "failure_scenario": "wrong result",
+                   "verification_expectation": "assert output", "criterion_ids": ["fix.ac-1"],
+                   "verification_kind": "empirical"}
+        self.move("needs-fix", review_path=self.review([finding]))
+        prior_path, prior = workflow.history(self.run / "api")[-1][1:]
+        args = dict(phase_id="partial", phase="review-fix", repo="api", agent_id="original-1",
+                    round=prior["latest_review_round"], action="review-fix", previous_state_path=str(prior_path),
+                    previous_state_sha256=workflow.sha(prior_path))
+        if rotation:
+            before = self.capture("partial-capsule-source.json")
+            args["capsule_path"] = self.save("partial-capsule.json", self.artifact(
+                written_by="original-1", source_fingerprint=prior["source_fingerprint"], manifest_path=before))
+        workflow.phase_from_flags(self.contract, str(self.run / "telemetry/partial-start.json"),
+                                  event="phase-start", **args)
+        self.source.write_text("partial\n")
+        checkpoint = self.save("partial-applied.json", self.artifact(round=prior["latest_review_round"], applied=[],
+                               failed=[{"id": "api-1", "reason": "check unavailable"}], skipped=[]))
+        workflow.phase_from_flags(self.contract, str(self.run / "telemetry/partial-end.json"),
+                                  event="phase-end", status="blocked", end_reason="unknown",
+                                  checkpoint_path=checkpoint,
+                                  **{**args, "agent_id": "partial-author" if rotation else "original-1"})
+        self.move("blocked", reason="check unavailable")
+        if exhausted:
+            result = workflow.review_fix_next(self.contract, "api", blocked_phase_id="partial", retry_phase_id="retry")
+            self.assertIn("budget exhausted", result["blocker"]["message"])
+            self.assertFalse((self.run / "telemetry/retry-start.json").exists())
+            return
+        next_capsule = None
+        if rotation:
+            source = self.capture("retry-capsule-source.json")
+            fingerprint = state.checked_manifest(source)["fingerprint"]
+            next_capsule = self.save("retry-capsule.json", self.artifact(
+                written_by="partial-author", source_fingerprint=fingerprint, manifest_path=source))
+            foreign = self.save("foreign-capsule.json", self.artifact(
+                written_by="foreign", source_fingerprint=fingerprint, manifest_path=source))
+            self.assertEqual("blocked", workflow.review_fix_next(self.contract, "api", foreign,
+                             blocked_phase_id="partial", retry_phase_id="retry")["status"])
+        result = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                          blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertEqual("ready", result["status"], result)
+        interrupted_end = self.run / "telemetry/partial-end.json"
+        saved_end = interrupted_end.read_bytes()
+        saved_checkpoint = Path(checkpoint).read_bytes()
+        wrong_checkpoint = json.loads(saved_checkpoint)
+        wrong_checkpoint["failed"][0]["id"] = "foreign"
+        Path(checkpoint).write_text(json.dumps(wrong_checkpoint))
+        altered_end = json.loads(saved_end)
+        altered_end["checkpoint_sha256"] = workflow.sha(checkpoint)
+        interrupted_end.write_text(json.dumps(altered_end))
+        wrong_findings = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                                  blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertIn("Each finding", wrong_findings["blocker"]["message"])
+        Path(checkpoint).write_bytes(saved_checkpoint)
+        interrupted_end.write_bytes(saved_end)
+        altered_end = json.loads(saved_end)
+        altered_end["agent_id"] = "foreign"
+        interrupted_end.write_text(json.dumps(altered_end))
+        wrong_author = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                                blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertEqual("blocked", wrong_author["status"])
+        interrupted_end.write_bytes(saved_end)
+        with patch.object(workflow, "check_input_status", return_value=[{"check_id": "input", "status": "stale"}]):
+            stale = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                              blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertIn("Stale check inputs", stale["blocker"]["message"])
+        captured = state.capture(self.repo, ["source.txt"])
+        with patch.object(state, "capture", return_value={**captured, "fingerprint": "different"}):
+            mismatch = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                                blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertIn("source capture differs", mismatch["blocker"]["message"])
+        command = ["python3", "-I", "-B", str(SCRIPT), "review-fix-next", "--contract", self.contract,
+                   "--repo", "api", "--blocked-phase-id", "partial", "--retry-phase-id", "retry"]
+        if next_capsule:
+            command.extend(["--capsule-path", next_capsule])
+        cli = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        self.assertEqual(result["recovery"], json.loads(cli.stdout)["recovery"])
+        with patch.object(workflow, "review_budget_status", return_value={"exhausted": True}):
+            exhausted = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                                  blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertIn("budget exhausted", exhausted["blocker"]["message"])
+        self.source.write_text("unrecorded edit\n")
+        drift = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                         blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertIn("differs", drift["blocker"]["message"])
+        self.source.write_text("partial\n")
+        extra_start = Path(self.save("telemetry/unregistered-start.json", {
+            "phase": "review-fix", "event": "phase-start", "phase_id": "unregistered", "repo": "api",
+            "at": datetime.now(timezone.utc).isoformat()}))
+        extra_end = Path(self.save("telemetry/unregistered-end.json", {
+            "phase": "review-fix", "event": "phase-end", "phase_id": "unregistered", "repo": "api",
+            "at": datetime.now(timezone.utc).isoformat()}))
+        overlap = workflow.review_fix_next(self.contract, "api", next_capsule,
+                                           blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertIn("writer overlaps", overlap["blocker"]["message"])
+        extra_start.unlink()
+        extra_end.unlink()
+        recovery = self.save("repo-recovery.json", result["recovery"])
+        blocked_path, blocked = workflow.history(self.run / "api")[-1][1:]
+        retry = dict(phase_id="retry", phase="review-fix", repo="api",
+                     agent_id="partial-author" if rotation else "original-1", round=1,
+                     action="review-fix", previous_state_path=str(blocked_path),
+                     previous_state_sha256=workflow.sha(blocked_path))
+        if rotation:
+            retry["capsule_path"] = next_capsule
+        artifact_paths = [self.run / "telemetry/partial-start.json", self.run / "telemetry/partial-end.json",
+                          Path(checkpoint), Path(prior["review_path"]), Path(blocked["source_manifest"])]
+        if rotation:
+            artifact_paths.extend((Path(args["capsule_path"]), Path(next_capsule), Path(source)))
+        for artifact in artifact_paths:
+            original = artifact.read_bytes()
+            for content in (original + b" ", None):
+                if content is None:
+                    artifact.unlink()
+                else:
+                    artifact.write_bytes(content)
+                with self.subTest(artifact=artifact.name, missing=content is None), self.assertRaises((ValueError, OSError)):
+                    workflow.phase_from_flags(self.contract, str(self.run / "telemetry/retry-start.json"),
+                                              event="phase-start", repair_recovery_path=recovery, **retry)
+                artifact.write_bytes(original)
+        original_recovery = Path(recovery).read_text()
+        for field, invalid in (("finding_ids", ["foreign"]), ("author_agent_id", "foreign"),
+                               ("before_fingerprint", "foreign"), ("retry_phase_id", "foreign")):
+            altered = json.loads(original_recovery)
+            altered[field] = invalid
+            Path(recovery).write_text(json.dumps(altered))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "declaration mismatch"):
+                workflow.phase_from_flags(self.contract, str(self.run / "telemetry/retry-start.json"),
+                                          event="phase-start", repair_recovery_path=recovery, **retry)
+        Path(recovery).write_text(original_recovery)
+        original_checkpoint = Path(checkpoint).read_bytes()
+        Path(checkpoint).write_text("{}")
+        self.assertIn("checkpoint", workflow.review_fix_next(
+            self.contract, "api", next_capsule, blocked_phase_id="partial", retry_phase_id="retry")["blocker"]["message"].lower())
+        Path(checkpoint).write_bytes(original_checkpoint)
+        Path(checkpoint).unlink()
+        self.assertEqual("blocked", workflow.review_fix_next(
+            self.contract, "api", next_capsule, blocked_phase_id="partial", retry_phase_id="retry")["status"])
+        Path(checkpoint).write_bytes(original_checkpoint)
+        phase_command = ["python3", "-I", "-B", str(SCRIPT), "phase", "--contract", self.contract,
+                         "--repo", "api", "--phase-id", "retry", "--phase", "review-fix", "--event",
+                         "phase-start", "--agent-id", retry["agent_id"], "--action", "review-fix", "--round", "1",
+                         "--previous-state-path", str(blocked_path), "--previous-state-sha256", workflow.sha(blocked_path),
+                         "--repair-recovery-path", recovery, "--out", str(self.run / "telemetry/retry-start.json")]
+        if next_capsule:
+            phase_command.extend(["--capsule-path", next_capsule])
+        attempts = [subprocess.Popen(phase_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    for _ in range(2)]
+        results = []
+        for process in attempts:
+            output, error = process.communicate()
+            results.append((process.returncode, output, error))
+        self.assertEqual([0, 1], sorted(result[0] for result in results), results)
+        self.assertEqual(1, workflow.review_budget_status(self.contract, "api")["reserved_passes"])
+        with self.assertRaisesRegex(ValueError, "pending repo partial repair reserves"):
+            workflow.slice_transition(self.contract, "api", "slice-a", str(self.run / "schedule.json"),
+                                      str(self.run / "slice-request.json"), str(self.run / "slice-state.json"))
+        successor = {**self.c, "run_id": "successor"}
+        with self.assertRaisesRegex(ValueError, "unsettled partial repair"):
+            workflow.GateFixLineage(successor, "api").audit(self.contract, set())
+        with self.assertRaisesRegex(ValueError, "reserves"):
+            workflow.phase_from_flags(self.contract, str(self.run / "telemetry/other-start.json"),
+                                      event="phase-start", **{**retry, "phase_id": "other"})
+        with self.assertRaisesRegex(ValueError, "reserves"):
+            self.move("blocked", reason="cannot bypass reservation")
+        if failed_retry:
+            workflow.phase_from_flags(self.contract, str(self.run / "telemetry/retry-end.json"),
+                                      event="phase-end", status="blocked", end_reason="unknown", **retry)
+            self.assertEqual(1, workflow.review_budget_status(self.contract, "api")["reserved_passes"])
+            blocked_retry = workflow.review_fix_next(self.contract, "api", next_capsule,
+                blocked_phase_id="partial", retry_phase_id="another-retry")
+            self.assertEqual("blocked", blocked_retry["status"])
+            retry_start = self.run / "telemetry/retry-start.json"
+            saved_start = retry_start.read_bytes()
+            retry_start.unlink()
+            with self.assertRaisesRegex(ValueError, "Retry phase start is missing"):
+                workflow.review_budget_status(self.contract, "api")
+            retry_start.write_bytes(saved_start)
+            return
+        if not evidence_only:
+            self.source.write_text("fixed\n")
+        handoff = ({"capsule_handoff": {"capsule_path": next_capsule, "new_agent_id": "retry-author"}}
+                   if rotation else {})
+        unbound_proof = self.evidence("fix.ac-1")
+        proof = state.load(unbound_proof)
+        proof["claims"] = [{"id": "api-1", "assertion": "correct output"}]
+        self.save(str(Path(unbound_proof).relative_to(self.run)), proof)
+        unbound_applied = self.save("retry-unbound-applied.json", self.artifact(round=1, applied=[{
+            "id": "api-1", "verified": "output checked", "verification_kind": "empirical",
+            "evidence_paths": [unbound_proof]}], failed=[], skipped=[]))
+        with self.assertRaisesRegex(ValueError, "not bound to the retry"):
+            workflow.validate_repo_finding_freshness(workflow.contract(self.contract), state.load(unbound_applied),
+                self.run / "telemetry/retry-start.json", datetime.now(timezone.utc).isoformat())
+        proof_path = str(self.run / "retry-finding-proof.json")
+        workflow.record_evidence_record(self.contract, "api", proof, proof_path)
+        applied = self.save("retry-applied.json", self.artifact(round=1, applied=[{
+            "id": "api-1", "verified": "output checked", "verification_kind": "empirical",
+            "evidence_paths": [unbound_proof if unbound_evidence else proof_path]}], failed=[], skipped=[]))
+        workflow.phase_from_flags(self.contract, str(self.run / "telemetry/retry-end.json"),
+                                  event="phase-end", status="passed", checkpoint_path=applied,
+                                  **{**retry, "agent_id": "retry-author" if rotation else "original-1"})
+        incomplete = self.save("retry-incomplete.json", self.artifact(round=1, applied=[],
+                               failed=[{"id": "api-1", "reason": "not verified"}], skipped=[]))
+        with self.assertRaisesRegex(ValueError, "checkpoint does not bind"):
+            self.move("edited-unverified", action="review-fix", repair_phase_id="retry",
+                      repo_repair_recovery_path=recovery, applied_path=incomplete, **handoff)
+        with self.assertRaisesRegex(ValueError, "checkpoint does not bind"):
+            self.move("edited-unverified", action="review-fix", repair_phase_id="retry",
+                      repo_repair_recovery_path=recovery, applied_path=unbound_applied, **handoff)
+        if unbound_evidence:
+            with self.assertRaisesRegex(ValueError, "not bound to the retry"):
+                self.move("edited-unverified", action="review-fix", repair_phase_id="retry",
+                          repo_repair_recovery_path=recovery, applied_path=applied, **handoff)
+            with self.assertRaisesRegex(ValueError, "reserves"):
+                self.move("verified", assessment_path=str(self.run / "absent.json"))
+            return
+        request = self.save("retry-transition.json", {"status": "edited-unverified", "action": "review-fix",
+            "repair_phase_id": "retry", "repo_repair_recovery_path": recovery, "applied_path": applied,
+            "source_manifest": self.capture("retry-final-source.json"), "scope_path": self.scope,
+            "baseline_dir": str(self.base), **handoff})
+        output = self.run / "api" / f"state-{len(workflow.history(self.run / 'api')) + 1}.json"
+        cli = subprocess.run(["python3", "-I", "-B", str(SCRIPT), "transition", "--contract", self.contract,
+                              "--repo", "api", "--file", request, "--out", str(output)],
+                             capture_output=True, text=True)
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        event = state.load(output)
+        self.assertEqual(1, event["review_fix_count"])
+        if rotation:
+            with self.assertRaisesRegex(ValueError, "already consumed"):
+                workflow.check_repair_capsule(self.contract, workflow.contract(self.contract), "api",
+                    args["capsule_path"], workflow.history(self.run / "api"), "original-1",
+                    prior["source_fingerprint"], require_local_manifest=True)
+        self.assertEqual(1, workflow.validate_history(self.contract, "api")["review_fix_count"])
+        self.assertNotIn("reserved_passes", workflow.review_budget_status(self.contract, "api"))
+        for path in (Path(applied), self.run / "telemetry/retry-start.json", self.run / "telemetry/retry-end.json"):
+            original = path.read_bytes()
+            for content in (original + b" ", None):
+                if content is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(content)
+                with self.subTest(path=path.name, missing=content is None), self.assertRaises((ValueError, OSError)):
+                    workflow.validate_history(self.contract, "api")
+                path.write_bytes(original)
+        self.assertEqual("blocked", workflow.review_fix_next(self.contract, "api", next_capsule,
+                         blocked_phase_id="partial", retry_phase_id="retry")["status"])
+        original_recovery = Path(recovery).read_bytes()
+        Path(recovery).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
+            workflow.validate_history(self.contract, "api")
+        Path(recovery).write_bytes(original_recovery)
+        with self.assertRaisesRegex(ValueError, "fresh repo pre-review"):
+            self.move("pre-review-passed", pre_review_evidence_paths=blocked["pre_review_evidence_paths"])
+        self.move("pre-review-passed", pre_review_evidence_paths=[self.evidence("early.tests")])
+        dispositions = [{"id": "api-1", "status": "resolved", "reason": "checked",
+                         "evidence_paths": [proof_path]}]
+        self.move("reviewed", review_path=self.review(dispositions=dispositions))
+        self.move("gates-passed", gate_evidence_paths=[self.evidence("gate.tests")])
+        assessment = self.save("retry-assessment.json", self.artifact(producer="orchestrator",
+            requirements_match=True, criteria=[{"criterion_id": "fix.ac-1", "implementation": "met",
+            "verification": "verified", "reason": "scenario checked", "evidence_paths": [self.evidence("fix.ac-1")]}]))
+        self.move("verified", assessment_path=assessment)
+        audit = workflow.validate_history(self.contract, "api")
+        self.assertEqual("verified", audit["latest_status"])
+        successor = {**self.c, "run_id": "successor", "budget_continuity": [{
+            "repo": "api", "work_item": "work-1", "source_contract_path": self.contract,
+            "source_contract_sha256": workflow.sha(self.contract), "source_state_path": audit["state_path"],
+            "source_state_sha256": audit["state_sha256"], "source_history_sha256": audit["history_sha256"]}]}
+        workflow.reserve_predecessors(successor, self.root / "successor/contract.json", "f" * 64,
+                                      successor, audit_only=True, direct_only=True)
+
+    def test_repo_partial_review_fix_resume(self):
+        self.exercise_repo_partial_review_fix()
+
+    def test_repo_partial_review_fix_capsule_handoff(self):
+        self.exercise_repo_partial_review_fix(rotation=True)
+
+    def test_repo_partial_review_fix_rejects_exhausted_budget(self):
+        self.exercise_repo_partial_review_fix(exhausted=True)
+
+    def test_repo_partial_review_fix_retains_failed_retry_reservation(self):
+        self.exercise_repo_partial_review_fix(failed_retry=True)
+
+    def test_repo_partial_review_fix_allows_verification_without_more_edits(self):
+        self.exercise_repo_partial_review_fix(evidence_only=True)
+
+    def test_repo_partial_review_fix_rejects_unbound_finding_proof(self):
+        self.exercise_repo_partial_review_fix(evidence_only=True, unbound_evidence=True)
+
     def test_review_fix_next_after_grant(self):
         from datetime import datetime, timezone
         self.enable_policy()

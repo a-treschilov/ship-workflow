@@ -69,6 +69,8 @@ helper, including in resumes. The script prints short results and exits 2 on ref
 When a slice review-fix stops with partial edits, provide the actual unfinished findings and source checkpoint
 described in protocol §6. Bind it to the observed repair phase and report its path so the orchestrator can
 record it on the phase end and, if appropriate, continue the same repair with its recovery record.
+For a repo review-fix that stops with partial edits, report all findings in the ordinary applied result,
+mark unfinished findings failed, and return the capsule draft and actual blocker.
 
 ## Provider or quota errors
 

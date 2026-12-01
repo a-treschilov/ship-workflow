@@ -149,6 +149,8 @@ the explicit user decision. Historical schedule validation uses the already load
 Repair telemetry can bind source observations at each boundary. Replacement audits use these observations,
 sealed retry records and, for partial slice repairs, the recorded unfinished-finding checkpoint and recovery
 evidence to reconcile actual repair work with lifecycle counters. Ambiguous histories remain blocked.
+Repo partial review-fix recovery binds the original review and blocked attempt to one reserved retry pass,
+then seals both attempts and their finding evidence in the charged lifecycle state.
 Related-run discovery belongs to active contract validation. The repo gate-fix budget follows the historical links and counts each predecessor's local
 repair events once. The combined allowance is two attempts. A contract can assign a deliverable to slice
 pre-review or whole-repo pre-review. Whole-repo certification includes every deliverable. Small files use

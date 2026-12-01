@@ -179,6 +179,7 @@ To continue a run after already accepted integration repairs, install a snapshot
 recovery and reload the host so it reads the updated skill. Run `review-budget` against the original contract.
 For a sliced repo in `needs-fix` with authorized and reaccepted repairs, follow the repo repair recovery
 procedure in [the protocol](../workflows/ship-fix/PROTOCOL.md#recovering-a-repo-review-fix-after-slice-acceptance).
+For a blocked repository review fix with partial edits, use the partial repo recovery procedure in the protocol.
 
 Use `make sync` after changing a role or model assignment, and `make check` to verify generated native files
 without writing:
