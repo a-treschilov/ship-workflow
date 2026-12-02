@@ -142,7 +142,7 @@ class Deliverables:
             if staged
             else self.artifacts.run_local_path(value, path, file=True)
         )
-        record = self.state.load(manifest_path)
+        record = self.artifacts.guarded_load(manifest_path, value)
         self.bound(value, repo, record)
         if staged:
             self.state.require(
@@ -177,7 +177,7 @@ class Deliverables:
             return []
         self.state.require("store" not in row, "Wrong local deliverable mode")
         snapshot = self.artifacts.run_local_path(value, row.get("snapshot"), file=True)
-        self.state.require(self.artifacts.sha(snapshot) == row.get("sha256"), "Deliverable snapshot changed")
+        self.state.require(self.artifacts.guarded_sha(snapshot, value) == row.get("sha256"), "Deliverable snapshot changed")
         if not historical:
             self.state.require(
                 self.artifacts.local_digest(entry["path"], value) == row["sha256"],
@@ -202,6 +202,6 @@ class Deliverables:
         paths = self.validate_deliverables(value, repo, path, slice_item=slice_item)
         selected, _ = self.deliverable_selection(value, repo, slice_item)
         reference = (
-            self.artifact_reference(paths[0]) if selected and staged_deliverables(value, repo) else None
+            self.artifact_reference(paths[0], value) if selected and staged_deliverables(value, repo) else None
         )
         return reference, paths

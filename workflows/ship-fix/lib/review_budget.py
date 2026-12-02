@@ -12,6 +12,7 @@ class ReviewBudgetAccess(NamedTuple):
     continuity_history_seals: Callable[..., Any]
     fix_amendment_records: Callable[..., Any]
     guarded_load: Callable[..., Any]
+    guarded_resolve: Callable[..., Any]
     historical_budget_sources: Callable[..., Any]
     prior_lifecycle_event: Callable[..., Any]
     read_policy: Callable[..., Any]
@@ -43,6 +44,7 @@ def review_budget(
     continuity_history_seals = access.continuity_history_seals
     fix_amendment_records = access.fix_amendment_records
     guarded_load = access.guarded_load
+    guarded_resolve = access.guarded_resolve
     historical_budget_sources = access.historical_budget_sources
     prior_lifecycle_event = access.prior_lifecycle_event
     read_policy = access.read_policy
@@ -53,7 +55,7 @@ def review_budget(
     grants, seen_paths, predecessors = [], set(), set()
     active_contracts = set(visited_contracts or ())
     if contract_path:
-        active_contracts.add(Path(contract_path).resolve())
+        active_contracts.add(guarded_resolve(Path(contract_path).absolute(), value))
     continuity = (
         budget_continuity(
             value, repo, contract_path, visited_contracts=active_contracts, gate_lineage=gate_lineage
@@ -67,7 +69,7 @@ def review_budget(
     certificate_checked = False
     state_hashes = []
     contract_seal = (str(contract_path), sha(contract_path)) if gate_lineage is not None else None
-    run_root = Path(events[0][1]).parent.parent.resolve() if events else None
+    run_root = guarded_resolve(Path(events[0][1]).parent.parent.absolute(), value) if events else None
     base_criteria = value.get("criteria", []) if value is not None else []
     fix_additions = []
     if value is not None and value.get("workflow") == "fix" and contract_path:
@@ -84,10 +86,10 @@ def review_budget(
         if grant is not None:
             require(isinstance(grant, dict), "Malformed applied review-budget grant")
             path = absolute_file(grant.get("path"), value)
-            require(path.resolve().is_relative_to(run_root), "Review-budget grant must be run-local")
+            require(guarded_resolve(path, value).is_relative_to(run_root), "Review-budget grant must be run-local")
             require(path not in seen_paths, "Review-budget grant already applied")
             seen_paths.add(path)
-            data = state.load(path)
+            data = guarded_load(path, value)
             require(
                 isinstance(data, dict) and sha(path) == grant.get("sha256"),
                 "Review-budget grant seal mismatch",
@@ -147,7 +149,7 @@ def review_budget(
             )
             review_path = absolute_file(data.get("review_path"), value)
             require(sha(review_path) == data.get("review_sha256"), "Grant review seal mismatch")
-            review_data = state.load(review_path)
+            review_data = guarded_load(review_path, value)
             if value is not None:
                 bound(value, repo, review_data)
             require(
@@ -184,7 +186,7 @@ def review_budget(
                 if assessment_path is not None:
                     assessment_file = absolute_file(assessment_path, value)
                     require(
-                        assessment_file.resolve().is_relative_to(run_root)
+                        guarded_resolve(assessment_file, value).is_relative_to(run_root)
                         and sha(assessment_file) == assessment_hash,
                         "Plan-gap assessment binding mismatch",
                     )

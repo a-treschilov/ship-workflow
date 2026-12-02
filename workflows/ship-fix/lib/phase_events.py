@@ -129,9 +129,9 @@ class PhaseRecorder:
             )
         directory = Path(contract_path).parent / "telemetry"
         name = record["phase_id"] + ("-start.json" if record["event"] == "phase-start" else "-end.json")
-        self.state.require(
-            Path(out).resolve() == (directory / name).resolve(), "Invalid telemetry output path"
-        )
+        output = self.artifacts.guarded_resolve(Path(out).absolute(), value)
+        self.state.require(output == self.artifacts.guarded_resolve((directory / name).absolute(), value),
+                           "Invalid telemetry output path")
         if recovery_evidence:
             context = self.access.repo_retry_evidence_context(
                 contract_path, value, record.get("repo"), record["recovery_phase_id"], record["finding_id"]
@@ -265,7 +265,7 @@ class PhaseRecorder:
             )
             self.state.require(
                 record.get("previous_state_path") == str(previous_path)
-                and record.get("previous_state_sha256") == self.artifacts.sha(previous_path),
+                and record.get("previous_state_sha256") == self.access.guarded_sha(previous_path, value),
                 "Repair phase previous state mismatch",
             )
             self.state.require(
@@ -332,7 +332,7 @@ class PhaseRecorder:
                 )
         if record["event"] == "phase-end":
             start_path = directory / (record["phase_id"] + "-start.json")
-            start = self.state.load(self.artifacts.absolute_file(start_path))
+            start = self.access.guarded_load(self.artifacts.absolute_file(start_path, value), value)
             self.state.require(
                 all(
                     record.get(k) == start.get(k)
@@ -419,7 +419,7 @@ class PhaseRecorder:
                     == [item["sha256"] for item in value["_fix_amendments"]],
                     "Requirements changed during checker phase",
                 )
-            record["start_sha256"] = self.artifacts.sha(start_path)
+            record["start_sha256"] = self.access.guarded_sha(start_path, value)
         if (
             record["phase"] in {"review-fix", "gate-fix"}
             and record.get("repo") in value["repos"]
@@ -544,5 +544,5 @@ class PhaseRecorder:
             )
             record["fix_checker_evidence_hashes"] = self.access.seal_files(evidence_paths, value)
         record["schema_version"] = self.version
-        self.state.write_once(out, record)
+        self.state.write_once(output, record, pinned=True)
         return record

@@ -102,6 +102,25 @@ class InstallerTests(unittest.TestCase):
                                         cwd=self.project, capture_output=True, text=True)
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_installed_helpers_execute_from_canonical_and_host_paths(self):
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        paths = ('.agents/workflows/ship-fix/scripts/ship_state.py',
+                 '.claude/scripts/ship_state.py', '.codex/scripts/ship_state.py')
+        for index, helper in enumerate(paths):
+            run = self.project / 'plans' / '.fix-runs' / f'installed-{index}'
+            command = ['python3', '-I', '-B', helper, 'init-run', '--run-dir', str(run),
+                       '--workflow', 'fix', '--repo', 'repo', '--description', 'Installed helper test']
+            result = subprocess.run(command, cwd=self.project, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(f'installed-{index}', json.loads((run / 'run.json').read_text())['run_id'])
+            contract = run / 'contract.json'
+            contract.write_text('{}')
+            command = ['python3', '-I', '-B', helper, 'digest', '--contract', str(contract), '--repo', 'repo']
+            result = subprocess.run(command, cwd=self.project, capture_output=True, text=True)
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertEqual('failed', json.loads(result.stdout)['status'])
+
     def test_view_launcher_conflict_is_preserved(self):
         launcher = self.project / 'ship-view'
         launcher.write_text('user file')

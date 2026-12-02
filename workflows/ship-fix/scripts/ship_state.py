@@ -1832,7 +1832,17 @@ def dispatch(args):
             workflow.packet(args.contract, args.repo, args.scope, args.baseline, args.out)
         elif args.command == "record-evidence":
             if args.batch:
-                raw = sys.stdin.read() if args.batch == "-" else open(args.batch, encoding="utf-8").read()
+                if args.batch == "-":
+                    raw = sys.stdin.read()
+                else:
+                    policies = contract_read_policy(args.contract)
+                    path = guard_excluded_paths(Path(args.batch).absolute(), policies, pinned=bool(policies))
+                    if policies:
+                        with capture_open(path) as handle:
+                            raw = handle.read().decode("utf-8")
+                    else:
+                        with path.open(encoding="utf-8") as handle:
+                            raw = handle.read()
                 data = json.loads(raw)
                 records = data["records"] if isinstance(data, dict) else data
                 results, ok = workflow.record_evidence_batch(args.contract, records, args.stop_on_fail)

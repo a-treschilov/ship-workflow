@@ -13,16 +13,20 @@ class HistoryReader:
         self.artifacts = artifacts
         self.guarded_names = guarded_names
 
-    def guarded_history(self, directory, value):
+    def guarded_history(self, directory, value, *, pinned=False):
         directory = Path(directory).absolute()
         events = []
-        for name in self.guarded_names(directory, value):
+        names = (self.guarded_names(directory, value, pinned=True) if pinned
+                 else self.guarded_names(directory, value))
+        for name in names:
             match = re.fullmatch(r"state-(\d+)\.json", name)
             if match:
                 path = directory / name
                 policies = self.artifacts.read_policy(value)
-                guarded = self.state.guard_excluded_paths(path, policies, pinned=bool(policies))
-                if not policies:
+                guarded = self.state.guard_excluded_paths(path, policies, pinned=bool(policies) or pinned)
+                if pinned:
+                    self.state.require(guarded == path, "Lifecycle history cannot contain symlinks")
+                elif not policies:
                     guarded = guarded.resolve()
                 with self.state.capture_open(guarded) as handle:
                     record = json.load(handle)
@@ -52,7 +56,7 @@ class HistoryReader:
         return events
 
     def prior_lifecycle_event(self, events):
-        """Return the event before the latest non-registration lifecycle self.state."""
+        """Return the event before the latest non-registration lifecycle state."""
         lifecycle = [item for item in events if not item[2].get("fix_requirement_amendment_applied")]
         self.state.require(len(lifecycle) >= 2, "Missing preceding lifecycle state")
         return lifecycle[-2]

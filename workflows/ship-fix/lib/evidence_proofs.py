@@ -44,7 +44,7 @@ class EvidenceProofs:
         historical_seals=None,
         delivery=UNSPECIFIED_DELIVERY,
     ):
-        record = self.state.load(self.artifacts.absolute_file(path, value))
+        record = self.artifacts.guarded_load(self.artifacts.absolute_file(path, value), value)
         self.access.bound(value, repo, record)
         claims = record.get("claims")
         self.state.require(isinstance(claims, list) and claims, "Evidence needs explicit claims/assertions")
@@ -84,6 +84,8 @@ class EvidenceProofs:
             self.artifacts.repo_read_excludes(value, repo),
             historical=historical_seals is not None,
             guard=lambda path: self.artifacts.guard_path(path, value),
+            loader=lambda path: self.artifacts.guarded_load(path, value),
+            file_check=lambda path: bool(self.artifacts.absolute_file(path, value)),
         )
         paths = [path, record["before_manifest"], record["after_manifest"], *record["artifact_paths"]]
         hashes = record.get("artifact_hashes")
@@ -137,7 +139,7 @@ class EvidenceProofs:
         return paths
 
     def gate_failure_proof(self, value, repo, path, previous, *, historical_seals=None):
-        failure = self.state.load(self.artifacts.absolute_file(path, value))
+        failure = self.artifacts.guarded_load(self.artifacts.absolute_file(path, value), value)
         claims = failure.get("claims", [])
         self.state.require(claims, "Gate fix needs recorded failed check")
         identifier = claims[0]["id"]
@@ -161,7 +163,7 @@ class EvidenceProofs:
         return paths
 
     def finding_proof(self, value, repo, path, final, identifier, kind, historical_seals=None):
-        record = self.state.load(self.artifacts.absolute_file(path, value))
+        record = self.artifacts.guarded_load(self.artifacts.absolute_file(path, value), value)
         self.access.bound(value, repo, record)
         self.state.require(
             record.get("kind") == kind and record.get("status") == "passed", "Finding proof unverified"
@@ -177,6 +179,8 @@ class EvidenceProofs:
             self.artifacts.repo_read_excludes(value, repo),
             historical=historical_seals is not None,
             guard=lambda path: self.artifacts.guard_path(path, value),
+            loader=lambda path: self.artifacts.guarded_load(path, value),
+            file_check=lambda path: bool(self.artifacts.absolute_file(path, value)),
         )
         paths = [record["before_manifest"], record["after_manifest"], *record["artifact_paths"]]
         hashes = record.get("artifact_hashes")
@@ -199,9 +203,9 @@ class EvidenceProofs:
         return [path, *paths]
 
     def applied_findings(self, value, repo, path, review_path, final, historical_seals=None):
-        result = self.state.load(self.artifacts.absolute_file(path, value))
+        result = self.artifacts.guarded_load(self.artifacts.absolute_file(path, value), value)
         self.access.bound(value, repo, result)
-        findings = self.state.load(self.artifacts.absolute_file(review_path, value))
+        findings = self.artifacts.guarded_load(self.artifacts.absolute_file(review_path, value), value)
         self.state.applied(result, findings)
         kinds = {item["id"]: item["verification_kind"] for item in findings["findings"]}
         sealed = [path]
@@ -225,7 +229,7 @@ class EvidenceProofs:
                 if item["id"]
                 in {
                     x.get("id")
-                    for x in self.state.load(self.artifacts.absolute_file(p, value)).get("claims", [])
+                    for x in self.artifacts.guarded_load(self.artifacts.absolute_file(p, value), value).get("claims", [])
                 }
             ]
             self.state.require(matches, f"Missing check: {item['id']}")

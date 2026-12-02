@@ -1,0 +1,179 @@
+"""Audit recorded lifecycle histories."""
+
+from typing import Any, NamedTuple
+
+
+class HistoryAuditAccess(NamedTuple):
+    GateFixLineage: Any
+    REVIEW_FIX_BUDGET: Any
+    TERMINAL: Any
+    TRANSITIONS: Any
+    VERSION: Any
+    absolute_file: Any
+    accept_review_findings: Any
+    applied_findings: Any
+    audit_review_deferral: Any
+    bound: Any
+    budget_continuity: Any
+    check_event_seals: Any
+    check_seals: Any
+    continuity_declarations: Any
+    event_manifest: Any
+    fix_amendment_records: Any
+    gate_budget_certificate: Any
+    guard_path: Any
+    guarded_load: Any
+    guarded_resolve: Any
+    guarded_sha: Any
+    historical_budget_used: Any
+    history: Any
+    manifest: Any
+    prior_lifecycle_event: Any
+    read_policy: Any
+    recorded_binding_recheck: Any
+    replacement_chain: Any
+    repo_history: Any
+    require: Any
+    reserve_predecessors: Any
+    review_budget: Any
+    scope_amendment: Any
+    slice_repair_recovery: Any
+    slicer: Any
+    state: Any
+    validate_repo_finding_freshness: Any
+    validate_repo_partial_retry: Any
+    with_read_policy: Any
+
+
+def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, access):
+    """Audit immutable lifecycle state and grant chains without recapturing today's source."""
+    GateFixLineage = access.GateFixLineage
+    REVIEW_FIX_BUDGET = access.REVIEW_FIX_BUDGET
+    TERMINAL = access.TERMINAL
+    TRANSITIONS = access.TRANSITIONS
+    VERSION = access.VERSION
+    absolute_file = access.absolute_file
+    accept_review_findings = access.accept_review_findings
+    applied_findings = access.applied_findings
+    audit_review_deferral = access.audit_review_deferral
+    bound = access.bound
+    budget_continuity = access.budget_continuity
+    check_event_seals = access.check_event_seals
+    check_seals = access.check_seals
+    continuity_declarations = access.continuity_declarations
+    event_manifest = access.event_manifest
+    fix_amendment_records = access.fix_amendment_records
+    gate_budget_certificate = access.gate_budget_certificate
+    guard_path = access.guard_path
+    guarded_load = access.guarded_load
+    guarded_resolve = access.guarded_resolve
+    guarded_sha = access.guarded_sha
+    historical_budget_used = access.historical_budget_used
+    history = access.history
+    manifest = access.manifest
+    prior_lifecycle_event = access.prior_lifecycle_event
+    read_policy = access.read_policy
+    recorded_binding_recheck = access.recorded_binding_recheck
+    replacement_chain = access.replacement_chain
+    repo_history = access.repo_history
+    require = access.require
+    reserve_predecessors = access.reserve_predecessors
+    review_budget = access.review_budget
+    scope_amendment = access.scope_amendment
+    sha = lambda path: guarded_sha(path, value)
+    slice_repair_recovery = access.slice_repair_recovery
+    slicer = access.slicer
+    state = access.state
+    validate_repo_finding_freshness = access.validate_repo_finding_freshness
+    validate_repo_partial_retry = access.validate_repo_partial_retry
+    with_read_policy = access.with_read_policy
+    if lineage_cache is None:
+        lineage_cache = {}
+    contract_file = absolute_file(contract_path, {"_read_policy": inherited_policy})
+    visited = set(visited_contracts or ())
+    identity = guarded_resolve(contract_file, {"_read_policy": inherited_policy})
+    require(identity not in visited,
+            "Historical budget reference cycle/current-run ancestry detected")
+    visited.add(identity)
+    value = guarded_load(contract_file, {"_read_policy": inherited_policy})
+    require(isinstance(value, dict) and value.get("schema_version") == VERSION
+            and value.get("workflow") in {"ship", "fix"}, "Invalid historical workflow contract")
+    require(contract_file.parent.name == value.get("run_id"), "Contract/run directory mismatch")
+    require(repo in value.get("repos", []), "Unknown historical repo")
+    if read_excludes:
+        inherited_policy = (*inherited_policy, (value["repo_paths"][repo], read_excludes))
+    value = with_read_policy(value, inherited_policy)
+    guard_path(contract_file, value)
+    fix_registrations = fix_amendment_records(contract_file, value)
+    registration_states = {item["state_path"] for item in fix_registrations}
+    require("slicer_draft" not in value, "Slicer draft is not a lifecycle contract")
+    if value["workflow"] == "ship":
+        slicer.validate_binding(state, contract_file, value, read_policy(value), historical=True)
+    if value.get("setup_replacement") is not None:
+        replacement_chain(value, contract_file)
+        pending = reserve_predecessors(value, contract_file, guarded_sha(contract_file, value), value,
+                                       lineage_cache=lineage_cache)
+        require(not pending, "Predecessor reservation is missing")
+    continuity, _ = continuity_declarations(value, historical=True)
+    events = history(contract_file.parent / state.relative_path(repo), value)
+    require(events, "No lifecycle history")
+    require(events[0][2].get("status") == "initialized", "Historical lifecycle must start initialized")
+    if _candidate is not None:
+        sequence, event_path, record = _candidate
+        require(sequence == len(events) + 1 and event_path == contract_file.parent / repo / f"state-{sequence}.json"
+                and not event_path.exists() and record.get("budget_grant_applied") is True,
+                "Invalid prospective grant state")
+        events.append(_candidate)
+    transition_audit = repo_history.TransitionAuditAccess(
+        absolute_file=absolute_file,
+        accept_review_findings=accept_review_findings,
+        audit_review_deferral=audit_review_deferral,
+        guarded_load=guarded_load,
+        manifest=manifest,
+        prior_lifecycle_event=prior_lifecycle_event,
+        recorded_binding_recheck=recorded_binding_recheck,
+        require=require,
+        sha=sha)
+    expected_gate_fixes = repo_history.audit_transition_counters(
+        contract_file, value, repo, events, registration_states, access=transition_audit, state=state,
+        transitions=TRANSITIONS, terminal=TERMINAL, review_limit=REVIEW_FIX_BUDGET)
+    recovery_audit = repo_history.RecoveryAuditAccess(
+        applied_findings=applied_findings,
+        bound=bound,
+        check_event_seals=check_event_seals,
+        event_manifest=event_manifest,
+        require=require,
+        slice_repair_recovery=slice_repair_recovery,
+        validate_repo_finding_freshness=validate_repo_finding_freshness,
+        validate_repo_partial_retry=validate_repo_partial_retry)
+    verified_seals = repo_history.audit_recovery_seals(contract_file, value, repo, events, access=recovery_audit)
+    certificate = gate_budget_certificate(contract_file, value, repo, events, lineage_cache=lineage_cache)
+    lineage = GateFixLineage(value, repo, lineage_cache)
+    limit, grants = review_budget(events, contract_file, value, repo, visited,
+                                  gate_lineage=lineage, certificate=certificate)
+    latest = events[-1][2]
+    for item in continuity:
+        if item.get("repo") == repo and item.get("slice_id") is not None:
+            budget_continuity(value, repo, contract_file, item["slice_id"], visited_contracts=visited)
+    if latest.get("scope_amendment_path"):
+        scope_amendment(contract_path, value, repo, latest["scope_amendment_path"], events,
+                        manifest(value, repo, latest["initial_manifest"]))
+    check_seals(verified_seals, value)
+    if _candidate is not None:
+        return
+    if verified_out is not None:
+        verified_out.update(verified_seals)
+    result = {"run_id": value["run_id"], "repo": repo, "latest_status": latest["status"],
+            "review_fix_count": latest.get("review_fix_count", 0), "review_fix_limit": limit,
+            "state_path": str(events[-1][1]), "state_sha256": sha(events[-1][1]),
+            "granted_additional_passes": sum(item["additional_passes"] for item in grants),
+            "grants": grants,
+            "gate_fix_budget": lineage.summary(expected_gate_fixes),
+            "history_sha256": lineage.history_hash(sha(contract_file),
+                                                   [(path.name, sha(path)) for _, path, _ in events]),
+            "states": len(events), "status": "valid"}
+    if historical_budget_used(grants):
+        result["historical_used_passes"] = historical_budget_used(grants)
+    if lineage_out is not None:
+        lineage_out.update(lineage.runs)
+    return result

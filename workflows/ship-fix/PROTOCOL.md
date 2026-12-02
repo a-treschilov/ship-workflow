@@ -407,7 +407,7 @@ passing logs from claimed results. Then use `record-evidence --contract ... --re
 --out UNIQUE_RECORD` to bind version/run/repo and compute `artifact_hashes` for logs/manifests. This helper
 never runs the command. It also accepts the same fields as flags (`--claim-id`, `--claim-assertion`, `--kind`,
 `--producer`, `--status`, `--environment`, `--data-scope`, `--before-manifest`, `--after-manifest`,
-`--artifact`, `--reason`) or `--from-file`; flag mode supports one claim. `--batch FILE` (or `-`) takes a JSON array or `{"records": [...]}` of repo/out/record entries, validates all records before writing, and prints a per-record `{id, status, path, error}` result; `--stop-on-fail` stops at the first error. Preserve failed/unavailable results too. Unavailable empirical exit_code is null;
+`--artifact`, `--reason`) or `--from-file`; flag mode supports one claim. `--batch FILE` (or `-`) takes a JSON array or `{"records": [...]}` of repo/out/record entries, validates records before writing, and prints a per-record `{id, status, path, error}` result. The batch file and input files in its entries follow the contract's inherited read policy. Duplicate output paths and publication failures are reported per record. `--stop-on-fail` stops at the first error. Preserve failed/unavailable results too. Unavailable empirical exit_code is null;
 failed exit is nonzero. Checks that change source cannot certify it: stabilize, review and rerun.
 After later edits rerun affected checks rather than overwriting proof. Independent gates need orchestrator
 producer. A matching source hash establishes freshness, not the validity of an assertion. Source files are version-bound by their event's `source_manifest`/`source_fingerprint`; they are not immutable run artifacts across a later authorized edit. Prefer manifests for source binding and place logs, review reports and other immutable evidence in `artifact_paths`, not the source files already represented by the manifest. Historical lifecycle validation confirms that any newly introduced source-file seal agrees with that event's historical manifest. Because lifecycle events carry earlier seals forward, a source-file hash that differs from the current event's manifest is accepted only when it is exactly the same seal already validated in the immediately preceding event; this permits a later authorized edit without rebasing old evidence. Non-source artifacts (including logs, proof records, reviews, requests and manifests) remain hash-sealed and any mutation blocks progression. Current-version/scope freshness remains the next transition's responsibility.
@@ -453,7 +453,8 @@ Targeted mutation checks may help critical financial invariants; a full mutation
 Save a unique transition request JSON and invoke:
 `transition --contract CONTRACT_PATH --repo REPO --file REQUEST --out RUN_DIR/REPO/state-N.json`.
 Use next N; immutable records/counters are authoritative, not free-text reports. Every request names
-status, source_manifest, scope_path; pass baseline_dir and source_scope_path when applicable. The helper
+status, source_manifest, scope_path; pass baseline_dir and source_scope_path when applicable. Repository and
+slice transition request files are read under the contract's inherited read policy. The helper
 recaptures actual source and verifies previously sealed artifacts. Scope arrays are mutable convenience
 files; each event saves their values. Generated outputs belong outside source or in justified exclusions.
 

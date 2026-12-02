@@ -70,12 +70,14 @@ class GuardedArtifacts:
             "Writable path cannot be inside a different run",
         )
 
-    def guarded_entries(self, directory, value, *, skip_names=()):
+    def guarded_entries(self, directory, value, *, skip_names=(), pinned=False):
         """List names and types through a pinned descriptor after applying the read policy."""
         directory = Path(directory).absolute()
         policies = self.read_policy(value)
-        guarded = self.state.guard_excluded_paths(directory, policies, pinned=bool(policies))
-        if not policies:
+        guarded = self.state.guard_excluded_paths(directory, policies, pinned=bool(policies) or pinned)
+        if pinned:
+            self.state.require(guarded == directory, "Directory cannot contain symlinks")
+        elif not policies:
             guarded = guarded.resolve()
         with ExitStack() as stack:
             try:
@@ -98,8 +100,8 @@ class GuardedArtifacts:
                 result.append((name, mode))
             return result
 
-    def guarded_names(self, directory, value, *, skip_names=()):
-        return [name for name, _ in self.guarded_entries(directory, value, skip_names=skip_names)]
+    def guarded_names(self, directory, value, *, skip_names=(), pinned=False):
+        return [name for name, _ in self.guarded_entries(directory, value, skip_names=skip_names, pinned=pinned)]
 
     def guarded_sha(self, path, value):
         policies = self.read_policy(value)

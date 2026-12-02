@@ -157,3 +157,34 @@ def validate_contract_checks(
         require(isinstance(passes, list) and len(set(passes)) == len(passes), "Missing required passes")
         for item in passes:
             state.text(item, "rubric pass")
+
+
+def validate_contract_header(value, path, *, state, require, version):
+    """Validate the contract identity, repositories and declared read exclusions."""
+    require(value.get("schema_version") == version, "Expected workflow contract v2")
+    require(value.get("workflow") in {"ship", "fix"}, "Invalid workflow")
+    state.relative_path(value.get("run_id"))
+    require(path.parent.name == value["run_id"], "Contract/run directory mismatch")
+    if "telemetry_policy" in value:
+        policy = value["telemetry_policy"]
+        require(isinstance(policy, dict), "telemetry_policy must be an object")
+        require(type(policy.get("repair_phase_required")) is bool,
+                "telemetry_policy.repair_phase_required must be boolean")
+        for flag in ("end_reason_required", "run_local_seals"):
+            require(type(policy.get(flag, False)) is bool, f"telemetry_policy.{flag} must be boolean")
+    # Absent means resume (legacy behaviour): repairs go to the same author session.
+    require(value.get("author_rotation", "resume") in {"capsule", "resume"}, "author_rotation must be capsule or resume")
+    repos = value.get("repos")
+    require(isinstance(repos, list) and repos and len(set(repos)) == len(repos), "Invalid repos")
+    for repo in repos:
+        state.relative_path(repo)
+        root = value.get("repo_paths", {}).get(repo)
+        require(isinstance(root, str) and Path(root).is_absolute(),
+                f"Missing absolute repo path: {repo}")
+    read_excludes = value.get("read_excludes", {})
+    require(isinstance(read_excludes, dict) and set(read_excludes) <= set(repos), "Invalid read_excludes")
+    for paths in read_excludes.values():
+        require(isinstance(paths, list) and len(paths) == len(set(paths)), "Invalid read_excludes paths")
+        for excluded_path in paths:
+            state.relative_path(excluded_path)
+    return repos

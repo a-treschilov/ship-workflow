@@ -1,5 +1,7 @@
 """Audit recorded repository transitions and recovery evidence."""
 
+from pathlib import Path
+import re
 from typing import Any, Callable, NamedTuple
 
 
@@ -7,6 +9,7 @@ class TransitionAuditAccess(NamedTuple):
     absolute_file: Callable[..., Any]
     accept_review_findings: Callable[..., Any]
     audit_review_deferral: Callable[..., Any]
+    guarded_load: Callable[..., Any]
     manifest: Callable[..., Any]
     prior_lifecycle_event: Callable[..., Any]
     recorded_binding_recheck: Callable[..., Any]
@@ -42,6 +45,7 @@ def audit_transition_counters(
     absolute_file = access.absolute_file
     accept_review_findings = access.accept_review_findings
     audit_review_deferral = access.audit_review_deferral
+    guarded_load = access.guarded_load
     manifest = access.manifest
     prior_lifecycle_event = access.prior_lifecycle_event
     recorded_binding_recheck = access.recorded_binding_recheck
@@ -79,7 +83,7 @@ def audit_transition_counters(
         )
         if requirement_registration:
             amendment_path = absolute_file(event["amendment_path"], value)
-            amendment = state.load(amendment_path)
+            amendment = guarded_load(amendment_path, value)
             previous_path = events[index - 1][1]
             require(
                 value["workflow"] == "ship"
@@ -277,3 +281,48 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access):
                 "Historical slice repair recovery proof is not sealed",
             )
     return verified_seals
+
+
+def gate_budget_certificate(contract_path, value, repo, events, *, lineage_cache, guard_path, guarded_load,
+                            guarded_sha, all_setup_replacements, require, version):
+    certificate_path = guard_path(contract_path.parent / "completion.json", value)
+    if not certificate_path.is_file():
+        return None
+    record = guarded_load(certificate_path, value)
+    require(isinstance(record, dict), "Invalid completion certificate")
+    require(record.get("schema_version") == version and record.get("run_id") == value["run_id"]
+            and record.get("workflow") == value["workflow"] and record.get("status") == "completed",
+            "Invalid completion certificate identity")
+    replacements = all_setup_replacements(value, contract_path, lineage_cache=lineage_cache)
+    if replacements or "setup_replacements" in record:
+        require(record.get("setup_replacements") == replacements, "Completion replacement chain mismatch")
+        for replacement in replacements:
+            require(record.get("artifact_hashes", {}).get(replacement["closure_path"]) == replacement["closure_sha256"]
+                    and record.get("artifact_hashes", {}).get(replacement["contract_path"]) == replacement["contract_sha256"],
+                    "Completion replacement seal mismatch")
+            require(all(record.get("artifact_hashes", {}).get(path) == digest
+                        for path, digest in replacement["files"].items()), "Completion setup artifact seal mismatch")
+    repos = record.get("repos")
+    require(isinstance(repos, dict) and set(value["repos"]) <= repos.keys(),
+            "Completion certificate is missing a contract repository")
+    candidate = repos[repo]
+    require(isinstance(candidate, dict), "Invalid completion certificate repository")
+    certified_state = candidate.get("state_path")
+    require(isinstance(certified_state, str), "Completion certificate is missing its verified state")
+    anchor = next(((path, event) for _, path, event in events if str(path) == certified_state), None)
+    seals = record.get("artifact_hashes")
+    require(isinstance(seals, dict) and anchor is not None and anchor[1]["status"] == "verified"
+            and seals.get(certified_state) == guarded_sha(anchor[0], value)
+            and seals.get(str(contract_path)) == guarded_sha(contract_path, value),
+            "Completion certificate state/contract seal mismatch")
+    state_dir = anchor[0].parent
+    sealed_states = []
+    for path in map(Path, seals):
+        match = re.fullmatch(r"state-(\d+)\.json", path.name)
+        if match and path.parent == state_dir:
+            sealed_states.append((int(match[1]), str(path)))
+    require(max(sealed_states)[1] == certified_state,
+            "Completion certificate does not name its latest sealed repository state")
+    has_budget = ("gate_fix_budget" in candidate or "gate_fix_history_sha256" in candidate
+                  or "gate_fix_budget" in anchor[1])
+    return candidate if has_budget else None

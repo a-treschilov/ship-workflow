@@ -67,11 +67,25 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `lib/deliverables.py` | Select, snapshot and validate local and STORE deliverables | Decide semantic acceptance |
 | `lib/evidence_bindings.py` | Validate execution and check-input bindings in evidence | Execute checks or judge acceptance |
 | `lib/evidence_proofs.py` | Validate requirement, gate and finding evidence against bound source | Execute checks or judge semantic acceptance |
+| `lib/evidence_batch.py` | Prepare and publish evidence batches with per-record results | Overwrite existing evidence |
+| `lib/evidence_record.py` | Prepare evidence records and bind their supporting artifacts | Publish evidence or judge semantic acceptance |
+| `lib/review_decisions.py` | Validate and audit decisions on review findings | Rewrite review history |
+| `lib/digest.py` | Build read-only lifecycle and evidence summaries | Publish state or execute checks |
+| `lib/completion.py` | Validate completion and publish its certificate | Execute checks or judge acceptance |
+| `lib/repo_recovery.py` | Inspect interrupted repository repairs and prepare their continuation | Rewrite history or reset budgets |
+| `lib/repo_recovery_evidence.py` | Validate evidence for reserved repository repair retries | Publish lifecycle state |
+| `lib/repo_transition.py`, `lib/slice_transition.py` | Validate and publish repository and slice lifecycle transitions | Execute checks or launch agents |
+| `lib/slice_coordination.py`, `lib/slice_scheduling.py` | Validate slice integration, gates, schedules and parallel batches | Launch agents or execute checks |
 | `lib/scope.py` | Match approved path scopes and detect potentially overlapping scopes | Read repository files or validate lifecycle state |
 | `lib/contract_rules.py` | Validate checks, prerequisites and acceptance criteria | Register amendments or alter run history |
+| `lib/contract_validation.py`, `lib/amendments.py` | Load contracts and validate or register approved amendments | Execute checks or judge acceptance |
+| `lib/history_audit.py` | Audit recorded lifecycle history and predecessor budgets | Recapture historical source or publish state |
+| `lib/setup_replacement.py` | Validate and publish setup replacement transactions | Rewrite predecessor history |
+| `lib/replacement_history.py`, `lib/predecessor_reservations.py` | Audit replacement history and prepare predecessor reservations | Publish lifecycle transitions |
+| `lib/legacy_recovery.py` | Validate signed legacy repair observations and reconcile predecessor work | Rewrite historical records |
 | `lib/gate_lineage.py` | Account for gate-fix work across audited predecessor histories | Read history without the caller's inherited read policy |
 | `lib/slice_history.py` | Audit slice transitions, seals and predecessor budgets | Rewrite historical slice states |
-| `lib/repo_history.py` | Audit recorded repository transitions, counters and recovery seals | Recapture historical source or publish state |
+| `lib/repo_history.py` | Audit recorded repository transitions, counters, recovery seals and completion certificate bindings | Recapture historical source or publish state |
 | `lib/history_reader.py` | Read ordered repository and slice lifecycle events under inherited policies | Mutate historical artifacts |
 | `lib/git_index.py` | Parse Git index, tree and configuration data during guarded capture | Enumerate repository paths or execute Git |
 | `lib/predecessor_telemetry.py` | Validate predecessor phase envelopes during setup replacement | Publish reservations or change history |
@@ -91,6 +105,11 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `agent_models.py` | Validate and initialize model profiles, generate native Claude and Codex role files, and detect drift | Guess an unavailable model or alias |
 | `ocx_models.py` | Refresh the optional OCX model catalog and Claude aliases | Change role assignments |
 | `trusted_policy.py` | Conservative auto-approval for a simple helper or repository-bound test/lint command | Approve shell composition, expansion, redirection or unknown commands |
+
+Completion reads slice histories through pinned directories, and transitions use pinned access for repository
+and slice histories. Parallel batch directories and start records also use pinned access. Transition requests,
+batch inputs, review decisions, amendments and slice integration artifacts are read under the contract's inherited
+read policy.
 
 The trusted-command policy is an allowlist, not a sandbox. Commands outside it fall through to the host's normal
 permission prompt. The hook entry points `claude_pre_tool_use.py` and `codex_pre_tool_use.py` use

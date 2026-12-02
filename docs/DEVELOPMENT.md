@@ -45,11 +45,27 @@ The check executors share input snapshots and external input observations throug
 Deliverable selection, snapshots and validation are in `workflows/ship-fix/lib/deliverables.py`.
 Evidence execution and input bindings are checked in `workflows/ship-fix/lib/evidence_bindings.py`.
 Requirement, gate and finding evidence is validated in `workflows/ship-fix/lib/evidence_proofs.py`.
+Batch evidence publication and per-record failure reporting are in `workflows/ship-fix/lib/evidence_batch.py`.
+Evidence record preparation and artifact bindings are in `workflows/ship-fix/lib/evidence_record.py`.
+Review deferrals and acceptance decisions are validated in `workflows/ship-fix/lib/review_decisions.py`.
+Read-only lifecycle summaries are built in `workflows/ship-fix/lib/digest.py`.
+Completion certification is in `workflows/ship-fix/lib/completion.py`. Repository and slice transitions are in
+`workflows/ship-fix/lib/repo_transition.py` and `workflows/ship-fix/lib/slice_transition.py`.
+Repository retry inspection is in `workflows/ship-fix/lib/repo_recovery.py`, and retry evidence validation is in
+`workflows/ship-fix/lib/repo_recovery_evidence.py`.
+Slice integration and gates are in `workflows/ship-fix/lib/slice_coordination.py`. Schedule and batch operations
+are in `workflows/ship-fix/lib/slice_scheduling.py`. Shared lifecycle test fixtures are in
+`workflows/ship-fix/scripts/tests/lifecycle_fixtures.py`.
 The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`.
 Git index and configuration parsing for guarded capture is in `workflows/ship-fix/lib/git_index.py`.
 Contract rule validation is in `workflows/ship-fix/lib/contract_rules.py`. Codex transcript discovery and
 cumulative token accounting are in `skills/ship-analyze/codex_accounting.py`. Retained observations are
 reconciled in `skills/ship-analyze/usage_merge.py`.
+Contract loading and amendment handling are in `workflows/ship-fix/lib/contract_validation.py` and
+`workflows/ship-fix/lib/amendments.py`. Repository history audits are in `workflows/ship-fix/lib/history_audit.py`.
+Setup replacement publication, replacement history and predecessor reservations are in
+`workflows/ship-fix/lib/setup_replacement.py`, `replacement_history.py` and `predecessor_reservations.py`.
+Legacy repair reconciliation is in `workflows/ship-fix/lib/legacy_recovery.py`.
 Gate-fix lineage accounting is in `workflows/ship-fix/lib/gate_lineage.py`; its caller supplies guarded history
 access and recursive auditing for each operation. Setup replacement phase-envelope checks are in
 `workflows/ship-fix/lib/predecessor_telemetry.py`; repair phase reconciliation is in
@@ -57,6 +73,7 @@ access and recursive auditing for each operation. Setup replacement phase-envelo
 `workflows/ship-fix/lib/slice_history.py` and receives the guarded operations and continuity validator from its caller.
 Phase boundary validation and recording are in `workflows/ship-fix/lib/phase_events.py`.
 Repository transition counter and recovery-seal audits are in `workflows/ship-fix/lib/repo_history.py`.
+The same module checks completion certificate bindings during a historical budget audit.
 Ordered lifecycle event reads are in `workflows/ship-fix/lib/history_reader.py`.
 Pending repository repair reservations are inspected by `workflows/ship-fix/lib/recovery_reservation.py`.
 Retry dependency observations and writer checks are validated by `workflows/ship-fix/lib/recovery_dependencies.py`.

@@ -4,6 +4,21 @@
 
 ### Bug Fixes
 
+- Report invalid evidence batch inputs, duplicate outputs and publication failures as per-record errors.
+- Enforce contract read exclusions when loading evidence batches and their input files.
+- Enforce contract read exclusions when loading repository and slice transition requests.
+- Reject symlinked repository and slice histories when publishing lifecycle transitions.
+- Enforce contract read exclusions when loading phase requests, review matrices and evidence records.
+- Enforce contract read exclusions and reject symlinked directories when processing parallel batches.
+- Enforce contract read exclusions when validating recorded review decisions.
+- Enforce contract read exclusions when reading review-budget grants and repair capsules.
+- Enforce contract read exclusions when reading repair phases and recovery declarations.
+- Enforce contract read exclusions when validating scope and requirement amendments.
+- Enforce contract read exclusions when building lifecycle digests.
+- Enforce contract read exclusions and reject symlinked slice histories when creating completion certificates.
+- Enforce contract read exclusions when validating slice integration and recovery artifacts.
+- Enforce contract read exclusions when checking accepted slice files and deliverable bindings.
+- Enforce contract read exclusions when validating evidence, deliverable snapshots and phase boundaries.
 - Preserve the managed Run Explorer launcher when an installation rolls back and remove it when the selected snapshot does not provide it.
 - Continue run analysis when artifacts contain invalid JSON object types and handle historical timestamps without time zones.
 - Preserve declared check exit codes and evidence when command output contains undecodable bytes.

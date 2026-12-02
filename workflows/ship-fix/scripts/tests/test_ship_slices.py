@@ -60,6 +60,58 @@ class SliceLifecycleTests(unittest.TestCase):
         self.c["read_excludes"] = {"api": ["src/private"]}
         self.assertEqual(["src/a.py"], workflow.slice_capture_paths(self.c, "api", ["src/*.py"]))
 
+    def test_slice_transition_does_not_read_excluded_request(self):
+        protected = self.repo / "private"
+        protected.mkdir()
+        request = protected / "request.json"
+        request.write_text('{}')
+        self.c["read_excludes"] = {"api": ["private"]}
+        self.save("contract.json", self.c)
+        load = state.load
+
+        def guarded_load(path, *args, **kwargs):
+            self.assertNotEqual(request, Path(path), "Excluded slice request was read")
+            return load(path, *args, **kwargs)
+
+        with patch.object(state, "load", side_effect=guarded_load):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                workflow.slice_transition(self.contract, "api", "a", self.schedule, str(request),
+                                          str(self.run / "api/slices/a/state-1.json"))
+
+    def test_slice_transition_rejects_symlinked_history(self):
+        directory = self.run / "api/slices/a"
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        outside = self.root / "external-slice-history"
+        outside.mkdir()
+        directory.symlink_to(outside, target_is_directory=True)
+        request = self.save("slice-transition-request.json", {"status": "implemented"})
+        with self.assertRaises((ValueError, OSError)):
+            workflow.slice_transition(self.contract, "api", "a", self.schedule, request,
+                                      str(directory / "state-1.json"))
+        self.assertEqual([], list(outside.iterdir()))
+
+    def test_integration_checkpoint_rejects_excluded_file_swapped_after_validation(self):
+        protected = self.run / "private"
+        protected.mkdir()
+        secret = protected / "checkpoint.json"
+        secret.write_text('{}')
+        checkpoint = self.run / "checkpoint.json"
+        checkpoint.write_text('{}')
+        value = workflow.with_read_policy(workflow.contract(self.contract), ((str(self.run), ("private",)),))
+        absolute_file = workflow.absolute_file
+
+        def swap_after_validation(path, policy=None):
+            result = absolute_file(path, policy)
+            if Path(path) == checkpoint:
+                checkpoint.unlink()
+                checkpoint.symlink_to(secret)
+            return result
+
+        with patch.object(workflow, "absolute_file", side_effect=swap_after_validation):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                workflow.integration_checkpoint(value, "api", self.contract, {}, {}, "a", {}, [],
+                                                {"integration_path": str(checkpoint)}, {})
+
     def test_frozen_slice_schedule_does_not_require_later_repo_criteria(self):
         value = workflow.contract(self.contract)
         added = {**value["criteria"][0], "id": "fix.added"}
@@ -2865,6 +2917,70 @@ class ParallelBatchTests(unittest.TestCase):
         self.write("A.TXT", "a1\n")
         with self.assertRaisesRegex(ValueError, "several members own it"):
             self.barrier(start)
+
+    def test_batch_barrier_does_not_read_excluded_inputs(self):
+        self.c["read_excludes"] = {"api": ["private"]}
+        self.save("contract.json", self.c)
+        start = self.start()
+        protected = self.repo / "private"
+        protected.mkdir()
+        source = protected / "input.json"
+        source.write_text('{}')
+        out = str(self.run / "api/batches/batch-1-barrier.json")
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            workflow.batch_barrier(self.contract, "api", self.schedule, str(source), self.bases["a"],
+                                   str(source), out)
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            workflow.batch_barrier(self.contract, "api", self.schedule, start, self.bases["a"], str(source), out)
+
+    def test_batch_start_rejects_symlinked_batch_directory(self):
+        outside = self.root / "external-batches"
+        outside.mkdir()
+        (self.run / "api/batches").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises((ValueError, OSError)):
+            self.start()
+        self.assertEqual([], list(outside.iterdir()))
+
+    def test_batch_start_rejects_directory_swapped_after_enumeration(self):
+        outside = self.root / "external-batches"
+        outside.mkdir()
+        directory = self.run / "api/batches"
+        batches = workflow.batches
+
+        def swap_after_enumeration(*args, **kwargs):
+            result = batches(*args, **kwargs)
+            directory.symlink_to(outside, target_is_directory=True)
+            return result
+
+        with patch.object(workflow, "batches", side_effect=swap_after_enumeration):
+            with self.assertRaises((ValueError, OSError)):
+                self.start()
+        self.assertEqual([], list(outside.iterdir()))
+
+    def test_batch_barrier_rejects_symlinked_batch_directory_before_reading(self):
+        outside = self.root / "external-batches"
+        outside.mkdir()
+        (outside / "batch-1-start.json").write_text('{}')
+        directory = self.run / "api/batches"
+        directory.symlink_to(outside, target_is_directory=True)
+        load = state.load
+
+        def guarded_load(path, *args, **kwargs):
+            self.assertNotEqual(Path(path), directory / "batch-1-start.json", "External batch start was read")
+            return load(path, *args, **kwargs)
+
+        with patch.object(state, "load", side_effect=guarded_load):
+            with self.assertRaises((ValueError, OSError)):
+                workflow.batch_barrier(self.contract, "api", self.schedule,
+                                       str(directory / "batch-1-start.json"), self.bases["a"],
+                                       str(outside / "results.json"), str(directory / "batch-1-barrier.json"))
+
+    def test_batch_barrier_accepts_allowed_inputs_with_exclusions(self):
+        self.c["read_excludes"] = {"api": ["private"]}
+        self.save("contract.json", self.c)
+        start = self.start()
+        barrier = self.barrier(start)
+        self.assertEqual("closed", state.load(barrier)["status"])
 
     def test_two_writers_one_window_then_independent_slice_lifecycles(self):
         start = self.start()
