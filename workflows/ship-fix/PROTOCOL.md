@@ -1102,7 +1102,9 @@ mandatory criterion for every assigned repo. Fix assessment explicitly exercises
 
 Invoke `complete --contract ... --out RUN_DIR/completion.json` only after every repo verified. It
 recaptures all repos and revalidates gates/acceptance/dependency versions after later changes. Each repo's
-`review_budget` in the certificate records standard_limit, granted_additional_passes, effective_limit,
+history is read through pinned paths, and its validated state bytes and hashes must remain unchanged through
+certificate preparation and sealing. Each repo's `review_budget` in the certificate records standard_limit,
+granted_additional_passes, effective_limit,
 used_passes, extra_passes_used and sealed grant summaries (amount, reason, approval role/time and review
 context), with granted and consumed passes shown separately. Each repo also records `gate_fix_budget` and
 `gate_fix_history_sha256`. When a certificate exists, `validate-history` requires entries for all contract

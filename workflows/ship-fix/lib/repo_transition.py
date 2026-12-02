@@ -197,7 +197,7 @@ def validate_transition_evidence(context, *, access):
         bound(value, repo, gate)
         require(gate.get("source_fingerprint") == final["fingerprint"],
                 "Slice gate is stale; re-run slice-gate after any slice edit")
-        check_seals(gate["artifact_hashes"])
+        check_seals(gate["artifact_hashes"], value)
         if value.get("_amendment"):
             require(gate.get("amendment_sha256") == value["_amendment"]["sha256"]
                     and gate.get("artifact_hashes", {}).get(value["_amendment"]["path"])
@@ -539,10 +539,10 @@ def transition(contract_path, repo, request_path, out, *, access):
             before_amendment = manifest(value, repo, anchor["source_manifest"])
             delta_paths = names.changed(before_amendment, final)
             require(delta_paths <= names.keys(additions), "Scope amendment changed unapproved source")
-            gate_path = absolute_file(request.get("slice_gate_path"))
+            gate_path = absolute_file(request.get("slice_gate_path"), value)
             gate = guarded_load(gate_path, value)
             bound(value, repo, gate)
-            check_seals(gate["artifact_hashes"])
+            check_seals(gate["artifact_hashes"], value)
             require(gate.get("source_fingerprint") == final["fingerprint"] and
                     gate.get("scope_amendment_path") == str(amendment_path),
                     "Scope amendment needs its current slice gate")

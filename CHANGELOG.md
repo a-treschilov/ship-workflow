@@ -8,6 +8,8 @@
 
 ### Bug Fixes
 
+- Bind completion certificates to unchanged verified history and enforce read exclusions during transition sealing.
+- Continue analysis and Run Explorer snapshots when finding fields or phase timestamps have invalid types.
 - Report invalid evidence batch inputs, duplicate outputs and publication failures as per-record errors.
 - Enforce contract read exclusions when loading evidence batches and their input files.
 - Enforce contract read exclusions when loading repository and slice transition requests.

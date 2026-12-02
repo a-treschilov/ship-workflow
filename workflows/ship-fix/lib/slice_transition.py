@@ -426,7 +426,7 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     if len(group) > 1:
         barrier = guarded_load(absolute_file(barrier_path, value), value)
         bound(value, repo, barrier)
-        check_seals(barrier["artifact_hashes"])
+        check_seals(barrier["artifact_hashes"], value)
         require(barrier["status"] == "closed" and sorted(barrier["members"]) == sorted(group),
                 "A parallel group needs a closed barrier for exactly this group")
         require(barrier["results"][slice_id] == "passed", "This slice's writer did not finish passed")

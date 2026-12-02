@@ -764,6 +764,10 @@ def guarded_history(directory, value, *, pinned=False):
     return history_service().guarded_history(directory, value, pinned=pinned)
 
 
+def history_snapshot(directory, value):
+    return history_service().snapshot(directory, value)
+
+
 def setup_history(contract_path, value, *, closed=False, require_telemetry=True, transaction_temp=None):
     return replacement_history.setup_history(contract_path, value, closed=closed, require_telemetry=require_telemetry, transaction_temp=transaction_temp, access=replacement_history_access())
 
@@ -1118,7 +1122,7 @@ def seal_files(paths, value=None):
 
 
 def extend_seals(value, previous, paths, delivery):
-    additions = seal_files(paths, value if value.get("external_stores") else None)
+    additions = seal_files(paths, value)
     if delivery is not None:
         require(additions.get(delivery["path"]) == delivery["sha256"], "Deliverable manifest changed during validation")
     prior = previous.get("artifact_hashes", {})
@@ -1129,7 +1133,7 @@ def extend_seals(value, previous, paths, delivery):
     return {**prior, **additions}
 
 
-def check_seals(seals, value=None, *, verified=None):
+def check_seals(seals, value, *, verified=None):
     for path, expected in seals.items():
         if verified is not None and path in verified:
             require(verified[path] == expected, f"Conflicting immutable artifact seals: {path}")
@@ -2563,8 +2567,8 @@ def gate_budget_certificate(contract_path, value, repo, events, *, lineage_cache
         require=require, version=VERSION)
 
 
-def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None):
-    return history_audit.validate_history(contract_path, repo, visited_contracts, read_excludes, inherited_policy=inherited_policy, lineage_cache=lineage_cache, lineage_out=lineage_out, verified_out=verified_out, _candidate=_candidate, access=history_audit_access())
+def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, _snapshot=None):
+    return history_audit.validate_history(contract_path, repo, visited_contracts, read_excludes, inherited_policy=inherited_policy, lineage_cache=lineage_cache, lineage_out=lineage_out, verified_out=verified_out, _candidate=_candidate, _snapshot=_snapshot, access=history_audit_access())
 
 
 def pending_slice_recovery(events):
@@ -2796,6 +2800,7 @@ def complete(contract_path, out):
         history=history,
         manifest=manifest,
         match_delivery_reference=match_delivery_reference,
+        history_snapshot=history_snapshot,
         recheck_pre_review=recheck_pre_review,
         require=require,
         require_run_local=require_run_local,

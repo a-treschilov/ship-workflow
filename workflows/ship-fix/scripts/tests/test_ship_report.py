@@ -31,6 +31,37 @@ analyzer = load("analyze")
 
 
 class ReportTests(unittest.TestCase):
+    def test_cli_continues_after_invalid_finding_fields(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            run = root / 'plans/.fix-runs/sample'
+            (run / 'api').mkdir(parents=True)
+            (run / 'run.json').write_text(json.dumps({'run_id': 'sample'}))
+            (run / 'contract.json').write_text(json.dumps({'schema_version': 2, 'run_id': 'sample',
+                                                          'workflow': 'fix', 'repos': ['api']}))
+            (run / 'api/round-1-findings.json').write_text(json.dumps({
+                'findings': [{'id': 'one', 'status': [], 'category': 'logic'}]}))
+            (run / 'api/round-2-findings.json').write_text(json.dumps({'findings': []}))
+            result = subprocess.run([sys.executable, '-I', '-B', str(DIRECTORY / 'analyze.py'),
+                                     '--workspace', str(root), '--workflow', 'fix', '--run', 'sample', '--no-cost'],
+                                    capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            rounds = json.loads(result.stdout)['accuracy']['api']['rounds']
+            self.assertTrue(rounds['1']['findings']['invalid'])
+            self.assertIsNone(rounds['1']['findings']['total'])
+            self.assertEqual(0, rounds['2']['findings']['total'])
+
+    def test_invalid_finding_fields_leave_round_unavailable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary)
+            repo = run / 'api'
+            repo.mkdir()
+            (repo / 'round-1-findings.json').write_text(json.dumps({
+                'findings': [{'id': 'one', 'status': [], 'category': 'logic'}]}))
+            result = analyzer.scan_run_history(run)
+            self.assertTrue(result['api']['rounds']['1']['findings']['invalid'])
+            self.assertIsNone(result['api']['final_open'])
+
     def test_analysis_does_not_read_run_artifact_symlinks(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

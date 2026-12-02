@@ -1764,6 +1764,12 @@ class SliceLifecycleTests(unittest.TestCase):
         self.assertEqual("accepted", accepted["status"])
 
     def test_repo_lifecycle_requires_a_current_slice_gate(self):
+        self.c["read_excludes"] = {"api": ["private"]}
+        self.save("contract.json", self.c)
+        private = self.repo / "private"
+        private.mkdir()
+        secret = private / "secret"
+        secret.write_text("secret")
         def repo_move(status, **kwargs):
             events = workflow.history(self.run / "api")
             self.counter += 1
@@ -1783,6 +1789,41 @@ class SliceLifecycleTests(unittest.TestCase):
         with self.assertRaises((ValueError, TypeError)):
             repo_move("implemented", matrix_path=matrix)  # no slice gate supplied
         gate = self.gate()
+        original_gate = Path(gate).read_text()
+        bad_gate = json.loads(original_gate)
+        bad_gate["artifact_hashes"][str(secret)] = workflow.sha(secret)
+        Path(gate).write_text(json.dumps(bad_gate))
+        with patch.object(state, "capture_open", wraps=state.capture_open) as capture:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                repo_move("implemented", matrix_path=matrix, slice_gate_path=gate,
+                          slice_authors={"a": "author-a", "b": "author-b"})
+        self.assertNotIn(secret, [call.args[0] for call in capture.call_args_list])
+        self.assertEqual("ready", workflow.history(self.run / "api")[-1][2]["status"])
+        Path(gate).write_text(original_gate)
+        sealed_path = Path(next(path for path in bad_gate["artifact_hashes"] if path != str(secret)))
+        saved_path = sealed_path.with_name(sealed_path.name + ".saved")
+        check_seals = workflow.check_seals
+        swapped = False
+
+        def swap_sealed_file(seals, value, **kwargs):
+            nonlocal swapped
+            if seals == json.loads(original_gate)["artifact_hashes"] and not swapped:
+                sealed_path.rename(saved_path)
+                sealed_path.symlink_to(secret)
+                swapped = True
+            return check_seals(seals, value, **kwargs)
+
+        try:
+            with patch.object(workflow, "check_seals", side_effect=swap_sealed_file):
+                with self.assertRaises((ValueError, OSError)):
+                    repo_move("implemented", matrix_path=matrix, slice_gate_path=gate,
+                              slice_authors={"a": "author-a", "b": "author-b"})
+        finally:
+            if saved_path.exists():
+                sealed_path.unlink()
+                saved_path.rename(sealed_path)
+        self.assertTrue(swapped)
+        self.assertEqual("ready", workflow.history(self.run / "api")[-1][2]["status"])
         with self.assertRaisesRegex(ValueError, "slice_authors must equal"):
             repo_move("implemented", matrix_path=matrix, slice_gate_path=gate, slice_authors={"a": "x"})
         event = repo_move("implemented", matrix_path=matrix, slice_gate_path=gate,
@@ -1980,6 +2021,26 @@ class SliceLifecycleTests(unittest.TestCase):
             workflow.validate_history(self.contract, "api")
         with self.assertRaisesRegex(ValueError, "accepted slices changed"):
             workflow.complete(self.contract, str(self.run / "completion.json"))
+
+    def test_scope_amendment_rejects_gate_with_excluded_seal(self):
+        private = self.repo / "private"
+        secret = private / "secret"
+        self.c["read_excludes"] = {"api": ["private"]}
+        self.save("contract.json", self.c)
+        repo_move, _, _, approved = self.reviewed_scope_amendment()
+        expanded, gate_path, pair = self.apply_scope_amendment(approved)
+        private.mkdir()
+        secret.write_text("secret")
+        gate = state.load(gate_path)
+        gate["artifact_hashes"][str(secret)] = workflow.sha(secret)
+        Path(gate_path).write_text(json.dumps(gate))
+        before = len(workflow.history(self.run / "api"))
+        with patch.object(state, "capture_open", wraps=state.capture_open) as capture:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                repo_move("edited-unverified", scope=expanded, action="plan-gap", scope_amendment_path=approved,
+                          slice_gate_path=gate_path, repair_phase_id=pair)
+        self.assertNotIn(secret, [call.args[0] for call in capture.call_args_list])
+        self.assertEqual(before, len(workflow.history(self.run / "api")))
 
     def apply_scope_amendment(self, approved):
         (self.repo / "doc.txt").write_text("updated documentation\n")
@@ -2981,6 +3042,27 @@ class ParallelBatchTests(unittest.TestCase):
         start = self.start()
         barrier = self.barrier(start)
         self.assertEqual("closed", state.load(barrier)["status"])
+
+    def test_slice_transition_rejects_barrier_with_excluded_seal(self):
+        self.c["read_excludes"] = {"api": ["private"]}
+        self.save("contract.json", self.c)
+        private = self.repo / "private"
+        secret = private / "secret"
+        start = self.start()
+        self.write("a.txt", "a1\n")
+        self.write("b.txt", "b1\n")
+        barrier_path = self.barrier(start)
+        private.mkdir()
+        secret.write_text("secret")
+        barrier = state.load(barrier_path)
+        barrier["artifact_hashes"][str(secret)] = workflow.sha(secret)
+        Path(barrier_path).write_text(json.dumps(barrier))
+        with patch.object(state, "capture_open", wraps=state.capture_open) as capture:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                self.move_slice("a", "implemented", ["a.txt"], author_agent_id="agent-a",
+                                matrix_path=self.slice_matrix("a"), batch_barrier_path=barrier_path)
+        self.assertNotIn(secret, [call.args[0] for call in capture.call_args_list])
+        self.assertFalse((self.run / "api/slices/a/state-1.json").exists())
 
     def test_two_writers_one_window_then_independent_slice_lifecycles(self):
         start = self.start()

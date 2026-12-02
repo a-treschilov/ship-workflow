@@ -43,6 +43,7 @@ metrics and evidence. It binds loopback, serves bundled browser assets and does 
 open phase is an incomplete boundary, not proof that an agent is active. The raw artifact endpoint is confined to the run.
 When a JSON artifact cannot be read, the viewer identifies it as unavailable or labels its own last readable
 copy; unrelated artifacts continue to update. It never repairs or changes run files.
+Phase timestamps with unexpected types are unavailable and produce a warning while other phases remain visible.
 Run-local artifact reads use descriptor-pinned directories and reject symlinks, including when a file changes
 between enumeration and opening. Run analysis uses the same restriction for run-local metadata and qualitative evidence.
 The analyzer also hashes paths named by recorded artifact seals, which can include source files outside the run.

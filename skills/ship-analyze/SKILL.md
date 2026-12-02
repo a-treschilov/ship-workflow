@@ -37,6 +37,7 @@ the request-level results are combined.
 Contract and append-only telemetry identify exact run, repo, phase, agent instance and start/end boundaries.
 JSON artifacts with unexpected top-level types are unavailable to analysis. A run start time without a timezone
 uses the run directory's modification time when selecting the latest run.
+Review rounds with non-string finding status or category values are unavailable to the review ladder.
 Run-local metadata and qualitative artifacts are read without following symlinks; unreadable entries remain unavailable.
 Phases include slicer proposals, setup validation, resumed review-fix/gate-fix, gates and checkpoint waits. Setup success only
 validates run metadata and contract; it does not prove preflight or project checks passed. Script joins actual agent transcripts

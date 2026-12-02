@@ -113,6 +113,9 @@ class Viewer:
             artifacts.append({'id': rel, 'size': info.st_size})
             if path.parent.name == 'telemetry' and path.suffix == '.json':
                 event = read_json(path, warnings, self.json_cache)
+                if 'at' in event and event['at'] is not None and not isinstance(event['at'], str):
+                    warnings.append(f'{path.name}: invalid phase time (data unavailable)')
+                    event = {**event, 'at': None}
                 phase_id = event.get('phase_id')
                 if isinstance(phase_id, str) and event.get('event') in ('phase-start', 'phase-end'):
                     phases.setdefault(phase_id, {})[event['event']] = event
@@ -139,7 +142,8 @@ class Viewer:
             source = start or end
             timeline.append({'id': phase_id, 'phase': source.get('phase'), 'repo': source.get('repo'),
                              'slice_id': source.get('slice_id'), 'start': start, 'end': end})
-        timeline.sort(key=lambda p: ((p['start'] or p['end']).get('at') or '', p['id']))
+        timeline.sort(key=lambda p: (not bool((p['start'] or p['end']).get('at')),
+                                     (p['start'] or p['end']).get('at') or '', p['id']))
         states.sort(key=lambda s: (s['path'].rsplit('/', 1)[0], s['sequence']))
         latest = {}
         for item in states:

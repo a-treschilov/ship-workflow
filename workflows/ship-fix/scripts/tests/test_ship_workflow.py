@@ -18,6 +18,57 @@ from unittest.mock import patch
 from lifecycle_fixtures import LifecycleFixture, SCRIPT, state, workflow
 
 class LifecycleTests(LifecycleFixture, unittest.TestCase):
+    def test_completion_audits_the_snapshot_it_certifies(self):
+        self.ready()
+        self.implement()
+        self.verify()
+        with patch.object(workflow, "validate_history", wraps=workflow.validate_history) as audit:
+            workflow.complete(self.contract, str(self.run / "completion.json"))
+        snapshot = audit.call_args.kwargs["_snapshot"]
+        certificate = state.load(self.run / "completion.json")
+        self.assertEqual("verified", snapshot[-1][2]["status"])
+        state_path = certificate["repos"]["api"]["state_path"]
+        self.assertEqual(snapshot[-1][3], certificate["artifact_hashes"][state_path])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_completion_rejects_symlinked_repo_state(self):
+        self.ready()
+        self.implement()
+        self.verify()
+        latest = workflow.history(self.run / "api")[-1][1]
+        copied = self.root / "copied-state.json"
+        copied.write_bytes(latest.read_bytes())
+        latest.unlink()
+        latest.symlink_to(copied)
+        with self.assertRaises((ValueError, OSError)):
+            workflow.complete(self.contract, str(self.run / "completion.json"))
+        self.assertFalse((self.run / "completion.json").exists())
+
+    def test_completion_rejects_state_changed_during_audit(self):
+        self.ready()
+        self.implement()
+        self.verify()
+        latest = workflow.history(self.run / "api")[-1][1]
+        original = workflow.validate_history
+
+        def change_during_audit(*args, **kwargs):
+            record = state.load(latest)
+            record["status"] = "blocked"
+            latest.write_text(json.dumps(record))
+            return original(*args, **kwargs)
+
+        with patch.object(workflow, "validate_history", side_effect=change_during_audit):
+            with self.assertRaisesRegex(ValueError, "Completion state changed"):
+                workflow.complete(self.contract, str(self.run / "completion.json"))
+        self.assertFalse((self.run / "completion.json").exists())
+
+    def test_extend_seals_enforces_read_exclusions(self):
+        private = self.repo / "private"
+        private.write_text("secret")
+        value = {**self.c, "read_excludes": {"api": ["private"]}}
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            workflow.extend_seals(value, {}, [str(private)], None)
+
     def test_transition_rejects_symlinked_repo_history(self):
         directory = self.run / "api"
         directory.rename(self.run / "saved-api")

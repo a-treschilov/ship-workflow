@@ -45,7 +45,7 @@ class HistoryAuditAccess(NamedTuple):
     with_read_policy: Any
 
 
-def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, access):
+def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, _snapshot=None, access):
     """Audit immutable lifecycle state and grant chains without recapturing today's source."""
     GateFixLineage = access.GateFixLineage
     REVIEW_FIX_BUDGET = access.REVIEW_FIX_BUDGET
@@ -115,7 +115,14 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
                                        lineage_cache=lineage_cache)
         require(not pending, "Predecessor reservation is missing")
     continuity, _ = continuity_declarations(value, historical=True)
-    events = history(contract_file.parent / state.relative_path(repo), value)
+    directory = contract_file.parent / state.relative_path(repo)
+    if _snapshot is None:
+        events = history(directory, value)
+        state_hashes = None
+    else:
+        require(_candidate is None, "A prospective state cannot use a history snapshot")
+        events = [(number, directory / path.name, record) for number, path, record, _ in _snapshot]
+        state_hashes = {str(directory / path.name): digest for _, path, _, digest in _snapshot}
     require(events, "No lifecycle history")
     require(events[0][2].get("status") == "initialized", "Historical lifecycle must start initialized")
     if _candidate is not None:
@@ -165,12 +172,14 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         verified_out.update(verified_seals)
     result = {"run_id": value["run_id"], "repo": repo, "latest_status": latest["status"],
             "review_fix_count": latest.get("review_fix_count", 0), "review_fix_limit": limit,
-            "state_path": str(events[-1][1]), "state_sha256": sha(events[-1][1]),
+            "state_path": str(events[-1][1]), "state_sha256": (state_hashes[str(events[-1][1])]
+                                                                    if state_hashes is not None else sha(events[-1][1])),
             "granted_additional_passes": sum(item["additional_passes"] for item in grants),
             "grants": grants,
             "gate_fix_budget": lineage.summary(expected_gate_fixes),
             "history_sha256": lineage.history_hash(sha(contract_file),
-                                                   [(path.name, sha(path)) for _, path, _ in events]),
+                                                   [(path.name, state_hashes[str(path)] if state_hashes is not None
+                                                     else sha(path)) for _, path, _ in events]),
             "states": len(events), "status": "valid"}
     if historical_budget_used(grants):
         result["historical_used_passes"] = historical_budget_used(grants)

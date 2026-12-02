@@ -21,6 +21,29 @@ spec.loader.exec_module(view)
 
 
 class ViewerTests(unittest.TestCase):
+    def test_invalid_phase_time_keeps_snapshot_available(self):
+        self.save('telemetry/invalid.json', {'event': 'phase-start', 'phase_id': 'invalid', 'at': 123})
+        data = self.viewer.snapshot('ship', 'example')
+        self.assertEqual(['p1', 'invalid'], [phase['id'] for phase in data['phases']])
+        self.assertIsNone(data['phases'][1]['start']['at'])
+        self.assertTrue(any('invalid.json' in warning for warning in data['warnings']))
+
+    def test_http_run_survives_invalid_phase_time(self):
+        self.save('telemetry/invalid.json', {'event': 'phase-start', 'phase_id': 'invalid', 'at': 123})
+        server = ThreadingHTTPServer(('127.0.0.1', 0), view.handler(self.viewer))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        query = urlencode({'workflow': 'ship', 'id': 'example'})
+        with urlopen(f'http://127.0.0.1:{server.server_port}/api/run?{query}') as response:
+            data = json.load(response)
+        self.assertEqual(['p1', 'invalid'], [phase['id'] for phase in data['phases']])
+        self.assertIsNone(data['phases'][1]['start']['at'])
+        self.assertEqual('blocked', data['states'][0]['data']['status'])
+        self.assertTrue(any('invalid.json' in warning for warning in data['warnings']))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR'])
         self.addCleanup(self.tmp.cleanup)

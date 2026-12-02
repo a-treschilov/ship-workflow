@@ -460,7 +460,9 @@ def scan_run_history(run_dir):
             if not m:
                 continue
             if (not isinstance(data, dict) or not isinstance(data.get("findings"), list)
-                    or not all(isinstance(f, dict) for f in data["findings"])):
+                    or not all(isinstance(f, dict) and all(
+                        key not in f or isinstance(f[key], str) for key in ("status", "category"))
+                        for f in data["findings"])):
                 rounds.setdefault(int(m.group(1)), {})["findings"] = {
                     "total": None, "by_severity": {}, "invalid": True}
                 continue

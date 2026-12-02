@@ -33,6 +33,7 @@ class CompletionAccess(NamedTuple):
     has_bound_pre_review: Any
     historical_budget_used: Any
     history: Any
+    history_snapshot: Any
     manifest: Any
     match_delivery_reference: Any
     recheck_pre_review: Any
@@ -72,6 +73,7 @@ def complete(contract_path, out, *, access):
     has_bound_pre_review = access.has_bound_pre_review
     historical_budget_used = access.historical_budget_used
     history = access.history
+    history_snapshot = access.history_snapshot
     manifest = access.manifest
     match_delivery_reference = access.match_delivery_reference
     recheck_pre_review = access.recheck_pre_review
@@ -90,17 +92,20 @@ def complete(contract_path, out, *, access):
     repos = {}
     lineages = {}
     certified_state_hashes = {}
+    snapshots = {}
     paths = [contract_path]
     for applied in value.get("_amendments", []):
         paths.append(applied["path"])
     for repo in value["repos"]:
         check_related_budgets(value, repo, contract_path)
-        events = history(root / repo, value)
+        snapshot = history_snapshot(guarded_resolve(root, value) / repo, value)
+        events = [(number, root / repo / path.name, event) for number, path, event, _ in snapshot]
+        snapshots[repo] = snapshot
         require(events and events[-1][2]["status"] == "verified", f"Repo not verified: {repo}")
         latest = events[-1][2]
-        audit = validate_history(contract_path, repo, lineage_cache=lineages)
+        audit = validate_history(contract_path, repo, lineage_cache=lineages, _snapshot=snapshot)
         require(audit["state_path"] == str(events[-1][1])
-                and audit["state_sha256"] == guarded_sha(events[-1][1], value),
+                and audit["state_sha256"] == snapshot[-1][3],
                 "Completion state changed during history audit")
         certified_state_hashes[repo] = audit["state_sha256"]
         effective_limit, grants = audit["review_fix_limit"], audit["grants"]
@@ -199,13 +204,18 @@ def complete(contract_path, out, *, access):
     for replacement in replacements:
         paths.extend([replacement["closure_path"], *replacement["files"]])
     for repo, entry in repos.items():
-        current = history(root / repo, value)
-        require(current and str(current[-1][1]) == entry["state_path"]
-                and guarded_sha(current[-1][1], value) == certified_state_hashes[repo], "Completion state changed during checks")
+        current = history_snapshot(guarded_resolve(root, value) / repo, value)
+        require(current == snapshots[repo] and current[-1][3] == certified_state_hashes[repo],
+                "Completion state changed during checks")
     check_gate_sources_current(lineages)
     require(all_setup_replacements(value, contract_path, lineage_cache=lineages) == replacements,
             "Setup replacement changed during completion")
     seals = seal_files(paths, value)
+    require(all(seals.get(entry["state_path"]) == certified_state_hashes[repo]
+                for repo, entry in repos.items()), "Completion state changed during sealing")
+    for repo in repos:
+        require(history_snapshot(guarded_resolve(root, value) / repo, value) == snapshots[repo],
+                "Completion state changed during sealing")
     if value.get("external_stores"):
         confirm_completion_versions(value, repos)
     state.write_once(output, {"schema_version": VERSION, "run_id": value["run_id"],
