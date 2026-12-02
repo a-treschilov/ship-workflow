@@ -4,8 +4,9 @@ HOST ?=
 MODE ?=
 DEV ?=
 PACKAGE := $(CURDIR)
+JOBS ?= 4
 
-.PHONY: install update sync check test uninstall
+.PHONY: install update sync check test test-fast uninstall
 
 install update:
 	@test -n "$(REF)" || (echo "usage: make $@ REF=vX.Y.Z [PROJECT=/path]" >&2; exit 2)
@@ -18,7 +19,10 @@ check:
 	cd "$(PROJECT)" && python3 -I -B .agents/workflows/ship-fix/scripts/agent_models.py check
 
 test:
-	cd workflows/ship-fix/scripts/tests && SHIP_TEST_TMPDIR=$$(mktemp -d) python3 -I -B -m unittest discover -s . -p 'test_*.py'
+	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --jobs "$(JOBS)"
+
+test-fast:
+	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --fast --jobs "$(JOBS)"
 
 uninstall:
 	cd "$(PROJECT)" && python3 -I -B "$(PACKAGE)/install/uninstall.py" "$(PROJECT)"

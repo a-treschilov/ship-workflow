@@ -279,9 +279,11 @@ Start with [`docs/README.md`](docs/README.md) for the reading order and source-o
 ## Development
 
 ```bash
+make test-fast
 make test
 ```
 
+The full suite runs in four processes by default. Use `make test JOBS=1` for sequential diagnosis.
 Tests use `SHIP_TEST_TMPDIR` for scratch state. The package targets Python 3.11+ and has no third-party
 runtime dependencies. See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) before changing a role, a helper, or a
 host adapter.

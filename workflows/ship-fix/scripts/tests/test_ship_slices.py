@@ -2942,7 +2942,8 @@ class ParallelBatchTests(unittest.TestCase):
         self.save("contract.json", self.c)
         self.baselines = self.run / "batch-baselines"
         self.baselines.mkdir()
-        self.bases = {k: self.cap([]) for k in "abc"}
+        base = self.cap([])
+        self.bases = {k: base for k in "abc"}
 
     def start(self, members=("a", "b")):
         base = self.cap([])
@@ -3175,7 +3176,8 @@ class PredecessorProvenanceTests(unittest.TestCase):
         self.c["slice_schedules"] = {"api": {"path": self.schedule, "sha256": workflow.sha(self.schedule)}}
         self.save("contract.json", self.c)
         # Base captured before any acceptance: b's implementation must see a.txt's accepted bytes as foreign.
-        self.bases = {k: self.cap([]) for k in "ab"}
+        base = self.cap([])
+        self.bases = {k: base for k in "ab"}
 
     def accept_a(self):
         (self.repo / "a.txt").write_text("a1\n")

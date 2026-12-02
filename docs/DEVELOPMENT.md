@@ -11,8 +11,11 @@ cd /path/to/ship-workflow
 make test
 ```
 
-`make test` runs the standard-library `unittest` suite from `workflows/ship-fix/scripts/tests/` and sets
-`SHIP_TEST_TMPDIR` to a temporary directory. The package targets Python 3.11+ and has no third-party runtime
+`make test` runs the complete standard-library `unittest` suite in four isolated processes. Set `JOBS=1`
+for a sequential run or choose another positive worker count with `make test JOBS=2`. Each worker group uses
+a separate temporary `SHIP_TEST_TMPDIR`. Run `make test-fast` for the fast configuration, reporting and
+instruction checks while iterating. Select a module or scenario for changes outside that subset.
+The full `make test` remains required before completion and release. The package targets Python 3.11+ and has no third-party runtime
 dependencies. Tests must not require network access or a real model gateway.
 
 Run one module while iterating:
@@ -20,6 +23,7 @@ Run one module while iterating:
 ```bash
 cd workflows/ship-fix/scripts/tests
 SHIP_TEST_TMPDIR=$(mktemp -d) python3 -I -B -m unittest discover -s . -p 'test_agent_models.py' -v
+# Add -k <substring> to select a scenario.
 ```
 
 The suite intentionally skips some tests in package layout that only make sense in an installed project (for

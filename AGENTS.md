@@ -73,7 +73,9 @@ the gap and obtain scope approval; do not silently leave it stale and do not cla
 ## Commands
 
 ```bash
-make test
+make test-fast  # quick feedback while iterating
+make test       # complete suite, four processes by default
+make test JOBS=1  # sequential diagnosis
 
 cd workflows/ship-fix/scripts/tests
 SHIP_TEST_TMPDIR=$(mktemp -d) python3 -I -B -m unittest discover -s . -p 'test_agent_models.py' -v

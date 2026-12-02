@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improvements
+
+- Run the full development test suite in parallel and provide a fast local test command.
+
 ### Documentation
 
 - Document code design, automated test coverage, and Boy Scout principles for contributors.
