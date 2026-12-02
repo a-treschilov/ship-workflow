@@ -34,6 +34,12 @@ example host link checks and project-specific integration checks). A skip is not
 the changed module; verify the relevant installed-path behavior separately when changing the installer or host
 adapters.
 
+## Continuous integration
+
+GitHub Actions runs `make test` on Ubuntu with Python 3.11 and macOS with Python 3.14 for pull requests
+targeting `main`, pushes to `main`, and manual dispatch. Both checks are required for merging into `main`.
+The checkout includes history and tags used by installer tests. Local full tests remain required.
+
 ## Change map
 
 The Run Explorer server and its bundled browser UI live under `workflows/ship-fix/`; the installer manages
@@ -231,14 +237,12 @@ From the source checkout, invoke `/release vX.Y.Z` in Claude Code or `$release v
 The skill is part of the source checkout. Publishing uses the checkout's GitHub `origin` and authenticated
 Git and GitHub CLI access.
 
-1. Fetch and merge `origin/main` into the source checkout, then move the entries from `Unreleased` into a dated
-   `vX.Y.Z` section in `CHANGELOG.md` and remove the empty `Unreleased` heading.
-2. Verify that the release contents contain no project-specific names or paths, then commit them.
-3. The publisher runs `make test`, creates an annotated tag, installs that tag in a scratch project,
-   and runs `agent_models.py check`. It fast-forwards GitHub `main` and pushes the tag atomically, then
-   verifies both refs identify the tested commit. A rejected update stops publication.
-4. The publisher creates and verifies the GitHub Release with `vX.Y.Z` as its exact title and the
-   matching changelog section as its notes.
+1. Prepare the dated changelog section on a release branch and open a pull request targeting `main`.
+2. Wait for both required CI checks, merge the pull request, and check out the resulting `main` commit.
+3. The publisher verifies the commit is on the first-parent history of GitHub `main`, runs `make test`,
+   creates an annotated tag, installs that tag in a scratch project, and runs `agent_models.py check`.
+4. The publisher pushes the tag and creates and verifies the GitHub Release with `vX.Y.Z` as its title and
+   the matching changelog section as its notes.
 
 For a prepared, clean commit, the same publisher runs from the source root:
 

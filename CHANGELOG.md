@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Require passing Linux and macOS tests before merging changes, and publish releases from merged commits.
+
 ## v1.14.0 - 2026-12-02
 
 ### Improvements

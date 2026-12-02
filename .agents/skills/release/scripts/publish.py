@@ -51,19 +51,22 @@ def ensure_tag(version, origin, commit):
 
 
 def publish_refs(origin, commit, tag_ref, tag_object):
-    main_ref = "refs/heads/main"
     peeled_tag = tag_ref + "^{}"
-    expected = {main_ref: commit, tag_ref: tag_object, peeled_tag: commit}
+    expected = {tag_ref: tag_object, peeled_tag: commit}
     remote = remote_refs(origin, *expected)
-    require(main_ref in remote, "The GitHub origin must already have a main branch.")
     if tag_ref in remote:
         require(remote[tag_ref] == tag_object and remote.get(peeled_tag) == commit,
                 "The published tag differs from the verified local tag.")
     if remote != expected:
-        subprocess.run(["git", "push", "--atomic", "--no-follow-tags", origin,
-                        f"{commit}:{main_ref}", f"{tag_ref}:{tag_ref}"], check=True)
+        subprocess.run(["git", "push", "--no-follow-tags", origin, f"{tag_ref}:{tag_ref}"], check=True)
         require(remote_refs(origin, *expected) == expected,
-                "GitHub main and the annotated tag must both identify the tested release commit.")
+                "The annotated tag must identify the tested release commit.")
+
+
+def require_merged(origin, commit):
+    subprocess.run(["git", "fetch", "--no-tags", origin, "+refs/heads/main:refs/remotes/origin/main"], check=True)
+    history = output("git", "rev-list", "--first-parent", "refs/remotes/origin/main").splitlines()
+    require(commit in history, "The release commit must be on the first-parent history of GitHub main.")
 
 
 def check_installation(root, version, commit, project):
@@ -94,6 +97,7 @@ def publish(version):
     repository = match[1].removesuffix(".git")
     require(output("gh", "repo", "view", repository, "--json", "nameWithOwner", "--jq", ".nameWithOwner").lower()
             == repository.lower(), "GitHub repository does not match origin.")
+    require_merged(origin, commit)
     subprocess.run(["make", "test"], check=True)
     require(commit == output("git", "rev-parse", "HEAD") and not output("git", "status", "--porcelain"),
             "The release checkout changed during testing.")
