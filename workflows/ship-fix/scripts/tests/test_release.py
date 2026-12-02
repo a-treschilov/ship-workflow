@@ -51,11 +51,11 @@ class ReleaseRefTests(unittest.TestCase):
     def remote(self):
         return self.publisher.remote_refs(self.origin, MAIN, TAG, TAG + "^{}")
 
-    def test_fast_forwards_main_and_pushes_annotated_tag(self):
+    def test_pushes_annotated_tag_without_updating_main(self):
         self.git("config", "push.followTags", "true")
         self.git("tag", "-a", "unrelated", "-m", "Unrelated tag")
         self.publish()
-        self.assertEqual({MAIN: self.commit, TAG: self.tag_object, TAG + "^{}": self.commit}, self.remote())
+        self.assertEqual({MAIN: self.initial, TAG: self.tag_object, TAG + "^{}": self.commit}, self.remote())
         self.assertEqual({}, self.publisher.remote_refs(self.origin, "refs/tags/unrelated"))
 
     def test_resumes_with_a_published_tag_and_retries_completed_refs(self):
@@ -63,14 +63,25 @@ class ReleaseRefTests(unittest.TestCase):
         self.assertEqual(self.initial, self.remote()[MAIN])
         self.publish()
         self.publish()
-        self.assertEqual({MAIN: self.commit, TAG: self.tag_object, TAG + "^{}": self.commit}, self.remote())
+        self.assertEqual({MAIN: self.initial, TAG: self.tag_object, TAG + "^{}": self.commit}, self.remote())
 
-    def test_diverged_main_leaves_the_new_tag_local(self):
+    def test_requires_commit_on_main_first_parent_history(self):
+        with chdir(self.source), self.assertRaises(ValueError):
+            self.publisher.require_merged(self.origin, self.commit)
+        self.git("push", self.origin, f"{self.commit}:{MAIN}")
+        self.git("commit", "--allow-empty", "-m", "Later commit")
+        self.git("push", self.origin, f"HEAD:{MAIN}")
+        with chdir(self.source):
+            self.publisher.require_merged(self.origin, self.commit)
+
+    def test_rejects_mismatched_remote_tag(self):
         self.git("switch", "-c", "other", self.initial)
         self.git("commit", "--allow-empty", "-m", "Concurrent update to main")
         other = self.git("rev-parse", "HEAD")
         self.git("push", self.origin, f"HEAD:{MAIN}")
-        with self.assertRaises(subprocess.CalledProcessError):
+        self.git("tag", "-d", "v9.9.9")
+        self.git("tag", "-a", "v9.9.9", "-m", "Different tag")
+        self.git("push", self.origin, TAG)
+        with self.assertRaises(ValueError):
             self.publish()
-        self.assertEqual({MAIN: other}, self.remote())
-        self.assertEqual(self.tag_object, self.git("rev-parse", TAG))
+        self.assertEqual(other, self.remote()[MAIN])
