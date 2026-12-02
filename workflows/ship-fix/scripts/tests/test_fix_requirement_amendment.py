@@ -10,8 +10,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
-import test_ship_workflow as fixtures
-import test_ship_slices as slice_fixtures
+import lifecycle_fixtures as fixtures
+from slice_fixtures import SliceLifecycleFixture
 
 
 workflow = fixtures.workflow
@@ -19,9 +19,17 @@ state = fixtures.state
 SCRIPT = fixtures.SCRIPT
 
 
+class LifecycleTestFixture(fixtures.LifecycleFixture, unittest.TestCase):
+    pass
+
+
+class SliceTestFixture(SliceLifecycleFixture, unittest.TestCase):
+    pass
+
+
 class FixRequirementAmendmentTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = fixtures.LifecycleTests("test_full_lifecycle_and_cli_completion")
+        self.fixture = LifecycleTestFixture()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.run = self.fixture.run
@@ -695,7 +703,7 @@ class SlicedFixRequirementAmendmentTests(unittest.TestCase):
     amend = FixRequirementAmendmentTests.amend
 
     def setUp(self):
-        self.fixture = slice_fixtures.SliceLifecycleTests("test_slices_accept_in_order_and_gate_covers_every_change")
+        self.fixture = SliceTestFixture()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.run = self.fixture.run

@@ -21,6 +21,17 @@ spec.loader.exec_module(view)
 
 
 class ViewerTests(unittest.TestCase):
+    def test_invalid_analyzer_response_finishes_and_can_retry(self):
+        key = ('ship', 'example')
+        self.viewer.analyses[key] = {'running': True}
+        for output in ('[]', '{"run_dir": null}', '{}'):
+            self.viewer.analyses[key]['running'] = True
+            result = SimpleNamespace(returncode=0, stdout=output, stderr='')
+            with patch.object(view.subprocess, 'run', return_value=result):
+                self.viewer._analyze(key, 'signature')
+            self.assertFalse(self.viewer.analyses[key]['running'])
+            self.assertIn('invalid run directory', self.viewer.analyses[key]['error'])
+
     def test_invalid_phase_time_keeps_snapshot_available(self):
         self.save('telemetry/invalid.json', {'event': 'phase-start', 'phase_id': 'invalid', 'at': 123})
         data = self.viewer.snapshot('ship', 'example')

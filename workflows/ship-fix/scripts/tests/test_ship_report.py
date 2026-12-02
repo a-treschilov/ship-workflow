@@ -31,6 +31,42 @@ analyzer = load("analyze")
 
 
 class ReportTests(unittest.TestCase):
+    def test_transcript_skips_non_object_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            transcript = Path(temporary) / 'transcript.jsonl'
+            transcript.write_text('[]\nnull\n42\n{"type":"assistant","message":{"content":[]}}\n')
+            self.assertEqual(1, len(list(analyzer.iter_jsonl(transcript))))
+            self.assertEqual([], analyzer.scan_main_transcript(transcript)['results'])
+
+    def test_transcript_skips_malformed_tool_fields_and_keeps_valid_events(self):
+        records = [
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': [], 'name': 'Bash', 'input': {}},
+                {'type': 'tool_use', 'id': 'bad', 'name': 'Bash', 'input': {'command': 1}},
+                {'type': 'tool_use', 'id': 'questions', 'name': 'AskUserQuestion', 'input': {'questions': 2}},
+                {'type': 'tool_use', 'id': 'good', 'name': 'Bash', 'input': {'command': 'go test ./...'}},
+            ]}},
+            {'message': {'content': [{'type': 'tool_result', 'tool_use_id': []}]}, 'toolUseResult': {'stdout': ''}},
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            transcript = Path(temporary) / 'transcript.jsonl'
+            transcript.write_text(''.join(json.dumps(record) + '\n' for record in records))
+            result = analyzer.scan_main_transcript(transcript)
+        self.assertEqual(['go test ./...'], [gate['command'] for gate in result['gates']])
+
+    def test_legacy_subagent_transcript_retains_review_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'session.jsonl'
+            directory = session.parent / session.stem / 'subagents'
+            directory.mkdir(parents=True)
+            (directory / 'agent-one.meta.json').write_text(json.dumps({'agentType': 'reviewer'}))
+            (directory / 'agent-one.jsonl').write_text(json.dumps({
+                'type': 'assistant', 'message': {'model': 'example', 'content':
+                    '1 findings: 0 Critical, 1 Warning, 0 Suggestion'}}) + '\n')
+            models, reports = analyzer.scan_subagents(session)
+        self.assertEqual({'reviewer': {'example': 1}}, models)
+        self.assertEqual(1, reports[0]['findings']['by_severity']['Warning'])
+
     def test_cli_continues_after_invalid_finding_fields(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

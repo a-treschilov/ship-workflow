@@ -12,6 +12,8 @@
 
 ### Bug Fixes
 
+- Recover Run Explorer analysis after malformed analyzer responses and skip non-object transcript records.
+- Retain the installation backup and report affected paths when rollback cannot restore every managed file.
 - Bind completion certificates to unchanged verified history and enforce read exclusions during transition sealing.
 - Continue analysis and Run Explorer snapshots when finding fields or phase timestamps have invalid types.
 - Report invalid evidence batch inputs, duplicate outputs and publication failures as per-record errors.

@@ -1,7 +1,17 @@
 """Normalize common PreToolUse payloads and emit the host response."""
 
 import json
+import importlib.util
+from pathlib import Path
 import sys
+
+
+def load_policy():
+    path = Path(__file__).resolve().with_name("trusted_policy.py")
+    spec = importlib.util.spec_from_file_location("ship_trusted_policy", path)
+    policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(policy)
+    return policy
 
 
 def normalize(payload):

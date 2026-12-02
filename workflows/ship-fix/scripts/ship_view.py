@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Read-only local browser for installed ship/fix run artifacts."""
 import argparse
-import hashlib
 import importlib.util
 import json
 import mimetypes
@@ -21,6 +20,9 @@ ASSETS = Path(__file__).resolve().parent.parent / 'view'
 _state_spec = importlib.util.spec_from_file_location('ship_view_state', Path(__file__).resolve().with_name('ship_state.py'))
 _state = importlib.util.module_from_spec(_state_spec)
 _state_spec.loader.exec_module(_state)
+_snapshot_spec = importlib.util.spec_from_file_location("ship_view_snapshot", ASSETS / "snapshot.py")
+_snapshot = importlib.util.module_from_spec(_snapshot_spec)
+_snapshot_spec.loader.exec_module(_snapshot)
 
 
 def read_json(path, warnings, cache=None):
@@ -102,65 +104,7 @@ class Viewer:
         return path.resolve()
 
     def snapshot(self, workflow, name):
-        run = self.resolve(workflow, name)
-        warnings = []
-        meta = read_json(run / 'run.json', warnings, self.json_cache)
-        contract = read_json(run / 'contract.json', warnings, self.json_cache)
-        phases, states, artifacts, schedules = {}, [], [], []
-        files = run_files(run, warnings)
-        for path, info in files:
-            rel = path.relative_to(run).as_posix()
-            artifacts.append({'id': rel, 'size': info.st_size})
-            if path.parent.name == 'telemetry' and path.suffix == '.json':
-                event = read_json(path, warnings, self.json_cache)
-                if 'at' in event and event['at'] is not None and not isinstance(event['at'], str):
-                    warnings.append(f'{path.name}: invalid phase time (data unavailable)')
-                    event = {**event, 'at': None}
-                phase_id = event.get('phase_id')
-                if isinstance(phase_id, str) and event.get('event') in ('phase-start', 'phase-end'):
-                    phases.setdefault(phase_id, {})[event['event']] = event
-            elif re.fullmatch(r'state-\d+\.json', path.name):
-                state = read_json(path, warnings, self.json_cache)
-                states.append({'path': rel, 'sequence': int(path.stem.split('-')[-1]), 'data': state})
-            elif path.name == 'slices-approved.json':
-                schedule = read_json(path, warnings, self.json_cache)
-                schedules.append({'path': rel, 'data': schedule})
-        bindings = contract.get('slice_schedules')
-        for binding in (bindings if isinstance(bindings, dict) else {}).values():
-            if not isinstance(binding, dict) or not isinstance(binding.get('path'), str):
-                continue
-            path = Path(binding['path'])
-            if not path.is_absolute():
-                path = run / path
-            resolved = path.resolve()
-            known = next((item for item, _ in files if item.resolve() == resolved), None)
-            if known is not None and all(item['path'] != known.relative_to(run).as_posix() for item in schedules):
-                schedules.append({'path': known.relative_to(run).as_posix(), 'data': read_json(known, warnings, self.json_cache)})
-        timeline = []
-        for phase_id, events in phases.items():
-            start, end = events.get('phase-start'), events.get('phase-end')
-            source = start or end
-            timeline.append({'id': phase_id, 'phase': source.get('phase'), 'repo': source.get('repo'),
-                             'slice_id': source.get('slice_id'), 'start': start, 'end': end})
-        timeline.sort(key=lambda p: (not bool((p['start'] or p['end']).get('at')),
-                                     (p['start'] or p['end']).get('at') or '', p['id']))
-        states.sort(key=lambda s: (s['path'].rsplit('/', 1)[0], s['sequence']))
-        latest = {}
-        for item in states:
-            latest[item['path'].rsplit('/', 1)[0]] = item['data']
-        repos = contract.get('repos') or meta.get('repos') or []
-        if not isinstance(repos, list):
-            repos = []
-        summary = {'repos': [{'name': repo, 'state': latest.get(repo, {})}
-                             for repo in repos if isinstance(repo, str)],
-                   'slices': [{'path': path, 'state': value} for path, value in latest.items()
-                              if '/slices/' in path]}
-        signature = hashlib.sha256(json.dumps([(path.relative_to(run).as_posix(), info.st_mtime_ns, info.st_size)
-                                               for path, info in files]).encode()).hexdigest()
-        result = {'workflow': workflow, 'id': name, 'meta': meta, 'contract': contract, 'phases': timeline,
-                  'states': states, 'schedules': schedules, 'artifacts': artifacts, 'warnings': warnings, 'signature': signature, 'summary': summary,
-                  'completion': read_json(run / 'completion.json', warnings, self.json_cache) if (run / 'completion.json').is_file() else None}
-        return result
+        return _snapshot.snapshot(self.resolve(workflow, name), workflow, name, self.json_cache, read_json, run_files)
 
     def analysis(self, workflow, name, signature):
         self.resolve(workflow, name)
@@ -183,7 +127,9 @@ class Viewer:
             if proc.returncode:
                 raise ValueError(proc.stderr.strip() or 'Analysis failed')
             data = json.loads(proc.stdout)
-            if Path(data.get('run_dir', '')).resolve() != self.resolve(workflow, name):
+            if not isinstance(data, dict) or not isinstance(data.get('run_dir'), str) or not data['run_dir']:
+                raise ValueError('Analyzer returned an invalid run directory')
+            if Path(data['run_dir']).resolve() != self.resolve(workflow, name):
                 raise ValueError('Analyzer resolved a different run')
             result = {'data': data, 'error': None}
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:

@@ -47,12 +47,18 @@ slice_history = _load_internal("slice_history")
 recovery_reservation = _load_internal("recovery_reservation")
 recovery_dependencies = _load_internal("recovery_dependencies")
 review_budget_rules = _load_internal("review_budget")
+review_budget_status_module = _load_internal("review_budget_status")
 budget_continuity_rules = _load_internal("budget_continuity")
 related_runs = _load_internal("related_runs")
 lifecycle_rules = _load_internal("lifecycle_rules")
 transition_inputs = _load_internal("transition_inputs")
 repo_edits = _load_internal("repo_edits")
+repair_module = _load_internal("repair")
+review_packet_module = _load_internal("review_packet")
+review_evaluation = _load_internal("review_evaluation")
+budget_grants = _load_internal("budget_grants")
 evidence_proofs = _load_internal("evidence_proofs")
+matrix_validation = _load_internal("matrix_validation")
 evidence_batch = _load_internal("evidence_batch")
 evidence_record = _load_internal("evidence_record")
 phase_events = _load_internal("phase_events")
@@ -1329,206 +1335,74 @@ def criteria_for(value, repo):
 
 
 def matrix(value, repo, path, final):
-    record = guarded_load(absolute_file(path, value), value)
-    bound(value, repo, record)
-    entries = record.get("criteria")
-    require(isinstance(entries, list), "Missing completion matrix")
-    ids = [e.get("criterion_id") for e in entries]
-    require(len(set(ids)) == len(ids), "Duplicate matrix criteria")
-    required = {c["id"] for c in criteria_for(value, repo)}
-    require(required <= set(ids), "Incomplete implementation matrix")
-    sealed = [path]
-    for entry in entries:
-        spec(value, repo, entry["criterion_id"])
-        require(entry.get("status") in {"verified", "unverified"}, "Invalid matrix status")
-        for field in ("implementation", "assertion", "reason"):
-            state.text(entry.get(field), "matrix " + field)
-        require(isinstance(entry.get("evidence_paths"), list), "Missing matrix evidence list")
-        if entry["status"] == "verified":
-            require(entry["evidence_paths"], "Verified matrix row lacks proof")
-        for evidence_path in entry["evidence_paths"]:
-            evidence_status = guarded_load(absolute_file(evidence_path, value), value).get("status")
-            if entry["status"] == "verified":
-                evidence_status = "passed"
-            require(evidence_status in {"passed", "failed", "unverified"}, "Invalid evidence status")
-            sealed += proof(value, repo, evidence_path, final, entry["criterion_id"], expected_status=evidence_status)
-    return sealed
+    return matrix_validation.matrix(value, repo, path, final, absolute_file=absolute_file, bound=bound, criteria_for=criteria_for, guarded_load=guarded_load, proof=proof, require=require, spec=spec, state=state)
 
 
 def submission_evidence_errors(value, repo, path, final, key):
-    record = guarded_load(absolute_file(path, value), value)
-    bound(value, repo, record)
-    entries = record.get(key)
-    require(isinstance(entries, list), "Missing matrix rows")
-    errors = []
-    for entry in entries:
-        identifier = entry.get("criterion_id")
-        try:
-            spec(value, repo, identifier)
-            paths = entry.get("evidence_paths")
-            require(isinstance(paths, list), "Missing matrix evidence list")
-            require(entry.get("status") != "verified" or paths, "Verified matrix row lacks proof")
-        except (ValueError, TypeError, KeyError) as error:
-            errors.append(f"{identifier}: {error}")
-            continue
-        for path in paths:
-            try:
-                status = guarded_load(absolute_file(path, value), value).get("status")
-                if entry.get("status") == "verified":
-                    status = "passed"
-                require(status in {"passed", "failed", "unverified"}, "Invalid evidence status")
-                proof(value, repo, path, final, identifier, expected_status=status)
-            except (ValueError, TypeError, KeyError, OSError) as error:
-                errors.append(f"{identifier} / {path}: {error}")
-    return errors
+    return matrix_validation.submission_evidence_errors(value, repo, path, final, key, absolute_file=absolute_file, bound=bound, guarded_load=guarded_load, proof=proof, require=require, spec=spec)
+
+
+def review_access():
+    return review_evaluation.ReviewAccess(
+        absolute_file=absolute_file,
+        bound=bound,
+        finding_proof=finding_proof,
+        guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve,
+        guarded_sha=guarded_sha,
+        require=require,
+        source_names=source_names,
+        spec=spec,
+        state=state,
+        unique_ids=unique_ids,
+    )
+
+
+def assessment_access():
+    return review_evaluation.AssessmentAccess(
+        UNSPECIFIED_DELIVERY=UNSPECIFIED_DELIVERY,
+        absolute_file=absolute_file,
+        bound=bound,
+        criteria_for=criteria_for,
+        guarded_load=guarded_load,
+        guarded_sha=guarded_sha,
+        history=history,
+        manifest=manifest,
+        match_delivery_reference=match_delivery_reference,
+        proof=proof,
+        require=require,
+        require_independent_checker=require_independent_checker,
+        run_local_evidence_path=run_local_evidence_path,
+        spec=spec,
+        state=state,
+    )
+
+
+def apply_budget_grant_access():
+    return budget_grants.BudgetGrantAccess(
+        REVIEW_FIX_BUDGET=REVIEW_FIX_BUDGET,
+        absolute_file=absolute_file,
+        bound=bound,
+        budget_continuity=budget_continuity,
+        guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve,
+        guarded_sha=guarded_sha,
+        historical_budget_sources=historical_budget_sources,
+        historical_budget_used=historical_budget_used,
+        prior_lifecycle_event=prior_lifecycle_event,
+        require=require,
+        review_budget=review_budget,
+        state=state,
+        timestamp=timestamp,
+    )
 
 
 def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence_seals=None):
-    result = guarded_load(absolute_file(path, value), value)
-    bound(value, repo, result)
-    prior = [guarded_load(absolute_file(p, value), value) for p in prior_paths]
-    state.findings(result, repo, result.get("round"), final, prior)
-    require(result.get("accepted") is True, "Review was not accepted on stable source")
-    coverage = result["coverage"]
-    reads, skips = coverage["read"], coverage["skipped"]
-    require(all(isinstance(p, str) for p in reads), "Coverage read entries must be paths")
-    for entry in skips:
-        require(isinstance(entry, dict), "Skipped coverage needs path/reason")
-        state.relative_path(entry.get("path"))
-        state.text(entry.get("reason"), "skipped coverage reason")
-    for p in reads:
-        state.relative_path(p)
-    covered = reads + [e["path"] for e in skips]
-    require(len(set(covered)) == len(covered), "Duplicate review coverage")
-    names = source_names(value, repo)
-    scope_keys = names.keys(scope)
-    require(scope_keys <= names.keys(covered), "Review omits scoped paths")
-    passes = coverage.get("mandatory_passes")
-    unique_ids(passes, "mandatory passes")
-    require(set(value["required_passes"][repo]) <= {p["id"] for p in passes}, "Missing rubric pass")
-    for item in passes:
-        require(item.get("status") in {"inspected", "not-applicable"}, "Invalid rubric pass")
-        state.text(item.get("reason"), "rubric pass reason")
-        require(isinstance(item.get("sites"), list), "Rubric pass needs sites")
-        if item["status"] == "inspected":
-            require(item["sites"], "Inspected pass has no sites")
-    sealed = [path]
-    old = {f["id"] for f in prior[-1]["findings"]} if prior else set()
-    current = {f["id"] for f in result["findings"]}
-    dispositions = result.get("dispositions", [])
-    ids = [d.get("id") for d in dispositions]
-    require(len(set(ids)) == len(ids) and set(ids) == old - current, "Missing closed-finding adjudication")
-    for item in dispositions:
-        require(item.get("status") in {"resolved", "dismissed"}, "Invalid finding disposition")
-        state.text(item.get("reason"), "finding disposition reason")
-        require(item.get("evidence_paths"), "Disposition requires evidence")
-        original = next(f for f in prior[-1]["findings"] if f["id"] == item["id"])
-        kind = original["verification_kind"] if item["status"] == "resolved" else "static"
-        for p in item["evidence_paths"]:
-            sealed += finding_proof(value, repo, p, final, item["id"], kind)
-    for item in result["findings"]:
-        require(item.get("verification_kind") in {"static", "empirical"}, "Finding lacks verification kind")
-        if names.key(item["file"]) not in scope_keys:
-            require(run_root is not None and result.get("finding_path_root") == str(run_root),
-                    "Finding must anchor scoped cause or sealed run-local evidence")
-            anchor = guarded_resolve(run_root / item["file"], value)
-            require(anchor.is_relative_to(run_root) and str(anchor) in (evidence_seals or {}),
-                    "Finding evidence anchor must be a previously sealed run-local artifact")
-            require(absolute_file(anchor, value) and guarded_sha(anchor, value) == evidence_seals[str(anchor)],
-                    "Finding evidence anchor seal mismatch")
-            sealed.append(str(anchor))
-        for identifier in item["criterion_ids"]:
-            spec(value, repo, identifier)
-    return result, sealed
+    return review_evaluation.review(value, repo, path, final, scope, prior_paths, run_root, evidence_seals, access=review_access())
 
 
 def assessment(value, repo, path, final, initial=None, *, delivery=None):
-    result = guarded_load(absolute_file(path, value), value)
-    bound(value, repo, result)
-    if delivery is not None:
-        match_delivery_reference(result, delivery)
-    delivered_criteria = {identifier for entry in value.get("deliverables", {}).get(repo, [])
-                          for identifier in entry["criterion_ids"]}
-    allowed = {"checker"} if value["workflow"] == "ship" else {"checker", "orchestrator"}
-    require(result.get("producer") in allowed, "Acceptance cannot be self-certified by implementer")
-    require(result.get("requirements_match") is True, "Approved requirements not semantically confirmed")
-    required_ids = {criterion["id"] for criterion in criteria_for(value, repo)}
-    fix_additions = [addition for addition in value.get("_fix_amendments", [])
-                     if required_ids & {criterion["id"] for criterion in addition["criteria"]}]
-    if fix_additions:
-        require(result.get("producer") == "checker", "Added requirements need an independent checker")
-        require(result.get("fix_requirement_amendment_sha256s") == [item["sha256"] for item in fix_additions],
-                "Checker assessment does not bind all applicable requirement amendments")
-        phase_id = result.get("checker_phase_id")
-        require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id),
-                "Added requirements need a checker phase")
-        root = Path(value["_contract_path"]).parent
-        start_path = root / "telemetry" / f"{phase_id}-start.json"
-        end_path = root / "telemetry" / f"{phase_id}-end.json"
-        start = guarded_load(absolute_file(start_path, value), value)
-        end = guarded_load(absolute_file(end_path, value), value)
-        require(start.get("phase") == end.get("phase") == "checker"
-                and start.get("event") == "phase-start" and end.get("event") == "phase-end"
-                and end.get("status") == "passed" and end.get("start_sha256") == guarded_sha(start_path, value)
-                and start.get("run_id") == end.get("run_id") == value["run_id"]
-                and start.get("repo") == end.get("repo") == repo
-                and set(result["fix_requirement_amendment_sha256s"]) <= set(start.get("fix_amendment_sha256s", []))
-                and end.get("checkpoint_path") == str(absolute_file(path, value))
-                and end.get("checkpoint_sha256") == guarded_sha(path, value)
-                and isinstance(end.get("agent_id"), str) and bool(end["agent_id"].strip()),
-                "Checker phase does not bind the assessment")
-        require_independent_checker(value, end["agent_id"])
-        handoff = start.get("fix_checker_evidence_hashes")
-        require(isinstance(handoff, dict), "Checker phase lacks evidence handoff")
-        for row in result.get("criteria", []):
-            for evidence_path in row.get("evidence_paths", []):
-                evidence = absolute_file(evidence_path, value)
-                require(handoff.get(str(evidence)) == guarded_sha(evidence, value),
-                        "Checker did not inspect the recorded evidence")
-        checker_state = start.get("fix_checker_state")
-        require(isinstance(checker_state, dict)
-                and checker_state.get("source_fingerprint") == final["fingerprint"],
-                "Checker inspected a different source")
-        checker_state_path = run_local_evidence_path(checker_state.get("path"), root, value, "Checker state")
-        require(checker_state_path.parent == root / repo
-                and guarded_sha(checker_state_path, value) == checker_state.get("sha256")
-                and any(candidate == checker_state_path for _, candidate, _ in history(root / repo, value)),
-                "Checker state binding changed")
-    if value.get("_amendment"):
-        require(result.get("amendment_sha256") == value["_amendment"]["sha256"],
-                "Checker must independently assess the amended requirement")
-    rows = result.get("criteria", [])
-    ids = [r.get("criterion_id") for r in rows]
-    require(len(set(ids)) == len(ids), "Duplicate acceptance assessments")
-    require({c["id"] for c in criteria_for(value, repo)} <= set(ids), "Missing acceptance assessment")
-    sealed = [path] + ([str(start_path), str(end_path), str(checker_state_path)] if fix_additions else [])
-    for row in rows:
-        spec(value, repo, row["criterion_id"])
-        require(row.get("implementation") == "met" and row.get("verification") == "verified",
-                "Acceptance criterion not met and verified")
-        state.text(row.get("reason"), "acceptance reasoning")
-        require(row.get("evidence_paths"), "Missing acceptance proof")
-        for p in row["evidence_paths"]:
-            if value["workflow"] == "fix" and row["criterion_id"] in value["acceptance"]["criterion_ids"]:
-                require(guarded_load(absolute_file(p, value), value).get("scenario")
-                        == value["acceptance"]["original_scenario"],
-                        "Acceptance check exercised a different original scenario")
-            sealed += proof(value, repo, p, final, row["criterion_id"], delivery=(
-                delivery if delivery is not None and row["criterion_id"] in delivered_criteria else UNSPECIFIED_DELIVERY))
-    if value["workflow"] == "fix" and value["acceptance"]["mode"] == "reproduced-bug":
-        baseline_path = value["acceptance"].get("before_evidence", {}).get(repo)
-        if any(c["id"] in value["acceptance"]["criterion_ids"] for c in criteria_for(value, repo)):
-            require(baseline_path, "Reproduced bug needs recorded before failure")
-            record = guarded_load(absolute_file(baseline_path, value), value)
-            baseline = manifest(value, repo, record["after_manifest"])
-            require(initial is not None, "Missing initial source for before failure")
-            state.match(baseline, initial)
-            require(record.get("scenario") == value["acceptance"]["original_scenario"],
-                    "Before check exercised a different scenario")
-            scenario_ids = set(value["acceptance"]["criterion_ids"]) & {c["id"] for c in criteria_for(value, repo)}
-            for identifier in scenario_ids:
-                sealed += proof(value, repo, baseline_path, baseline, identifier, expected_status="failed")
-    return sealed
+    return review_evaluation.assessment(value, repo, path, final, initial, delivery=delivery, access=assessment_access())
 
 
 def history(directory, value=None):
@@ -1815,407 +1689,92 @@ def review_budget(events, contract_path=None, value=None, repo=None, visited_con
 
 def apply_budget_grant(contract_path, value, repo, request, events, previous, data, recovery_path=None, *,
                        gate_lineage=None):
-    """Validate a user's one-time run-local grant and return its sealed summary."""
-    require(events and (request.get("status") != "edited-unverified" or recovery_path),
-            "Grant application needs an existing state")
-    path = absolute_file(request.get("budget_grant_path"), value)
-    run_root = guarded_resolve(Path(contract_path).parent, value)
-    require(guarded_resolve(path, value).is_relative_to(run_root), "Review-budget grant must be run-local")
-    grant = guarded_load(path, value)
-    bound(value, repo, grant)
-    require(grant.get("workflow") == value["workflow"], "Wrong grant workflow")
-    require(grant.get("contract_sha256") == guarded_sha(contract_path, value), "Grant contract binding mismatch")
-    require(grant.get("approved_by") == "user", "Review-budget grant must be approved by the user")
-    state.text(grant.get("reason"), "review-budget grant reason")
-    state.text(grant.get("user_authorization"), "explicit user authorization")
-    state.text(grant.get("approval_question"), "approval question")
-    extra = grant.get("additional_passes")
-    require(type(extra) is int and extra > 0, "Grant needs positive integer additional_passes")
-    historical_sources = grant.get("historical_budget_sources", [])
-    if recovery_path:
-        require(grant.get("slice_repair_recovery_sha256") == guarded_sha(recovery_path, value) and not historical_sources,
-                "Recovery grant must bind the recovery proof and preserve historical budget sources")
-    else:
-        require("slice_repair_recovery_sha256" not in grant, "Recovery grant needs a slice repair recovery")
-    requested_historical, validated_sources = (historical_budget_sources(
-        historical_sources, repo, value["workflow"], contract_path,
-        {guarded_resolve(Path(contract_path).absolute(), value)}, gate_lineage, value=value) if historical_sources else (0, []))
-    require(grant.get("historical_used_passes", 0) == requested_historical,
-            "Historical budget usage total mismatch")
-    require(historical_sources == validated_sources, "Historical budget source snapshot mismatch")
-    approved = timestamp(grant.get("approved_at"))
-    prior_path = events[-1][1]
-    require(grant.get("previous_state_path") == str(prior_path)
-            and grant.get("previous_state_sha256") == guarded_sha(prior_path, value), "Grant is bound to another state")
-    require(timestamp(previous["at"]) <= approved <= timestamp(data["at"]),
-            "Grant approval timestamp is stale or in the future")
-    current_limit, prior_grants = review_budget(events, contract_path, value, repo)
-    continuity = budget_continuity(value, repo, contract_path)
-    require(not (continuity and historical_sources), "Cannot combine continuity and legacy historical sources")
-    prior_historical = historical_budget_used(prior_grants)
-    if historical_sources:
-        require(requested_historical >= prior_historical, "Historical budget carryover cannot shrink")
-    else:
-        requested_historical = prior_historical
-    historical_used = max(requested_historical, prior_historical)
-    if not historical_sources and prior_historical:
-        validated_sources = next(item["historical_budget_sources"] for item in reversed(prior_grants)
-                                 if item.get("historical_used_passes", 0))
-    prior_grants_used = sum(item["additional_passes"] for item in prior_grants)
-    require((previous.get("review_fix_count", 0) >= current_limit if continuity else
-             previous.get("review_fix_count", 0) + historical_used >= REVIEW_FIX_BUDGET + prior_grants_used),
-            "Cumulative review-fix budget is not exhausted")
-    require(all(item.get("previous_state_path") != str(prior_path) for item in prior_grants),
-            "A grant was already issued for this state")
-    require(recovery_path or data["source_fingerprint"] == previous["source_fingerprint"],
-            "Grant cannot accompany source edits")
-    for key in ("scope", "scope_path", "source_scope", "source_scope_path", "initial_manifest", "baseline_dir",
-                "current_author_agent_id", "original_agent_id", "gate_fix_count", "latest_review_round"):
-        require(data.get(key, previous.get(key)) == previous.get(key), f"Grant cannot change {key}")
-    require(not {"applied_path", "gate_failure_path", "capsule_handoff", "matrix_path", "assessment_path",
-                 "gate_evidence_paths", "pre_review_evidence_paths"} & set(request),
-            "Grant application cannot include repair or replacement artifacts")
+    return budget_grants.apply_budget_grant(contract_path, value, repo, request, events, previous, data, recovery_path, gate_lineage=gate_lineage, access=apply_budget_grant_access())
 
-    before = previous["status"]
-    if before == "needs-fix":
-        target = "needs-fix"
-        require(grant.get("purpose") == "review-fix", "needs-fix continuation requires review-fix grant")
-        context = previous
-    elif before in {"reviewed", "reviewed-with-findings", "gates-passed", "verified"}:
-        target = before
-        require(grant.get("purpose") == "plan-gap", "Plan-gap continuation needs a plan-gap grant")
-        context = previous
-    elif before == "capped":
-        require(len(events) >= 2, "Capped state has no resumable context")
-        context = prior_lifecycle_event(events)[2]
-        target = context.get("status")
-        require(target in {"needs-fix", "reviewed", "reviewed-with-findings", "gates-passed", "verified"},
-                "Capped state has no resumable review or plan-gap context")
-        require(grant.get("purpose") == ("review-fix" if target == "needs-fix" else "plan-gap"),
-                "Grant purpose does not match capped state")
-    else:
-        raise ValueError("Review-budget grant can only continue needs-fix or capped state")
-    if recovery_path:
-        require(before == "needs-fix", "Recovery grant must start at needs-fix")
-        target = "edited-unverified"
-    require(request.get("status") == target, "Grant transition must preserve its review context")
-    review_path = context.get("review_path")
-    require(grant.get("review_path") == review_path and review_path, "Grant review binding mismatch")
-    require(grant.get("review_sha256") == guarded_sha(review_path, value), "Grant review seal mismatch")
-    require(grant.get("review_round") == context.get("latest_review_round"), "Grant review round mismatch")
-    if grant["purpose"] == "review-fix":
-        review = guarded_load(absolute_file(review_path, value), value)
-        finding_ids = sorted(item["id"] for item in review["findings"])
-        require(finding_ids and grant.get("finding_ids") == finding_ids,
-                "Grant finding scope differs from open findings")
-        require(not grant.get("criterion_ids"), "Review-fix grant cannot claim plan-gap criteria")
-    else:
-        criterion_ids = grant.get("criterion_ids")
-        require(isinstance(criterion_ids, list) and criterion_ids
-                and all(item in {c["id"] for c in value["criteria"] if repo in c["repos"]}
-                        for item in criterion_ids), "Plan-gap grant needs valid criterion_ids")
-        require(not grant.get("finding_ids"), "Plan-gap grant cannot claim review findings")
-        assessment_path = grant.get("assessment_path")
-        assessment_hash = grant.get("assessment_sha256")
-        require((assessment_path is None) == (assessment_hash is None),
-                "Plan-gap assessment reference needs both path and SHA-256")
-        if assessment_path is not None:
-            assessment_file = absolute_file(assessment_path, value)
-            require(guarded_resolve(assessment_file, value).is_relative_to(run_root)
-                    and guarded_sha(assessment_file, value) == assessment_hash, "Plan-gap assessment binding mismatch")
-            require(context.get("assessment_path") in {None, str(assessment_file)},
-                    "Plan-gap assessment differs from current lifecycle context")
-    require(all(old.get("budget_grant", {}).get("path") != str(path) for _, _, old in events),
-            "Review-budget grant already consumed")
-    return target, {"path": str(path), "sha256": guarded_sha(path, value), "additional_passes": extra,
-                    "reason": grant["reason"], "approved_by": grant["approved_by"],
-                    "approved_at": grant["approved_at"], "user_authorization": grant["user_authorization"],
-                    "approval_question": grant["approval_question"], "purpose": grant["purpose"],
-                    "finding_ids": grant.get("finding_ids", []),
-                    "criterion_ids": grant.get("criterion_ids", []),
-                    "assessment_path": grant.get("assessment_path"),
-                    "assessment_sha256": grant.get("assessment_sha256"),
-                    **({"historical_used_passes": historical_used,
-                        "historical_budget_sources": validated_sources} if historical_used else {})}
+
+def repair_phase_access():
+    return repair_module.RepairPhaseAccess(
+        VERSION=VERSION,
+        absolute_file=absolute_file,
+        guarded_load=guarded_load,
+        guarded_sha=guarded_sha,
+        history=history,
+        require=require,
+        state=state,
+        timestamp=timestamp,
+    )
+
+
+def capsule_handoff_access():
+    return repair_module.CapsuleHandoffAccess(
+        check_repair_capsule=check_repair_capsule,
+        require=require,
+        state=state,
+    )
+
+
+def check_repair_capsule_access():
+    return repair_module.CheckRepairCapsuleAccess(
+        absolute_file=absolute_file,
+        bound=bound,
+        guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve,
+        require=require,
+        run_local_evidence_path=run_local_evidence_path,
+        state=state,
+    )
+
+
+def phase_binding_recovery_access():
+    return repair_module.PhaseBindingRecoveryAccess(
+        VERSION=VERSION,
+        absolute_file=absolute_file,
+        bound=bound,
+        capsule_handoff=capsule_handoff,
+        guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve,
+        guarded_sha=guarded_sha,
+        prior_lifecycle_event=prior_lifecycle_event,
+        require=require,
+        state=state,
+        timestamp=timestamp,
+    )
+
+
+def author_identity_recovery_access():
+    return repair_module.AuthorIdentityRecoveryAccess(
+        absolute_file=absolute_file,
+        bound=bound,
+        guarded_load=guarded_load,
+        guarded_names=guarded_names,
+        guarded_resolve=guarded_resolve,
+        guarded_sha=guarded_sha,
+        require=require,
+        state=state,
+    )
+
+
 
 
 def repair_phase(contract_path, value, repo, request, events, expected_current_agent=None):
-    """Validate recorded repair boundaries, not dispatch order or successful proof."""
-    identifier = request.get("repair_phase_id")
-    require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", identifier)
-            and identifier not in {".", ".."}, "Repair needs current request repair_phase_id")
-    for included in value["repos"]:
-        for _, _, event in history(Path(contract_path).parent / included, value):
-            require(not (event.get("status") == "edited-unverified"
-                         and event.get("repair_phase_id") == identifier), "Repair phase already used")
-    previous_path, previous = events[-1][1:]
-    implementations = [(path, event) for _, path, event in events if event.get("status") == "implemented"]
-    require(implementations, "Repair needs original implementation state")
-    original_path, original = implementations[0]
-    agent = original.get("original_agent_id")
-    state.text(agent, "original implementer agent ID")
-    require(previous.get("original_agent_id") == agent, "Repair original implementer identity changed")
-    # Without rotation the current author is the original; a capsule handoff moves the repair to a new author.
-    current = expected_current_agent or previous.get("current_author_agent_id") or agent
-    handoff = request.get("capsule_handoff")
-    # The start is recorded before the spawn, so it names the predecessor and the capsule; only the end
-    # names the new author. Without a handoff both events name the current author.
-    start_agent = current
-    end_agent = handoff["new_agent_id"] if handoff else current
-    if "slice_id" in request:
-        # Sliced runs: the fix goes to the author of that slice, whose identity was recorded on implementation.
-        start_agent = end_agent = (original.get("slice_authors") or {}).get(request["slice_id"])
-        state.text(start_agent, "slice author agent ID")
-    directory = Path(contract_path).parent / "telemetry"
-    paths = [directory / f"{identifier}-{suffix}.json" for suffix in ("start", "end")]
-    start, end = [guarded_load(absolute_file(p, value), value) for p in paths]
-    action = request["action"]
-    expected = {"schema_version": VERSION, "run_id": value["run_id"], "workflow": value["workflow"],
-                "repo": repo, "phase_id": identifier, "action": action,
-                "phase": "gate-fix" if action == "gate-fix" else "review-fix",
-                "previous_state_path": str(previous_path), "previous_state_sha256": guarded_sha(previous_path, value)}
-    if handoff:
-        expected["capsule_path"] = str(absolute_file(handoff["capsule_path"], value))
-    counter = "attempt" if action == "gate-fix" else "round"
-    expected[counter] = (previous.get("gate_fix_count", 0) + 1 if counter == "attempt"
-                         else previous.get("latest_review_round", 0))
-    for record, event, agent_id in ((start, "phase-start", start_agent), (end, "phase-end", end_agent)):
-        binding = {**expected, "agent_id": agent_id}
-        require(isinstance(record, dict) and all(record.get(k) == v for k, v in binding.items())
-                and record.get("event") == event, "Repair phase binding mismatch")
-    require(end.get("start_sha256") == guarded_sha(paths[0], value), "Repair phase start hash mismatch")
-    require(timestamp(previous["at"]) <= timestamp(start.get("at")) <= timestamp(end.get("at"))
-            <= datetime.now(timezone.utc), "Repair phase timestamp is stale, future or reversed")
-    require(end.get("status") in {"passed", "failed", "blocked", "interrupted"},
-            "Repair phase is not closed with an actual result status")
-    prior_boundaries = start.get("prior_repair_boundaries", {})
-    require(isinstance(prior_boundaries, dict), "Invalid prior repair boundary bindings")
-    for path, expected_hash in prior_boundaries.items():
-        boundary = absolute_file(path, value)
-        require(boundary.parent == directory and guarded_sha(boundary, value) == expected_hash,
-                "Prior repair boundary changed")
-    return [str(p) for p in paths] + [str(previous_path), str(original_path), *prior_boundaries]
+    return repair_module.repair_phase(contract_path, value, repo, request, events, expected_current_agent, access=repair_phase_access())
 
 
 def capsule_handoff(contract_path, value, repo, request, previous, events, current, fingerprint, slice_id=None):
-    """Validate a fresh-author handoff from a run-local capsule; returns (sealed paths, new author)."""
-    handoff = request["capsule_handoff"]
-    require(value.get("author_rotation") == "capsule", "Capsule handoff needs author_rotation: capsule")
-    require(isinstance(handoff, dict) and set(handoff) == {"capsule_path", "new_agent_id"},
-            "Capsule handoff needs capsule_path and new_agent_id")
-    state.text(handoff["new_agent_id"], "new author agent ID")
-    require(handoff["new_agent_id"] != current, "Handoff must change the author")
-    paths = check_repair_capsule(contract_path, value, repo, handoff["capsule_path"], events, current, fingerprint, slice_id)
-    return paths, handoff["new_agent_id"]
+    return repair_module.capsule_handoff(contract_path, value, repo, request, previous, events, current, fingerprint, slice_id, access=capsule_handoff_access())
 
 
 def check_repair_capsule(contract_path, value, repo, path, events, current, fingerprint, slice_id=None, *,
                          require_local_manifest=False):
-    capsule_file = (run_local_evidence_path(path, Path(contract_path).parent, value, "Repair capsule")
-                    if require_local_manifest else absolute_file(path, value))
-    require(guarded_resolve(capsule_file, value).is_relative_to(guarded_resolve(Path(contract_path).parent, value)),
-            "Capsule must be run-local")
-    capsule = guarded_load(capsule_file, value)
-    bound(value, repo, capsule)
-    require(capsule.get("written_by") == current, "Capsule must be written by the current author")
-    require(capsule.get("source_fingerprint") == fingerprint, "Capsule is stale for the recorded source")
-    if slice_id is not None:
-        require(capsule.get("slice_id") == slice_id, "Capsule belongs to another slice")
-    require(not any(event.get("capsule_handoff", {}).get("capsule_path") == str(capsule_file)
-                    for _, _, event in events), "Capsule already consumed by a handoff")
-    for _, _, event in events:
-        if not event.get("repo_repair_recovery_path"):
-            continue
-        recovery = guarded_load(absolute_file(event["repo_repair_recovery_path"], value), value)
-        phase_id = recovery.get("phase_id")
-        require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id)
-                and phase_id not in {".", ".."}, "Invalid recovered repair phase")
-        start = guarded_load(Path(contract_path).parent / "telemetry" / f"{phase_id}-start.json", value)
-        used = start.get("capsule_path")
-        require(not used or guarded_resolve(used, value) != guarded_resolve(capsule_file, value),
-                "Capsule already consumed by a partial repair handoff")
-        if recovery.get("kind") == "ship-repo-partial-retry-continuation-v1":
-            for artifact in recovery.get("artifact_hashes", {}):
-                artifact_path = Path(artifact)
-                if (guarded_resolve(artifact_path.parent, value)
-                        != guarded_resolve(Path(contract_path).parent / "telemetry", value)
-                        or not artifact_path.name.endswith("-start.json")):
-                    continue
-                boundary = guarded_load(artifact_path, value)
-                used = boundary.get("capsule_path")
-                require(not used or guarded_resolve(used, value) != guarded_resolve(capsule_file, value),
-                        "Capsule already consumed by a partial repair handoff")
-    if require_local_manifest:
-        used_paths = (event.get("capsule_handoff", {}).get("capsule_path") for _, _, event in events)
-        require(not any(isinstance(used, str) and guarded_resolve(Path(used).absolute(), value)
-                        == guarded_resolve(capsule_file, value)
-                        for used in used_paths), "Capsule already consumed by a handoff")
-    manifest_file = (run_local_evidence_path(capsule["manifest_path"], Path(contract_path).parent, value,
-                                             "Repair capsule manifest") if require_local_manifest
-                     else absolute_file(capsule["manifest_path"], value))
-    require(state.checked_manifest(manifest_file, loader=lambda path: guarded_load(path, value))["fingerprint"] == fingerprint,
-            "Capsule manifest differs from the recorded source")
-    return [str(capsule_file), str(manifest_file)]
+    return repair_module.check_repair_capsule(contract_path, value, repo, path, events, current, fingerprint, slice_id, require_local_manifest=require_local_manifest, access=check_repair_capsule_access())
 
 
 def phase_binding_recovery(contract_path, value, repo, request, events, final):
-    """Recover one malformed fresh-author phase pair without editing immutable telemetry."""
-    path = absolute_file(request.get("phase_binding_recovery_path"), value)
-    root = guarded_resolve(Path(contract_path).parent, value)
-    require(guarded_resolve(path, value).is_relative_to(root), "Phase-binding recovery must be run-local")
-    recovery = guarded_load(path, value)
-    bound(value, repo, recovery)
-    require(recovery.get("kind") == "ship-phase-binding-recovery-v1"
-            and recovery.get("reason") == "fresh-author handoff capsule_path was omitted from immutable phase events"
-            and isinstance(recovery.get("user_authorization"), str) and recovery["user_authorization"].strip(),
-            "Invalid phase-binding recovery declaration")
-    require(len(events) >= 3 and events[-1][2].get("status") == "blocked"
-            and prior_lifecycle_event(events)[2].get("status") == "needs-fix", "Recovery requires blocked state after needs-fix")
-    blocked_path, blocked = events[-1][1], events[-1][2]
-    previous_path, previous = prior_lifecycle_event(events)[1:]
-    require(recovery.get("blocked_state_path") == str(blocked_path)
-            and recovery.get("blocked_state_sha256") == guarded_sha(blocked_path, value)
-            and recovery.get("preceding_state_path") == str(previous_path)
-            and recovery.get("preceding_state_sha256") == guarded_sha(previous_path, value),
-            "Recovery state binding mismatch")
-    identifier = recovery.get("phase_id")
-    require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", identifier)
-            and identifier not in {".", ".."} and recovery.get("capsule_path"),
-            "Recovery must name the recorded repair phase and capsule")
-    start_path = root / "telemetry" / f"{identifier}-start.json"
-    end_path = root / "telemetry" / f"{identifier}-end.json"
-    start, end = (guarded_load(absolute_file(path, value), value) for path in (start_path, end_path))
-    action = "review-fix"
-    expected = {"schema_version": VERSION, "run_id": value["run_id"], "workflow": value["workflow"],
-                "repo": repo, "phase_id": identifier, "action": action, "phase": "review-fix",
-                "previous_state_path": str(previous_path), "previous_state_sha256": guarded_sha(previous_path, value),
-                "round": previous.get("latest_review_round", 0)}
-    for record, event, agent in ((start, "phase-start", previous.get("current_author_agent_id")),
-                                 (end, "phase-end", recovery.get("new_author_agent_id"))):
-        require(isinstance(record, dict) and record.get("event") == event and record.get("agent_id") == agent
-                and all(record.get(key) == val for key, val in expected.items()),
-                "Recovery phase records differ from immutable observed boundaries")
-    require(end.get("status") == "passed" and end.get("start_sha256") == guarded_sha(start_path, value),
-            "Recovery requires a completed phase with matching start hash")
-    require(timestamp(previous["at"]) <= timestamp(start["at"]) <= timestamp(end["at"])
-            <= datetime.now(timezone.utc), "Recovery phase timestamps invalid")
-    handoff = {"capsule_path": recovery["capsule_path"], "new_agent_id": recovery["new_author_agent_id"]}
-    current = previous.get("current_author_agent_id") or previous.get("original_agent_id")
-    capsule_paths, author = capsule_handoff(contract_path, value, repo, {"capsule_handoff": handoff},
-                                            previous, events[:-1], current, previous["source_fingerprint"])
-    require(author == end.get("agent_id") and final["fingerprint"] == blocked["source_fingerprint"],
-            "Recovery source differs from the blocked repair source")
-    require(blocked.get("review_path") == previous.get("review_path")
-            and blocked.get("review_fingerprint") == previous.get("review_fingerprint"),
-            "Blocked state changed review context")
-    result_capsule_path = absolute_file(recovery.get("result_capsule_path"), value)
-    result_capsule = guarded_load(result_capsule_path, value)
-    bound(value, repo, result_capsule)
-    require(result_capsule.get("written_by") == author
-            and result_capsule.get("source_fingerprint") == final["fingerprint"],
-            "Recovery result capsule does not bind the completed repair source")
-    result_manifest = absolute_file(result_capsule.get("manifest_path"), value)
-    require(state.checked_manifest(result_manifest, loader=lambda path: guarded_load(path, value))["fingerprint"]
-            == final["fingerprint"],
-            "Recovery result capsule manifest differs from repaired source")
-    return [str(path), str(start_path), str(end_path), str(blocked_path), str(previous_path),
-            *capsule_paths, str(result_capsule_path), str(result_manifest)], handoff
+    return repair_module.phase_binding_recovery(contract_path, value, repo, request, events, final, access=phase_binding_recovery_access())
 
 
 def author_identity_recovery(contract_path, value, repo, request, events, final):
-    """Recover author identity from a sealed earlier capsule when lifecycle metadata lagged it."""
-    path = absolute_file(request.get("author_identity_recovery_path"), value)
-    root = guarded_resolve(Path(contract_path).parent, value)
-    require(guarded_resolve(path, value).is_relative_to(root), "Author-identity recovery must be run-local")
-    recovery = guarded_load(path, value)
-    bound(value, repo, recovery)
-    require(recovery.get("kind") == "ship-author-identity-recovery-v1"
-            and recovery.get("reason") == "prior capsule recovery did not advance current_author_agent_id"
-            and isinstance(recovery.get("user_authorization"), str) and recovery["user_authorization"].strip(),
-            "Invalid author-identity recovery declaration")
-    require(events and events[-1][2].get("status") == "needs-fix", "Identity recovery requires needs-fix state")
-    latest_path, latest = events[-1][1], events[-1][2]
-    anchor_path = absolute_file(recovery.get("handoff_state_path"), value)
-    require(guarded_resolve(anchor_path, value).is_relative_to(root), "Identity recovery anchor must be run-local")
-    require(recovery.get("handoff_state_sha256") == guarded_sha(anchor_path, value), "Identity recovery anchor hash mismatch")
-    anchor_matches = [(state_path, event) for _, state_path, event in events if state_path == anchor_path]
-    require(len(anchor_matches) == 1 and anchor_matches[0][1].get("status") == "edited-unverified",
-            "Identity recovery handoff state is not in history")
-    anchor = anchor_matches[0][1]
-    require(recovery.get("latest_state_path") == str(latest_path)
-            and recovery.get("latest_state_sha256") == guarded_sha(latest_path, value), "Identity recovery latest state mismatch")
-    capsule_handoff = anchor.get("capsule_handoff")
-    require(isinstance(capsule_handoff, dict), "Identity recovery anchor has no capsule handoff")
-    capsule_path = absolute_file(capsule_handoff.get("capsule_path"), value)
-    require(str(capsule_path) == recovery.get("capsule_path"), "Identity recovery capsule mismatch")
-    capsule = guarded_load(capsule_path, value)
-    bound(value, repo, capsule)
-    manifest_path = absolute_file(capsule.get("manifest_path"), value)
-    require(capsule.get("written_by") == anchor.get("original_agent_id")
-            and state.checked_manifest(manifest_path, loader=lambda path: guarded_load(path, value))["fingerprint"]
-            == capsule.get("source_fingerprint"),
-            "Identity recovery capsule does not prove its author/source binding")
-    handoff_phase_id = recovery.get("handoff_phase_id")
-    require(isinstance(handoff_phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", handoff_phase_id)
-            and handoff_phase_id not in {".", ".."}, "Invalid identity recovery handoff phase ID")
-    handoff_records = [guarded_load(root / "telemetry" / f"{handoff_phase_id}-{suffix}.json", value)
-                       for suffix in ("start", "end")]
-    handoff_previous_path = absolute_file(handoff_records[0].get("previous_state_path"), value)
-    handoff_previous = next((event for _, event_path, event in events if event_path == handoff_previous_path), None)
-    require(handoff_records[0].get("event") == "phase-start" and handoff_records[1].get("event") == "phase-end"
-            and handoff_records[0].get("agent_id") == capsule.get("written_by")
-            and handoff_records[1].get("agent_id") == capsule_handoff.get("new_agent_id")
-            and handoff_previous is not None and handoff_previous.get("status") == "needs-fix"
-            and capsule.get("source_fingerprint") == handoff_previous.get("source_fingerprint")
-            and handoff_records[0].get("previous_state_sha256") == guarded_sha(handoff_previous_path, value)
-            and handoff_records[1].get("previous_state_path") == str(handoff_previous_path)
-            and handoff_records[1].get("previous_state_sha256") == guarded_sha(handoff_previous_path, value)
-            and handoff_records[1].get("start_sha256") == guarded_sha(root / "telemetry" / f"{handoff_phase_id}-start.json", value)
-            and handoff_records[1].get("status") == "passed", "Identity recovery handoff phase is invalid")
-    author_capsule_path = absolute_file(recovery.get("author_capsule_path"), value)
-    author_capsule = guarded_load(author_capsule_path, value)
-    bound(value, repo, author_capsule)
-    author_manifest = absolute_file(author_capsule.get("manifest_path"), value)
-    require(author_capsule.get("written_by") == capsule_handoff.get("new_agent_id")
-            and author_capsule.get("source_fingerprint") == anchor.get("source_fingerprint")
-            and state.checked_manifest(author_manifest, loader=lambda path: guarded_load(path, value))["fingerprint"]
-            == anchor.get("source_fingerprint"),
-            "Identity recovery author capsule is invalid")
-    result_capsule_path = absolute_file(recovery.get("result_capsule_path"), value)
-    result_capsule = guarded_load(result_capsule_path, value)
-    bound(value, repo, result_capsule)
-    result_manifest = absolute_file(result_capsule.get("manifest_path"), value)
-    require(result_capsule.get("written_by") == author_capsule.get("written_by")
-            and result_capsule.get("source_fingerprint") == final["fingerprint"]
-            and state.checked_manifest(result_manifest, loader=lambda path: guarded_load(path, value))["fingerprint"]
-            == final["fingerprint"],
-            "Identity recovery result capsule does not bind the repaired source")
-    phase_id = recovery.get("phase_id")
-    require(isinstance(phase_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", phase_id)
-            and phase_id not in {".", ".."}, "Invalid identity recovery phase ID")
-    phase_records = [guarded_load(root / "telemetry" / f"{phase_id}-{suffix}.json", value)
-                     for suffix in ("start", "end")]
-    require(all(record.get("phase_id") == phase_id and record.get("agent_id") == author_capsule.get("written_by")
-                and record.get("previous_state_path") == str(latest_path)
-                and record.get("previous_state_sha256") == guarded_sha(latest_path, value)
-                and record.get("action") == "review-fix" and record.get("round") == latest.get("latest_review_round")
-                for record in phase_records), "Identity recovery does not match the current repair phase")
-    require(phase_records[0].get("event") == "phase-start" and phase_records[1].get("event") == "phase-end"
-            and phase_records[1].get("start_sha256") == guarded_sha(root / "telemetry" / f"{phase_id}-start.json", value)
-            and phase_records[1].get("status") == "passed", "Identity recovery repair phase is not complete")
-    require(request.get("repair_phase_id") == phase_id,
-            "Identity recovery must be tied to the edited-unverified repair phase")
-    require(recovery.get("current_author_agent_id") == author_capsule.get("written_by")
-            and recovery.get("current_author_agent_id") != latest.get("current_author_agent_id"),
-            "Identity recovery author does not differ from stale metadata")
-    return str(path), recovery["current_author_agent_id"], [str(path), str(anchor_path), str(capsule_path),
-                                                             str(manifest_path),
-                                                             str(root / "telemetry" / f"{handoff_phase_id}-start.json"),
-                                                             str(root / "telemetry" / f"{handoff_phase_id}-end.json"),
-                                                             str(author_capsule_path), str(author_manifest), str(result_capsule_path),
-                                                             str(result_manifest), *(str(root / "telemetry" / name)
-                                                             for name in guarded_names(root / "telemetry", value)
-                                                             if name.startswith(phase_id) and name.endswith(".json"))]
+    return repair_module.author_identity_recovery(contract_path, value, repo, request, events, final, access=author_identity_recovery_access())
 
 
 def review_decision_access():
@@ -2271,28 +1830,7 @@ def require_run_local(value, root, paths):
 
 
 def slice_matrix(value, repo, item, path, final):
-    record = guarded_load(absolute_file(path, value), value)
-    bound(value, repo, record)
-    entries = record.get("rows")
-    require(isinstance(entries, list), "Missing slice matrix rows")
-    wanted = {(c["criterion_id"], c["part"]) for c in item["contributions"]}
-    seen = {(e.get("criterion_id"), e.get("part")) for e in entries}
-    require(len(seen) == len(entries) and wanted <= seen, "Slice matrix must cover every slice contribution once")
-    sealed = [path]
-    for entry in entries:
-        require(entry.get("status") in {"verified", "unverified"}, "Invalid slice matrix status")
-        for field in ("assertion", "reason"):
-            state.text(entry.get(field), "slice matrix " + field)
-        require(isinstance(entry.get("evidence_paths"), list), "Missing slice matrix evidence list")
-        if entry["status"] == "verified":
-            require(entry["evidence_paths"], "Verified slice row lacks proof")
-        for evidence_path in entry["evidence_paths"]:
-            evidence_status = guarded_load(absolute_file(evidence_path, value), value).get("status")
-            if entry["status"] == "verified":
-                evidence_status = "passed"
-            require(evidence_status in {"passed", "failed", "unverified"}, "Invalid evidence status")
-            sealed += proof(value, repo, evidence_path, final, entry["criterion_id"], expected_status=evidence_status)
-    return sealed
+    return matrix_validation.slice_matrix(value, repo, item, path, final, absolute_file=absolute_file, bound=bound, guarded_load=guarded_load, proof=proof, require=require, state=state)
 
 
 def integration_resume(value, repo, run, authorization, start, events, slice_id):
@@ -2602,93 +2140,33 @@ def repo_recovery_reservation_status(contract_path, value, reservation):
 
 
 def review_budget_status(contract_path, repo, slice_id=None):
-    """Read-only pre-dispatch budget check bound to the repo's latest immutable state."""
-    contract_file = absolute_file(contract_path)
-    value = contract(contract_file)
-    require(repo in value["repos"], "Unknown review-budget repo")
-    check_related_budgets(value, repo, contract_file)
-    directory = contract_file.parent / repo
-    if slice_id is not None:
-        schedules = value.get("slice_schedules", {})
-        require(repo in schedules, "Repository has no slice schedule")
-        plan = slice_schedule(contract_file, repo, schedules[repo]["path"])
-        require(any(slice_id in group for group in plan["groups"]), "Unknown slice")
-        directory = directory / "slices" / slice_id
-    events = history(directory, value)
-    require(events, "No lifecycle history")
-    inherited = {}
-    for _, path, event in events:
-        bound(value, repo, event)
-        if slice_id is not None:
-            require(event.get("slice_id") == slice_id and event.get("schedule_sha256") == plan["schedule_sha256"],
-                    "Slice history belongs to a different slice or schedule")
-        check_event_seals(value, repo, event, inherited)
-        inherited = event.get("artifact_hashes", {})
-    lineage = GateFixLineage(value, repo) if slice_id is None else None
-    limit, grants = (review_budget(events, contract_file, value, repo, gate_lineage=lineage) if slice_id is None
-                     else (events[-1][2].get("review_fix_limit", SLICE_REVIEW_FIX_BUDGET), []))
-    latest_path, latest = events[-1][1:]
-    scope = (sorted(set(latest.get("scope", [])) | set(latest.get("source_scope", [])))
-             if slice_id is None else latest.get("touched", []))
-    current = state.capture(value["repo_paths"][repo], scope, latest.get("excludes", []),
-                            repo_read_excludes(value, repo), policies=read_policy(value))
-    recorded = manifest(value, repo, latest["source_manifest"])
-    changed = sorted(source_names(value, repo).changed(recorded, current, missing=state.MISSING))
-    source_matches = not changed and recorded["head"] == current["head"]
-    context = latest
-    if latest.get("status") == "capped" and len(events) >= 2:
-        context = prior_lifecycle_event(events)[2]
-    elif (latest.get("status") == "blocked" and len(events) >= 2
-          and events[-2][2].get("status") == "needs-fix"
-          and latest.get("review_path") == events[-2][2].get("review_path")):
-        context = events[-2][2]
-    findings = []
-    review_path = context.get("review_path")
-    recovery = pending_slice_recovery(events) if slice_id is None else None
-    if review_path and (context.get("status") == "needs-fix" or recovery):
-        findings = guarded_load(absolute_file(review_path, value), value)["findings"]
-    active_ids = set(context.get("deferred_finding_ids", []))
-    actionable = [item for item in findings if item["id"] not in active_ids]
-    used = latest.get("review_fix_count", 0)
-    historical_used = historical_budget_used(grants)
-    result = {"run_id": value["run_id"], "repo": repo, "state_path": str(latest_path),
-            "state_sha256": guarded_sha(latest_path, value), "latest_status": latest["status"],
-            "limit": limit, "used_passes": used, "remaining_passes": max(0, limit - used),
-            "exhausted": used >= limit, "open_finding_ids": sorted(item["id"] for item in findings),
-            "open_findings": findings,
-            "repair_finding_ids": sorted(item["id"] for item in actionable),
-            "deferred_finding_ids": sorted(active_ids),
-            "findings_by_severity": {severity: sum(item.get("severity") == severity for item in findings)
-                                     for severity in ("Critical", "Warning", "Suggestion")},
-            "source_matches_state": source_matches, "changed_source_paths": changed,
-            "grants": grants, "status": "valid"}
-    if slice_id is None:
-        reservation = pending_repo_recovery(contract_file, value, repo, events)
-        if reservation:
-            result.update(repo_recovery_reservation_status(contract_file, value, reservation))
-            result["remaining_passes"] = max(0, result["remaining_passes"] - 1)
-            result["exhausted"] = result["remaining_passes"] == 0
-    if slice_id is not None:
-        result["slice_id"] = slice_id
-    elif latest["status"] == "needs-fix" and not source_matches and repo in value.get("slice_schedules", {}):
-        result["next_step"] = (
-            "HEAD changed since the repo review. Reconcile HEAD before recovery."
-            if recorded["head"] != current["head"] else
-            "For authorized and reaccepted slice repairs, run slice-gate and submit slice_repair_recovery_path "
-            "via transition. Follow the repo review fix recovery procedure in PROTOCOL.md."
-            + (" A user-approved budget grant bound to the recovery is required." if used >= limit else ""))
-    if lineage is not None:
-        result["gate_fix_budget"] = lineage.summary(latest.get("gate_fix_count", 0))
-    continuity = budget_continuity(value, repo, contract_file, slice_id)
-    if continuity:
-        result.update({"historical_used_passes": continuity["used_passes"],
-                       "historical_effective_limit": continuity["effective_limit"],
-                       "cumulative_used_passes": continuity["used_passes"] + used,
-                       "continuity": continuity})
-    if historical_used:
-        result.update({"historical_used_passes": historical_used,
-                       "cumulative_used_passes": historical_used + used})
-    return result
+    access = review_budget_status_module.ReviewBudgetStatusAccess(
+        GateFixLineage=GateFixLineage,
+        SLICE_REVIEW_FIX_BUDGET=SLICE_REVIEW_FIX_BUDGET,
+        absolute_file=absolute_file,
+        bound=bound,
+        budget_continuity=budget_continuity,
+        check_event_seals=check_event_seals,
+        check_related_budgets=check_related_budgets,
+        contract=contract,
+        guarded_load=guarded_load,
+        guarded_sha=guarded_sha,
+        historical_budget_used=historical_budget_used,
+        history=history,
+        manifest=manifest,
+        pending_repo_recovery=pending_repo_recovery,
+        pending_slice_recovery=pending_slice_recovery,
+        prior_lifecycle_event=prior_lifecycle_event,
+        read_policy=read_policy,
+        repo_read_excludes=repo_read_excludes,
+        repo_recovery_reservation_status=repo_recovery_reservation_status,
+        require=require,
+        review_budget=review_budget,
+        slice_schedule=slice_schedule,
+        source_names=source_names,
+        state=state
+    )
+    return review_budget_status_module.review_budget_status(contract_path, repo, slice_id, access=access)
 
 
 def repo_partial_recovery(contract_path, value, repo, events, phase_id, retry_id, capsule_path=None, *, historical=False):
@@ -2813,313 +2291,103 @@ def complete(contract_path, out):
     return completion.complete(contract_path, out, access=access)
 
 
+def slice_only_review_base_access():
+    return review_packet_module.SliceOnlyReviewBaseAccess(
+        VERSION=VERSION,
+        absolute_file=absolute_file,
+        audit_slice_history=audit_slice_history,
+        budget_continuity=budget_continuity,
+        declared_read_policy=declared_read_policy,
+        event_manifest=event_manifest,
+        guard_path=guard_path,
+        guarded_history=guarded_history,
+        guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve,
+        guarded_sha=guarded_sha,
+        in_scope=in_scope,
+        manifest=manifest,
+        read_policy=read_policy,
+        require=require,
+        source_names=source_names,
+        state=state,
+        timestamp=timestamp,
+        with_read_policy=with_read_policy,
+    )
+
+
+def successor_review_base_access():
+    return review_packet_module.SuccessorReviewBaseAccess(
+        absolute_file=absolute_file,
+        event_manifest=event_manifest,
+        guard_path=guard_path,
+        guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve,
+        history=history,
+        manifest=manifest,
+        predecessor_review_audit=predecessor_review_audit,
+        read_policy=read_policy,
+        require=require,
+        slice_only_review_base=slice_only_review_base,
+        source_names=source_names,
+        state=state,
+        with_read_policy=with_read_policy,
+    )
+
+
+def packet_access():
+    return review_packet_module.PacketAccess(
+        VERSION=VERSION,
+        absolute_file=absolute_file,
+        contract=contract,
+        criteria_for=criteria_for,
+        guard_path=guard_path,
+        guarded_load=guarded_load,
+        history=history,
+        manifest=manifest,
+        pending_slice_recovery=pending_slice_recovery,
+        read_policy=read_policy,
+        repo_read_excludes=repo_read_excludes,
+        require=require,
+        require_unreserved=require_unreserved,
+        scope_input=scope_input,
+        seal_files=seal_files,
+        source_names=source_names,
+        state=state,
+        successor_review_base=successor_review_base,
+    )
+
+
+def successor_review_packet_access():
+    return review_packet_module.SuccessorReviewPacketAccess(
+        absolute_file=absolute_file,
+        bound=bound,
+        check_seals=check_seals,
+        guarded_load=guarded_load,
+        guarded_sha=guarded_sha,
+        manifest=manifest,
+        repo_read_excludes=repo_read_excludes,
+        require=require,
+        run_local_evidence_path=run_local_evidence_path,
+        state=state,
+    )
+
+
+
+
 def slice_only_review_base(value, repo, contract_path, scope, baseline_dir, *, startup=None, slice_id=None):
-    """Bind a review base to audited slices that predate repository lifecycle state."""
-    declaration = value["original_review_base"]
-    entries = [item for item in value.get("budget_continuity", [])
-               if item.get("repo") == repo and item.get("slice_id") is not None]
-    require(entries, "Slice-only review base needs predecessor slices")
-    if len(entries) > 1:
-        require("inherited_read_policy" in value,
-                "Slice-only review with multiple sources needs a complete inherited read policy")
-    names = source_names(value, repo)
-    combined_policy = read_policy(value)
-    supplied = {(root, path) for root, paths in combined_policy for path in paths}
-    first_events, direct_states, direct_heads, slice_bases, seals = [], {}, {}, {}, []
-    for item in entries:
-        effective = with_read_policy(value, combined_policy)
-        budget_continuity(effective, repo, contract_path, item["slice_id"])
-        current = item
-        visited = set()
-        direct = True
-        inherited = combined_policy
-        later_base = None
-        while current:
-            source_policy = {"_read_policy": inherited}
-            source = absolute_file(current.get("source_contract_path"), source_policy)
-            source_id = state.relative_path(current.get("source_slice_id"))
-            key = (guarded_resolve(source, source_policy), source_id)
-            require(key not in visited, "Slice-only review base history cycle")
-            visited.add(key)
-            predecessor = with_read_policy(guarded_load(source, source_policy), inherited)
-            if "inherited_read_policy" in value:
-                required = {(root, path) for root, paths in declared_read_policy(predecessor) for path in paths}
-                require(required <= supplied, "Inherited read policy omits a predecessor exclusion")
-            inherited = read_policy(predecessor)
-            combined_policy = read_policy(with_read_policy(value, (*combined_policy, *inherited)))
-            predecessor = with_read_policy(predecessor, combined_policy)
-            inherited = read_policy(predecessor)
-            names = source_names(with_read_policy(value, combined_policy), repo)
-            require(not guarded_history(source.parent / repo, predecessor),
-                    "Slice-only review base requires a predecessor without repo state")
-            audit = audit_slice_history(source, repo, source_id, inherited_policy=inherited, strict=True)
-            expected_history = current.get("source_history_sha256")
-            require(audit["state_sha256"] == current.get("source_state_sha256")
-                    and (audit["history_sha256"] == expected_history or (not direct and expected_history is None)),
-                    f"Slice-only history changed: {source_id}")
-            events = guarded_history(source.parent / repo / "slices" / source_id, predecessor)
-            first, latest = events[0][2], events[-1][2]
-            schedule_ref = predecessor.get("slice_schedules", {}).get(repo)
-            require(isinstance(schedule_ref, dict), f"Slice-only predecessor lacks a schedule: {source_id}")
-            schedule_path = absolute_file(schedule_ref.get("path"), predecessor)
-            require(guarded_sha(schedule_path, predecessor) == schedule_ref.get("sha256"),
-                    f"Slice-only predecessor schedule changed: {source_id}")
-            schedule = guarded_load(schedule_path, predecessor)
-            require(isinstance(schedule, dict) and schedule.get("schema_version") == VERSION
-                    and schedule.get("approved") is True
-                    and schedule.get("run_id") == predecessor.get("run_id") and schedule.get("repo") == repo,
-                    f"Slice-only predecessor schedule is not approved: {source_id}")
-            state.text(schedule.get("approved_by"), "slice-only predecessor schedule approver")
-            timestamp(schedule.get("approved_at"))
-            items = [entry for entry in schedule.get("slices", []) if entry.get("id") == source_id]
-            require(len(items) == 1 and isinstance(items[0].get("write_scope"), list),
-                    f"Slice-only predecessor has no unique scope: {source_id}")
-            previous_touched = set()
-            for _, _, event in events:
-                event_paths = event.get("touched")
-                require(isinstance(event_paths, list) and all(isinstance(path, str) for path in event_paths),
-                        f"Slice-only predecessor has invalid touched paths: {source_id}")
-                event_touched = names.keys(event_paths)
-                require(event.get("schedule_sha256") == schedule_ref["sha256"]
-                        and event.get("base_manifest") == first.get("base_manifest")
-                        and previous_touched <= event_touched
-                        and all(in_scope(path, items[0]["write_scope"], names) for path in event_paths),
-                        f"Slice-only predecessor scope or base changed: {source_id}")
-                previous_touched = event_touched
-            first_events.append((timestamp(first["at"]), source, first, predecessor))
-            current_manifest = event_manifest(predecessor, repo, latest)
-            first_base = manifest(predecessor, repo, first["base_manifest"])
-            require(current_manifest["head"] == first_base["head"],
-                    f"Slice-only predecessor HEAD changed during work: {source_id}")
-            for _, _, event in events:
-                for field in ("base_manifest", "source_manifest"):
-                    artifact = absolute_file(event.get(field), predecessor)
-                    require(event.get("artifact_hashes", {}).get(str(artifact)) == guarded_sha(artifact, predecessor),
-                            f"Slice-only {field} lacks a valid history seal: {source_id}")
-                require(manifest(predecessor, repo, event["base_manifest"])["head"] == first_base["head"]
-                        and event_manifest(predecessor, repo, event)["head"] == first_base["head"],
-                        f"Slice-only predecessor HEAD changed during work: {source_id}")
-            current_files = names.files(current_manifest["files"])
-            touched = names.keys(latest.get("touched", []))
-            require(touched <= current_files.keys(), f"Slice-only source lacks touched files: {source_id}")
-            if later_base is not None:
-                later_files = names.files(later_base["files"])
-                require(later_base["head"] == current_manifest["head"],
-                        f"Slice-only predecessor HEAD differs at handoff: {source_id}")
-                require(all(path in later_files and later_files[path] == current_files[path] for path in touched),
-                        f"Slice-only predecessor source differs at handoff: {source_id}")
-            anchor = next((event for _, _, event in reversed(events)
-                           if event.get("status") in {"implemented", "edited-unverified"}), None)
-            require(anchor is not None, f"Slice-only history lacks an implementation anchor: {source_id}")
-            anchor_files = names.files(event_manifest(predecessor, repo, anchor)["files"])
-            require(all(current_files[path] == anchor_files.get(path, state.MISSING) for path in touched),
-                    f"Slice-only predecessor has unrecorded changes: {source_id}")
-            if direct:
-                direct_states[item["slice_id"]] = {path: current_files[path] for path in touched}
-                direct_heads[item["slice_id"]] = current_manifest["head"]
-                direct = False
-            else:
-                require(touched <= direct_states[item["slice_id"]].keys(),
-                        f"Slice-only successor omits predecessor paths: {source_id}")
-            seals.extend((str(source), audit["state_path"], str(schedule_path), first["base_manifest"],
-                          latest["source_manifest"]))
-            prior = [entry for entry in predecessor.get("budget_continuity", [])
-                     if entry.get("repo") == repo and entry.get("slice_id") == source_id]
-            require(len(prior) <= 1, "Duplicate slice-only predecessor continuity")
-            later_base = first_base
-            if not prior:
-                slice_bases[item["slice_id"]] = later_base
-            current = prior[0] if prior else None
-    value = with_read_policy(value, combined_policy)
-    names = source_names(value, repo)
-    direct_states = {identifier: names.files(files) for identifier, files in direct_states.items()}
-    _, first_source, first, first_value = min(first_events, key=lambda entry: entry[0])
-    first_value = with_read_policy(first_value, combined_policy)
-    initial_path = absolute_file(first.get("base_manifest"), first_value)
-    require(guarded_resolve(initial_path, first_value) == guarded_resolve(declaration.get("initial_manifest"), value),
-            "Slice-only review base differs from earliest slice base")
-    initial = manifest(first_value, repo, initial_path)
-    initial_files = names.files(initial["files"])
-    expected = {}
-    owners = {}
-    for identifier, paths in direct_states.items():
-        require(slice_bases[identifier]["head"] == initial["head"],
-                f"Slice-only bases use different HEAD revisions: {identifier}")
-        require(direct_heads[identifier] == initial["head"],
-                f"Slice-only predecessor HEAD changed: {identifier}")
-        slice_files = names.files(slice_bases[identifier]["files"])
-        for path, file_state in paths.items():
-            require(path not in owners, f"Slice-only path has multiple owners: {path}")
-            require(path in initial_files, f"Slice-only base lacks path: {path}")
-            require(path in slice_files and slice_files[path] == initial_files[path],
-                    f"Slice-only bases disagree for path: {path}")
-            owners[path] = identifier
-            expected[path] = file_state
-    changed = {path for path, file_state in expected.items() if initial_files[path] != file_state}
-    if scope is not None:
-        scope_keys = names.keys(scope)
-        required = changed if slice_id is None else {path for path in changed if owners[path] == slice_id}
-        require(required <= scope_keys, "Review omits predecessor changes: " + ", ".join(sorted(required - scope_keys)))
-        require(scope_keys <= initial_files.keys(), "Slice-only base lacks full review scope")
-    else:
-        scope_keys = changed
-    baseline = guarded_resolve(baseline_dir, value)
-    require(baseline == guarded_resolve(declaration.get("first_touch_baseline"), value)
-            and baseline.is_relative_to(guarded_resolve(first_source.parent, first_value)),
-            "Slice-only baseline must belong to the earliest predecessor")
-    for path in sorted(scope_keys):
-        record = state.baseline_record(Path(value["repo_paths"][repo]), baseline, path,
-                                       guard=lambda name: guard_path(name, value))
-        require(record is not None and record.get("state") == initial_files[path]
-                and state.file_state(state.safe_path(baseline, record["path"],
-                                                    guard=lambda name: guard_path(name, value))) == record["state"],
-                f"Slice-only first-touch record differs: {path}")
-    if startup is not None:
-        require(startup["head"] == initial["head"], "Successor startup HEAD differs from slice history")
-        actual = names.files(startup["files"])
-        for path in scope_keys:
-            require(actual.get(path, state.MISSING) == expected.get(path, initial_files[path]),
-                    f"Successor startup differs from slice history: {path}")
-    return seals, owners, changed
+    return review_packet_module.slice_only_review_base(value, repo, contract_path, scope, baseline_dir, startup=startup, slice_id=slice_id, access=slice_only_review_base_access())
 
 
 def successor_review_base(value, repo, contract_path, scope, baseline_dir, *, startup=None, lineage_cache=None):
-    """Bind a successor's review to the predecessor's audited first-touch base."""
-    declaration = value.get("original_review_base")
-    if declaration is None:
-        return []
-    require(isinstance(declaration, dict), "Invalid original review base")
-    if declaration.get("repo") != repo:
-        return []
-    continuity = [item for item in value.get("budget_continuity", [])
-                  if item.get("repo") == repo and item.get("slice_id") is None]
-    if not continuity:
-        seals, _, _ = slice_only_review_base(value, repo, contract_path, scope, baseline_dir, startup=startup)
-        return seals
-    require(len(continuity) == 1 and "recovery_sources" not in continuity[0],
-            "Original review base needs one audited repository predecessor")
-    item = continuity[0]
-    source = absolute_file(item.get("source_contract_path"), value)
-    audit = predecessor_review_audit(value, repo, source, lineage_cache)
-    require(audit["state_sha256"] == item.get("source_state_sha256")
-            and audit["history_sha256"] == item.get("source_history_sha256"),
-            "Original review base predecessor history changed")
-    predecessor = with_read_policy(guarded_load(source, value), read_policy(value))
-    latest = guarded_load(audit["state_path"], predecessor)
-    initial_path = absolute_file(latest.get("initial_manifest"), predecessor)
-    declared_initial = absolute_file(declaration.get("initial_manifest"), value)
-    require(guarded_resolve(declared_initial, value) == guarded_resolve(initial_path, predecessor),
-            "Original review base initial manifest differs from predecessor")
-    historical_baseline = guarded_resolve(latest.get("baseline_dir"), predecessor)
-    require(guarded_resolve(declaration.get("first_touch_baseline"), value) == historical_baseline
-            and guarded_resolve(baseline_dir, value) == historical_baseline,
-            "Original review base baseline differs from predecessor")
-    initial = manifest(predecessor, repo, initial_path)
-    historical = event_manifest(predecessor, repo, latest)
-    names = source_names(predecessor, repo)
-    historical_scope = names.keys(latest.get("scope", []))
-    historical_changes = names.changed(initial, historical)
-    changed = historical_changes & historical_scope
-    if startup is not None:
-        require(scope is not None, "Successor startup requires a declared scope")
-        scope_keys = names.keys(scope)
-        unowned = (historical_changes - historical_scope) & scope_keys
-        require(not unowned, "Successor scope claims unowned predecessor changes: " + ", ".join(sorted(unowned)))
-        startup_files = names.files(startup["files"])
-        historical_files = names.files(historical["files"])
-        drift = {name for name in scope_keys
-                 if startup_files.get(name, state.MISSING) != historical_files.get(name, state.MISSING)}
-        require(not drift, "Successor startup differs from predecessor on scoped paths: " + ", ".join(sorted(drift)))
-    events = history(source.parent / repo, predecessor)
-    anchor = next((event for _, _, event in reversed(events)
-                   if event.get("status") in {"implemented", "edited-unverified"}), None)
-    require(anchor is not None or not changed, "Predecessor changes lack a recorded implementation")
-    if anchor is not None:
-        anchor_files = names.files(event_manifest(predecessor, repo, anchor)["files"])
-        historical_files = names.files(historical["files"])
-        for name in historical_scope:
-            require(anchor_files.get(name, state.MISSING) == historical_files.get(name, state.MISSING),
-                    f"Predecessor path has unrecorded changes after the last repair: {name}")
-    if scope is not None:
-        missing = changed - names.keys(scope)
-        require(not missing, "Review omits predecessor changes: " + ", ".join(sorted(missing)))
-    initial_files = names.files(initial["files"])
-    for name in sorted(names.keys(scope) if scope is not None else changed):
-        record = state.baseline_record(Path(predecessor["repo_paths"][repo]), historical_baseline, name,
-                                       guard=lambda path: guard_path(path, predecessor))
-        require(record is not None and record.get("state") == initial_files.get(name, state.MISSING)
-                and state.file_state(state.safe_path(historical_baseline, record["path"],
-                                                    guard=lambda path: guard_path(path, predecessor))) == record["state"],
-                f"Original review base first-touch record differs: {name}")
-    return [str(source), audit["state_path"], str(initial_path), latest["source_manifest"]]
+    return review_packet_module.successor_review_base(value, repo, contract_path, scope, baseline_dir, startup=startup, lineage_cache=lineage_cache, access=successor_review_base_access())
 
 
 def packet(contract_path, repo, scope_path, baseline_dir, out):
-    value = contract(contract_path)
-    require_unreserved(value, contract_path, repo)
-    require(repo in value["repos"], "Unknown packet repo")
-    scope = scope_input(Path(scope_path).absolute(), value)
-    successor_review_base(value, repo, contract_path, scope, baseline_dir)
-    directory = Path(out)
-    require(directory.is_absolute() and guard_path(directory, value).resolve().is_relative_to(Path(contract_path).parent.resolve()),
-            "Review packet must remain in run directory")
-    require(not directory.exists(), "Review packet directory already exists")
-    events = history(Path(contract_path).parent / repo, value)
-    previous_state = events[-1][2] if events else {}
-    source_scope = sorted(set(scope) | set(previous_state.get("source_scope", [])))
-    excludes = previous_state.get("excludes", [])
-    read_excludes = repo_read_excludes(value, repo)
-    current = state.capture(value["repo_paths"][repo], source_scope, excludes, read_excludes,
-                            policies=read_policy(value))
-    changes = state.delta(value["repo_paths"][repo], baseline_dir, scope)
-    state.match(current, state.capture(value["repo_paths"][repo], source_scope, excludes, read_excludes,
-                                       policies=read_policy(value)))
-    reviews = [e[2] for e in events if e[2]["status"] in {"needs-fix", "reviewed"}
-               and not e[2].get("budget_grant_applied") and not e[2].get("deferral_applied")
-               and not e[2].get("fix_requirement_amendment_applied")]
-    previous = manifest(value, repo, reviews[-1]["source_manifest"]) if reviews else None
-    changed = sorted(source_names(value, repo).changed(previous, current)
-                     if previous else current["files"])
-    open_findings = (guarded_load(absolute_file(reviews[-1]["review_path"], value), value)["findings"]
-                     if reviews else [])
-    state.write_once(directory / "source.json", current)
-    state.write_once(directory / "delta.json", changes)
-    index = {
-        "schema_version": VERSION, "run_id": value["run_id"], "repo": repo,
-        "source_manifest": str(directory / "source.json"), "delta_path": str(directory / "delta.json"),
-        "scope": scope, "changed_since_review": changed, "criteria": criteria_for(value, repo),
-        "required_passes": value["required_passes"][repo],
-        "prior_reviews": [r["review_path"] for r in reviews],
-        "open_findings": open_findings,
-    }
-    recovery = pending_slice_recovery(events)
-    if recovery:
-        index["slice_repair_recovery_path"] = recovery["slice_repair_recovery_path"]
-        index["applied_path"] = recovery["applied_path"]
-    if value.get("original_review_base", {}).get("repo") == repo:
-        index["artifact_hashes"] = seal_files([contract_path, index["source_manifest"], index["delta_path"]], value)
-    state.write_once(directory / "index.json", index)
+    return review_packet_module.packet(contract_path, repo, scope_path, baseline_dir, out, access=packet_access())
 
 
 def successor_review_packet(value, repo, contract_path, scope, baseline_dir, final, review_result):
-    path = run_local_evidence_path(review_result.get("packet_path"), Path(contract_path).parent, value,
-                                   "Successor review packet")
-    require(guarded_sha(path, value) == review_result.get("packet_sha256"), "Successor review packet hash mismatch")
-    index = guarded_load(path, value)
-    bound(value, repo, index)
-    require(index.get("scope") == scope, "Successor review packet scope differs from review")
-    source_path = absolute_file(index.get("source_manifest"), value)
-    delta_path = absolute_file(index.get("delta_path"), value)
-    require(source_path.parent == path.parent and delta_path.parent == path.parent,
-            "Successor review packet files must share its directory")
-    expected = {str(contract_path), str(source_path), str(delta_path)}
-    seals = index.get("artifact_hashes")
-    require(isinstance(seals, dict) and expected <= seals.keys(), "Successor review packet lacks file seals")
-    check_seals(seals, value)
-    state.match_source(manifest(value, repo, source_path), final, repo_read_excludes(value, repo))
-    require(guarded_load(delta_path, value) == state.delta(value["repo_paths"][repo], baseline_dir, scope),
-            "Successor review packet delta differs from first-touch source")
-    return [str(path), str(source_path), str(delta_path)]
+    return review_packet_module.successor_review_packet(value, repo, contract_path, scope, baseline_dir, final, review_result, access=successor_review_packet_access())
 
 
 def record_evidence(contract_path, repo, request_path, out):

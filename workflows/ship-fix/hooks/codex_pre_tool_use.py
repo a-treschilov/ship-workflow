@@ -5,14 +5,10 @@ import importlib.util
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location("ship_trusted_policy", HERE / "trusted_policy.py")
-policy = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(policy)
-
-
 ADAPTER_SPEC = importlib.util.spec_from_file_location("ship_hook_adapter", HERE / "hook_adapter.py")
 adapter = importlib.util.module_from_spec(ADAPTER_SPEC)
 ADAPTER_SPEC.loader.exec_module(adapter)
+policy = adapter.load_policy()
 normalize = adapter.normalize
 
 

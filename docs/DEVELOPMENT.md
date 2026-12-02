@@ -3,6 +3,9 @@
 This repository is the source for the installed workflow snapshot. Changes here affect every project that
 installs the next tag, so keep behavior, tests, templates and documentation aligned in the same change.
 Follow the [code principles](CODE-PRINCIPLES.md) when designing and reviewing changes.
+Directory-specific development guidance lives in [lifecycle](../workflows/ship-fix/AGENTS.md),
+[tests](../workflows/ship-fix/scripts/tests/AGENTS.md), [analyzer](../skills/ship-analyze/AGENTS.md),
+and [installer](../install/AGENTS.md). These files are for contributors to this source checkout.
 
 ## Local loop
 
@@ -38,18 +41,27 @@ the project-root `ship-view` launcher. Viewer changes should test partial artifa
 semantics and installation/upgrade/uninstall behavior. Run `make test` and verify an installed project.
 The browser's `api.js` and `common.js` provide API requests and shared state. `overview.js`, `analytics.js` and
 `activity.js` render the corresponding views. The server explicitly lists the static files it serves.
+Run Explorer assembles artifact snapshots in `workflows/ship-fix/view/snapshot.py`; the server handles HTTP and
+background analysis. The installer records its ownership metadata in `install/install_marker.py`.
 Run-local analyzer reads are confined by `skills/ship-analyze/run_io.py` using the state helper's guarded file access.
+Legacy orchestrator and subagent transcript activity is parsed in `skills/ship-analyze/legacy_transcript.py`.
+Phase boundary validation and transcript correlation are in `skills/ship-analyze/phase_boundaries.py`.
 Usage capture is split between the host hooks, `ship_usage_capture.py`, `ship_usage_store.py` and the shared
 analyzer. Exercise both installed hosts, log rotation, concurrent publication and read-only report paths when
 changing the usage schema or source selection.
 Path scope matching is in `workflows/ship-fix/lib/scope.py`, outside the trusted helper command directory.
 Guarded artifact access and STORE declaration checks are in `workflows/ship-fix/lib/guarded_artifacts.py` and
 `workflows/ship-fix/lib/store_bindings.py`.
+Descriptor-pinned path and file operations are in `workflows/ship-fix/lib/descriptor_paths.py`.
 The check executors share input snapshots and external input observations through
 `workflows/ship-fix/lib/check_inputs.py`.
 Deliverable selection, snapshots and validation are in `workflows/ship-fix/lib/deliverables.py`.
 Evidence execution and input bindings are checked in `workflows/ship-fix/lib/evidence_bindings.py`.
 Requirement, gate and finding evidence is validated in `workflows/ship-fix/lib/evidence_proofs.py`.
+Repository and slice implementation matrix validation is in `workflows/ship-fix/lib/matrix_validation.py`.
+Review and independent acceptance validation are in `workflows/ship-fix/lib/review_evaluation.py`.
+Repair phase and author handoff validation are in `workflows/ship-fix/lib/repair.py`; review packet and
+successor review-base construction are in `workflows/ship-fix/lib/review_packet.py`.
 Batch evidence publication and per-record failure reporting are in `workflows/ship-fix/lib/evidence_batch.py`.
 Evidence record preparation and artifact bindings are in `workflows/ship-fix/lib/evidence_record.py`.
 Review deferrals and acceptance decisions are validated in `workflows/ship-fix/lib/review_decisions.py`.
@@ -61,10 +73,16 @@ Repository retry inspection is in `workflows/ship-fix/lib/repo_recovery.py`, and
 Slice integration and gates are in `workflows/ship-fix/lib/slice_coordination.py`. Schedule and batch operations
 are in `workflows/ship-fix/lib/slice_scheduling.py`. Shared lifecycle test fixtures are in
 `workflows/ship-fix/scripts/tests/lifecycle_fixtures.py`.
-The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`.
+The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`; capture and artifact validation
+commands are dispatched by `workflows/ship-fix/lib/state_operations.py`.
+Its finding, disposition and evidence record validators are in `workflows/ship-fix/lib/artifact_validation.py`.
+First-touch baseline capture and source comparison are in `workflows/ship-fix/lib/baseline.py`.
 Git index and configuration parsing for guarded capture is in `workflows/ship-fix/lib/git_index.py`.
+Isolated Git metadata and worktree capture is in `workflows/ship-fix/lib/git_capture.py`.
 Contract rule validation is in `workflows/ship-fix/lib/contract_rules.py`. Codex transcript discovery and
-cumulative token accounting are in `skills/ship-analyze/codex_accounting.py`. Retained observations are
+usage attribution are in `skills/ship-analyze/codex_accounting.py`, and cumulative token stream processing is in
+`skills/ship-analyze/codex_stream.py`. Phase-to-thread correlation is in `skills/ship-analyze/codex_correlation.py`.
+Retained observations are
 reconciled in `skills/ship-analyze/usage_merge.py`.
 Contract loading and amendment handling are in `workflows/ship-fix/lib/contract_validation.py` and
 `workflows/ship-fix/lib/amendments.py`. Repository history audits are in `workflows/ship-fix/lib/history_audit.py`.
@@ -83,13 +101,21 @@ Ordered lifecycle event reads are in `workflows/ship-fix/lib/history_reader.py`.
 Pending repository repair reservations are inspected by `workflows/ship-fix/lib/recovery_reservation.py`.
 Retry dependency observations and writer checks are validated by `workflows/ship-fix/lib/recovery_dependencies.py`.
 Repository review-fix budgets and applied grant validation are in `workflows/ship-fix/lib/review_budget.py`.
+Grant requests are validated in `workflows/ship-fix/lib/budget_grants.py`.
+Read-only review-budget inspection is in `workflows/ship-fix/lib/review_budget_status.py`.
 Approved predecessor budget continuity is checked by `workflows/ship-fix/lib/budget_continuity.py`.
 Related-run discovery and replacement lineage reconciliation are in `workflows/ship-fix/lib/related_runs.py`.
 Transition maps and repair budget defaults are in `workflows/ship-fix/lib/lifecycle_rules.py`.
 Repository and slice transition input restrictions are in `workflows/ship-fix/lib/transition_inputs.py`.
 Repository repair transition rules and their evidence collection are in `workflows/ship-fix/lib/repo_edits.py`.
-Repository lifecycle scenarios are in `test_ship_workflow.py`; slice, parallel batch and predecessor
-provenance scenarios are in `test_ship_slices.py`.
+Repository lifecycle scenarios are grouped in `test_ship_workflow.py` and `test_workflow_*.py`.
+Slice scenarios are in `test_slice_*.py`, with parallel batch and predecessor provenance scenarios in
+`test_ship_slices.py`. Shared slice setup and operations are in `slice_fixtures.py`. Codex accounting
+scenarios are in `test_codex_telemetry.py`. Other telemetry scenarios use `telemetry_fixtures.py` and are
+grouped in `test_ship_telemetry.py` and `test_telemetry_*.py`. State helper scenarios are grouped in `test_state_*.py` and
+`test_ship_state.py`, with shared setup in `state_fixtures.py`.
+Shared lifecycle imports are in `lifecycle_context.py`; replacement and partial-repair scenario setup lives in
+`replacement_fixtures.py` and `partial_repair_fixtures.py`.
 
 | Change | Files to update |
 | --- | --- |

@@ -15,6 +15,12 @@ class HistoryReader:
         self.guarded_names = guarded_names
 
     def guarded_history(self, directory, value, *, pinned=False):
+        return self._guarded_events(directory, value, pinned=pinned, include_hash=False)
+
+    def snapshot(self, directory, value):
+        return self._guarded_events(directory, value, pinned=True, include_hash=True)
+
+    def _guarded_events(self, directory, value, *, pinned, include_hash):
         directory = Path(directory).absolute()
         events = []
         names = (self.guarded_names(directory, value, pinned=True) if pinned
@@ -30,35 +36,18 @@ class HistoryReader:
                 elif not policies:
                     guarded = guarded.resolve()
                 with self.state.capture_open(guarded) as handle:
-                    record = json.load(handle)
+                    data = handle.read()
+                record = json.loads(data)
                 self.state.require(isinstance(record, dict), "Malformed lifecycle event")
-                events.append((int(match[1]), path, record))
+                event = (int(match[1]), path, record)
+                if include_hash:
+                    event += (hashlib.sha256(data).hexdigest(),)
+                events.append(event)
         events.sort()
         self.state.require(
             [event[0] for event in events] == list(range(1, len(events) + 1)),
             "Broken lifecycle event sequence",
         )
-        return events
-
-    def snapshot(self, directory, value):
-        directory = Path(directory).absolute()
-        events = []
-        for name in self.guarded_names(directory, value, pinned=True):
-            match = re.fullmatch(r"state-(\d+)\.json", name)
-            if not match:
-                continue
-            path = directory / name
-            policies = self.artifacts.read_policy(value)
-            guarded = self.state.guard_excluded_paths(path, policies, pinned=True)
-            self.state.require(guarded == path, "Lifecycle history cannot contain symlinks")
-            with self.state.capture_open(path) as handle:
-                data = handle.read()
-            record = json.loads(data)
-            self.state.require(isinstance(record, dict), "Malformed lifecycle event")
-            events.append((int(match[1]), path, record, hashlib.sha256(data).hexdigest()))
-        events.sort()
-        self.state.require([event[0] for event in events] == list(range(1, len(events) + 1)),
-                           "Broken lifecycle event sequence")
         return events
 
     def history(self, directory, value=None):

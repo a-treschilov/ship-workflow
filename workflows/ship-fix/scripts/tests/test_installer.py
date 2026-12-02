@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -102,6 +103,16 @@ class InstallerTests(unittest.TestCase):
                                         cwd=self.project, capture_output=True, text=True)
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_installed_analyzer_and_view_load_internal_modules(self):
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        analyzer = self.project / '.agents/skills/ship-analyze/analyze.py'
+        viewer = self.project / '.agents/workflows/ship-fix/scripts/ship_view.py'
+        for script in (analyzer, viewer):
+            result = subprocess.run(['python3', '-I', '-B', str(script), '--help'], cwd=self.project,
+                                    capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+
     def test_installed_helpers_execute_from_canonical_and_host_paths(self):
         result = self.install()
         self.assertEqual(0, result.returncode, result.stderr)
@@ -168,6 +179,10 @@ class InstallerTests(unittest.TestCase):
     def test_installs_portable_roles_and_resolvable_links(self):
         result = self.install()
         self.assertEqual(0, result.returncode, result.stderr)
+        for path in ('.agents/workflows/ship-fix/AGENTS.md',
+                     '.agents/workflows/ship-fix/scripts/tests/AGENTS.md',
+                     '.agents/skills/ship-analyze/AGENTS.md'):
+            self.assertFalse((self.project / path).exists())
         self.assertEqual(
             ["implementer.md", "plan-checker.md", "reviewer.md", "slicer.md"],
             sorted(path.name for path in (self.project / ".agents/roles").glob("*.md")),
@@ -213,6 +228,31 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(original_helper, helper.read_bytes())
         self.assertEqual(original_marker, marker.read_bytes())
         self.assertEqual("invalid: project configuration\n", config.read_text())
+
+    def test_failed_restore_continues_and_retains_backup(self):
+        self.assertEqual(0, self.install().returncode)
+        marker = self.project / ".agents/.ship-version"
+        original_marker = marker.read_bytes()
+        (self.project / ".agents/agent-models.yaml").write_text("invalid: project configuration\n")
+        bin_dir = Path(self.temp.name) / "bin"
+        bin_dir.mkdir()
+        cp = bin_dir / "cp"
+        real_cp = shutil.which("cp")
+        cp.write_text("#!/bin/sh\ncase \"$*\" in\n"
+                      "  *'/files/.agents/workflows/ship-fix '*) exit 7 ;;\n"
+                      "esac\nexec " + shlex.quote(real_cp) + " \"$@\"\n")
+        cp.chmod(0o755)
+        env = os.environ.copy()
+        env["SHIP_SRC"] = str(PACKAGE)
+        env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+        result = subprocess.run([str(INSTALLER), "HEAD", "--dev", "--host", "both"], cwd=self.project,
+                                env=env, capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Failed to restore managed path", result.stderr)
+        backup = result.stderr.split("backup retained at ")[-1].splitlines()[0].rstrip('.')
+        self.assertTrue((Path(backup) / ".agents/workflows/ship-fix/PROTOCOL.md").is_file())
+        self.assertEqual(original_marker, marker.read_bytes())
+        shutil.rmtree(Path(backup).parent)
 
     def test_existing_settings_are_merged_idempotently(self):
         path = self.project / ".claude/settings.json"
@@ -443,6 +483,30 @@ class InstallerTests(unittest.TestCase):
         expected = subprocess.run(["git", "-C", str(PACKAGE), "show", "HEAD:skills/ship/SKILL.md"],
                                   check=True, capture_output=True).stdout
         self.assertEqual(expected, (self.project / ".agents/skills/ship/SKILL.md").read_bytes())
+
+    def test_source_instructions_excluded_from_pinned_and_remote_installs(self):
+        source = Path(self.temp.name) / 'source'
+        shutil.copytree(PACKAGE, source, ignore=shutil.ignore_patterns('.git', '__pycache__', '.ruff_cache'))
+        subprocess.run(['git', 'init', '-q', str(source)], check=True)
+        subprocess.run(['git', '-C', str(source), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(source), '-c', 'core.hooksPath=/dev/null',
+                        '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        'commit', '-qm', 'Fixture snapshot'], check=True)
+        for kind in ('local', 'remote'):
+            project = Path(self.temp.name) / kind
+            (project / '.agents').mkdir(parents=True)
+            env = os.environ.copy()
+            env.pop('SHIP_SRC', None)
+            env.pop('SHIP_REMOTE', None)
+            env['SHIP_SRC' if kind == 'local' else 'SHIP_REMOTE'] = str(source)
+            result = subprocess.run([str(INSTALLER), 'HEAD', '--host', 'both'], cwd=project, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            for path in ('.agents/workflows/ship-fix/AGENTS.md',
+                         '.agents/workflows/ship-fix/scripts/tests/AGENTS.md',
+                         '.agents/skills/ship-analyze/AGENTS.md'):
+                self.assertFalse((project / path).exists())
+            self.assertTrue((project / '.agents/workflows/ship-fix/PROTOCOL.md').is_file())
 
     def test_remote_install_accepts_commit_ref(self):
         revision = subprocess.run(["git", "-C", str(PACKAGE), "rev-parse", "HEAD"], check=True,

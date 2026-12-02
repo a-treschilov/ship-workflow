@@ -131,19 +131,46 @@ fi
 if [[ "$host" == codex || "$host" == both || "$switching" -eq 1 ]]; then
   managed+=(.codex/hooks.json .codex/agents .codex/scripts .codex/hooks)
 fi
+backup_managed_files() {
+  local item
+  for item in "${managed[@]}"; do
+    if [[ -e "$project_root/$item" || -L "$project_root/$item" ]]; then
+      mkdir -p "$(dirname "$txn/files/$item")"
+      cp -pR "$project_root/$item" "$txn/files/$item"
+    fi
+  done
+}
+
+restore_managed_files() {
+  local item
+  for item in "${managed[@]}"; do
+    if ! rm -rf "$project_root/$item"; then
+      echo "Failed to remove managed path: $project_root/$item" >&2
+      restore_failed=1
+      continue
+    fi
+    if [[ -e "$txn/files/$item" || -L "$txn/files/$item" ]]; then
+      if ! mkdir -p "$(dirname "$project_root/$item")" ||
+         ! cp -pR "$txn/files/$item" "$project_root/$item"; then
+        echo "Failed to restore managed path: $project_root/$item" >&2
+        restore_failed=1
+      fi
+    fi
+  done
+}
+
 cleanup() {
   rc=$?
+  restore_failed=0
   if [[ -n "$txn" && "$txn_ready" -eq 1 && "$installed" -eq 0 ]]; then
-    for item in "${managed[@]}"; do
-      rm -rf "$project_root/$item"
-      if [[ -e "$txn/files/$item" || -L "$txn/files/$item" ]]; then
-        mkdir -p "$(dirname "$project_root/$item")"
-        cp -pR "$txn/files/$item" "$project_root/$item"
-      fi
-    done
-    echo 'Installation failed; previous managed files restored.' >&2
+    restore_managed_files
+    if [[ "$restore_failed" -eq 1 ]]; then
+      echo "Installation failed; backup retained at $txn/files." >&2
+    else
+      echo 'Installation failed; previous managed files restored.' >&2
+    fi
   fi
-  if [[ -n "$txn" ]]; then rm -rf "$txn"; fi
+  if [[ -n "$txn" && "$restore_failed" -eq 0 ]]; then rm -rf "$txn"; fi
   if [[ -n "$tmpdir" ]]; then rm -rf "$tmpdir"; fi
   return "$rc"
 }
@@ -230,12 +257,7 @@ fi
 if [[ "$launcher_owned" -eq 1 || -f "$src/workflows/ship-fix/view/ship-view" ]]; then managed+=(ship-view); fi
 
 txn="$(mktemp -d)"
-for item in "${managed[@]}"; do
-  if [[ -e "$project_root/$item" || -L "$project_root/$item" ]]; then
-    mkdir -p "$(dirname "$txn/files/$item")"
-    cp -pR "$project_root/$item" "$txn/files/$item"
-  fi
-done
+backup_managed_files
 txn_ready=1
 if [[ ( "$old_host" == claude || "$old_host" == both ) && -f "$project_root/.claude/settings.json" ]] &&
    ! grep -q '"WorktreeCreate"' "$src/install/templates/claude-settings.json"; then
@@ -258,6 +280,8 @@ fi
 copy() { mkdir -p "$(dirname "$2")"; rm -rf "$2"; cp -R "$1" "$2"; }
 
 copy "$src/workflows/ship-fix" "$project_root/.agents/workflows/ship-fix"
+rm -f "$project_root/.agents/workflows/ship-fix/AGENTS.md" \
+  "$project_root/.agents/workflows/ship-fix/scripts/tests/AGENTS.md"
 if [[ -f "$src/workflows/ship-fix/view/ship-view" ]]; then
   cp "$src/workflows/ship-fix/view/ship-view" "$project_root/ship-view"
   chmod +x "$project_root/ship-view"
@@ -270,6 +294,7 @@ for skill in ship fix ship-analyze; do
   rm -rf "$project_root/.agents/skills/$skill"
   cp -R "$src/skills/$skill" "$project_root/.agents/skills/$skill"
 done
+rm -f "$project_root/.agents/skills/ship-analyze/AGENTS.md"
 mkdir -p "$project_root/.agents/roles" "$project_root/.agents/platforms/claude" "$project_root/.agents/platforms/codex"
 cp "$src"/roles/*.md "$project_root/.agents/roles/"
 cp "$src/platforms/claude/roles.json" "$project_root/.agents/platforms/claude/roles.json"
@@ -342,49 +367,6 @@ if [[ $check_rc -ne 0 ]]; then
   echo "  then restart the configured host." >&2
   exit "$check_rc"
 fi
-python3 - "$project_root/.agents/.ship-version" "$ref" "$commit" "$host" "$project_root" "$txn/files" "$switching" "$src" <<'PY'
-import hashlib, json, sys
-from datetime import datetime, timezone
-from pathlib import Path
-root, backup = Path(sys.argv[5]), Path(sys.argv[6])
-old_marker = backup / '.agents/.ship-version'
-old_version = json.loads(old_marker.read_text()) if old_marker.is_file() else {}
-old_owned = old_version.get('managed_settings', {})
-owned = {} if sys.argv[7] == '1' else dict(old_owned)
-names = (['.claude/settings.json'] if sys.argv[4] == 'claude' else
-         ['.codex/hooks.json'] if sys.argv[4] == 'codex' else ['.claude/settings.json', '.codex/hooks.json'])
-for name in names:
-    after_path, before_path = root / name, backup / name
-    if not after_path.is_file():
-        continue
-    after = json.loads(after_path.read_text())
-    before = json.loads(before_path.read_text()) if before_path.is_file() else {}
-    prev = old_owned.get(name, {})
-    hooks = {}
-    for event, entries in after.get('hooks', {}).items():
-        old_entries = before.get('hooks', {}).get(event, [])
-        previous_owned = prev.get('hooks', {}).get(event, [])
-        added = [entry for entry in entries if entry not in old_entries or entry in previous_owned]
-        if added:
-            hooks[event] = added
-    rules = after.get('permissions', {}).get('allow', [])
-    old_rules = before.get('permissions', {}).get('allow', [])
-    previous_rules = prev.get('allow', [])
-    owned[name] = {'hooks': hooks, 'allow': [rule for rule in rules if rule not in old_rules or rule in previous_rules]}
-files = dict(old_version.get('managed_files', {}))
-relatives = [f'.agents/roles/{role.name}' for role in (Path(sys.argv[8]) / 'roles').glob('*.md')]
-relatives += ['.agents/platforms/claude/roles.json', '.agents/platforms/codex/roles.json']
-if (Path(sys.argv[8]) / 'workflows/ship-fix/view/ship-view').is_file():
-    relatives.append('ship-view')
-else:
-    files.pop('ship-view', None)
-for relative in relatives:
-    path = root / relative
-    if path.is_file() and not path.is_symlink():
-        files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
-Path(sys.argv[1]).write_text(json.dumps({"schema_version": 1, "ref": sys.argv[2], "commit": sys.argv[3],
-    "host": sys.argv[4], "managed_settings": owned, "managed_files": files,
-    "installed_at": datetime.now(timezone.utc).isoformat()}) + "\n")
-PY
+python3 -I -B "$package_root/install/install_marker.py" "$project_root/.agents/.ship-version" "$ref" "$commit" "$host" "$project_root" "$txn/files" "$switching" "$src"
 installed=1
 echo "Installed ship-workflow $ref ($commit) into $project_root"

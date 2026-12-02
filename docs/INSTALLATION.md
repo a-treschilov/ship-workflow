@@ -109,6 +109,7 @@ directories or target files, to avoid modifying files outside the project:
 An existing installation without `.ship-version` is moved to `.agents/.ship-backup/<timestamp>/` before the
 shared files are replaced. The installer then runs `agent_models.py sync` and `agent_models.py check`; a failure
 returns a nonzero exit code and restores the managed files from a temporary backup.
+If restoration fails for a path, the installer reports the affected paths and retains the backup directory.
 
 ## Configure models and permissions
 

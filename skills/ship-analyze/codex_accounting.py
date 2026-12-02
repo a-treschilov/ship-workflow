@@ -1,6 +1,5 @@
 """Codex transcript discovery and cumulative request accounting."""
 
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -17,135 +16,18 @@ USAGE_FIELDS = _usage_types.USAGE_FIELDS
 AGENT_PHASES = _usage_types.AGENT_PHASES
 
 
-def codex_parent_cumulative(parent, fork_ts):
-    """Parent's largest cumulative total_tokens at or before the child's fork."""
-    best = None
-    for ts, _last, total in parent["token_events"]:
-        value = total.get("total_tokens")
-        if type(value) is not int or value < 0:
-            continue
-        if fork_ts is not None and ts is not None and ts > fork_ts:
-            continue
-        best = value if best is None else max(best, value)
-    return best
-
-
-def codex_earliest_batch_max(events):
-    """Fallback fork baseline: the largest cumulative total_tokens in the earliest timestamp batch."""
-    timed = [
-        (ts, total.get("total_tokens"))
-        for ts, _last, total in events
-        if ts is not None and type(total.get("total_tokens")) is int and total["total_tokens"] >= 0
-    ]
-    if not timed:
-        return None
-    earliest = min(ts for ts, _ in timed)
-    return max(value for ts, value in timed if ts == earliest)
-
-
-def codex_thread_baseline(thread, threads_by_id):
-    """(baseline, reason). A fork replays its parent's cumulative history; roots and fresh threads start at zero."""
-    parent_id = thread.get("parent_thread_id")
-    if not parent_id:
-        return 0, None
-    is_fork = thread.get("history_mode") == "legacy" or bool(thread.get("forked_from_id"))
-    if not is_fork:
-        return 0, None
-    parent = threads_by_id.get(parent_id)
-    if parent is None:
-        fallback = codex_earliest_batch_max(thread["token_events"])
-        if fallback is None:
-            return (
-                None,
-                f"No parent rollout {parent_id!r} and no cumulative token_count to derive a fork baseline",
-            )
-        return fallback, None
-    baseline = codex_parent_cumulative(parent, thread.get("start"))
-    if baseline is None:
-        return 0, None
-    return baseline, None
-
-
-def codex_thread_stream(thread, baseline):
-    """Real (post-baseline, advancing) requests plus a segment-aware cumulative cross-check."""
-    real, reasons = [], []
-    per_request = 0
-    cumulative_delta = 0
-    valid = True
-    floor = baseline
-    prev = None
-    last_real = None
-    last_cum = None
-    for index, (moment, last, total) in enumerate(thread["token_events"]):
-        value = total.get("total_tokens")
-        if type(value) is not int or value < 0:
-            continue
-        last_cum = value
-        if prev is not None and value < prev:
-            floor = 0
-            last_real = None
-        prev = value
-        if value <= floor:
-            continue
-        if last_real is None:
-            cumulative_delta += value - floor
-            real.append((index, moment, last, total))
-            last_real = value
-        elif value > last_real:
-            cumulative_delta += value - last_real
-            real.append((index, moment, last, total))
-            last_real = value
-    for _index, _moment, last, _total in real:
-        total_value = last.get("total_tokens") if isinstance(last, dict) else None
-        if type(total_value) is int and total_value >= 0:
-            per_request += total_value
-        else:
-            valid = False
-    if last_cum is None:
-        reasons.append("No cumulative token_count total for thread")
-    if not real:
-        reasons.append("No post-baseline token_count requests for thread")
-    equal = valid and per_request == cumulative_delta
-    reason = (
-        None
-        if equal
-        else f"Per-request total {per_request if valid else 'unknown'} != cumulative delta {cumulative_delta}"
-    )
-    if not equal:
-        reasons.append(reason)
-    return {
-        "baseline": baseline,
-        "real": real,
-        "reasons": reasons,
-        "crosscheck": {
-            "available": True,
-            "equal": equal,
-            "per_request_total": per_request if valid else None,
-            "cumulative_delta": cumulative_delta,
-            "baseline": baseline,
-            "reason": reason,
-        },
-    }
-
-
-def codex_model_at(moment, contexts):
-    """Model from the last turn_context at or before a request timestamp."""
-    if moment is None:
-        return None
-    chosen = None
-    for ts, model in contexts:
-        if ts is None or ts > moment:
-            break
-        chosen = model
-    return chosen
-
-
-def codex_observation_id(thread_id, event):
-    """Identify a token event independently of its position in a rollout file."""
-    moment, total = event[1], event[3].get("total_tokens")
-    if moment is None or type(total) is not int:
-        return None
-    return f"{thread_id}#{moment.isoformat()}#{total}"
+_stream_spec = importlib.util.spec_from_file_location("ship_codex_stream", Path(__file__).with_name("codex_stream.py"))
+_stream = importlib.util.module_from_spec(_stream_spec)
+_stream_spec.loader.exec_module(_stream)
+_correlation_spec = importlib.util.spec_from_file_location("ship_codex_correlation", Path(__file__).with_name("codex_correlation.py"))
+_correlation = importlib.util.module_from_spec(_correlation_spec)
+_correlation_spec.loader.exec_module(_correlation)
+codex_parent_cumulative = _stream.codex_parent_cumulative
+codex_earliest_batch_max = _stream.codex_earliest_batch_max
+codex_thread_baseline = _stream.codex_thread_baseline
+codex_thread_stream = _stream.codex_thread_stream
+codex_model_at = _stream.codex_model_at
+codex_observation_id = _stream.codex_observation_id
 
 
 CODEX_ENV = "SHIP_ANALYZE_CODEX_TRANSCRIPTS"
@@ -440,90 +322,10 @@ def codex_join(
     notes = []
     if declared and not declared_roots:
         notes.append("No Codex root conversation matches declared session ids in run window")
-    phase_rows = {}
-    strict_identity = meta.get("usage_schema_version") == 1
-    call_counts = Counter(
-        (phase.get("session_id"), tool_use_by_phase.get(phase["phase_id"]))
-        for phase in phases
-        if tool_use_by_phase.get(phase["phase_id"])
+    phase_rows = _correlation.match_phases(
+        phases, meta, tool_use_by_phase, all_roots, all_subtrees, children, threads_by_id, notes,
+        records=records, resolve_tool_call=codex_resolve_tool_call, agent_phases=AGENT_PHASES,
     )
-    ambiguous_calls = {identity for identity, count in call_counts.items() if count > 1}
-    unknown_session_calls = {call for session, call in call_counts if not session}
-    global_call_counts = Counter(
-        tool_use_by_phase.get(phase["phase_id"])
-        for phase in phases
-        if tool_use_by_phase.get(phase["phase_id"])
-    )
-    for phase in [p for p in phases if p["phase"] in AGENT_PHASES]:
-        aid = phase.get("agent_id")
-        session_id = phase.get("session_id")
-        session_id = (
-            session_id if isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", session_id) else ""
-        )
-        subtrees = all_subtrees
-        if session_id:
-            matched = [
-                r for r in all_roots if r["thread_id"] == session_id or r.get("session_id") == session_id
-            ]
-            if len(matched) == 1:
-                subtrees = {matched[0]["thread_id"]: all_subtrees[matched[0]["thread_id"]]}
-            elif len(matched) > 1:
-                phase["usage_reasons"] = [f"Ambiguous Codex root match for session_id: {session_id}"]
-                continue
-            else:
-                if strict_identity:
-                    phase["usage_reasons"] = [f"No Codex root matches recorded session_id: {session_id}"]
-                    continue
-                notes.append(
-                    f"Phase {phase['phase_id']} session_id {session_id!r} matches no Codex root; searched all roots"
-                )
-        candidates = []
-        if isinstance(aid, str) and aid:
-            for subtree in subtrees.values():
-                for parent in subtree:
-                    candidates.extend(children.get((aid, parent), []))
-            # Some Codex interfaces return the child thread ID rather than its
-            # agent path. A thread ID still needs a parent in a proven root.
-            for subtree in subtrees.values():
-                thread = threads_by_id.get(aid)
-                if thread and thread.get("parent_thread_id") in subtree and thread not in candidates:
-                    candidates.append(thread)
-        if not candidates and tool_use_by_phase.get(phase["phase_id"]):
-            call = tool_use_by_phase[phase["phase_id"]]
-            if strict_identity and (
-                (phase.get("session_id"), call) in ambiguous_calls
-                or call in unknown_session_calls
-                and global_call_counts[call] > 1
-            ):
-                phase["usage_reasons"] = ["Tool call is bound to multiple phases"]
-                continue
-            resolved_paths = []
-            search_roots = (
-                [root for root in all_roots if root["thread_id"] in subtrees]
-                if strict_identity and session_id
-                else all_roots
-            )
-            for root in search_roots:
-                resolved_path = codex_resolve_tool_call(
-                    root["path"], tool_use_by_phase[phase["phase_id"]], records=records
-                )
-                if resolved_path and resolved_path not in resolved_paths:
-                    resolved_paths.append(resolved_path)
-            if len(resolved_paths) == 1:
-                for subtree in (subtrees if strict_identity and session_id else all_subtrees).values():
-                    for parent in subtree:
-                        candidates.extend(children.get((resolved_paths[0], parent), []))
-            elif len(resolved_paths) > 1:
-                phase["usage_reasons"] = [f"Ambiguous Codex agent_path match: {aid}"]
-                continue
-        if len(candidates) == 1:
-            phase_rows[phase["phase_id"]] = candidates[0]
-        elif len(candidates) > 1:
-            phase["usage_reasons"] = [f"Ambiguous Codex agent_path match: {aid}"]
-        elif not all_roots:
-            phase["usage_reasons"] = ["No Codex orchestrator identified; cannot attribute phase usage"]
-        else:
-            phase["usage_reasons"] = [f"No Codex child transcript matches agent_id {aid!r} in run roots"]
     stream = {}
     for t in threads:
         baseline, base_reason = codex_thread_baseline(t, threads_by_id)

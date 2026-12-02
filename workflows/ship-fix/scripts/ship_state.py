@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Capture source state and validate immutable workflow artifacts without running gates."""
 
-from contextlib import contextmanager, ExitStack
-import difflib
 import fcntl
 from datetime import datetime, timezone
 import hashlib
@@ -11,7 +9,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
-import socket
 import stat
 import subprocess
 import sys
@@ -24,6 +21,21 @@ import importlib.util
 _git_spec = importlib.util.spec_from_file_location("ship_git_index", Path(__file__).resolve().parent.parent / "lib" / "git_index.py")
 git_index = importlib.util.module_from_spec(_git_spec)
 _git_spec.loader.exec_module(git_index)
+_validation_spec = importlib.util.spec_from_file_location("ship_artifact_validation", Path(__file__).resolve().parent.parent / "lib" / "artifact_validation.py")
+artifact_validation = importlib.util.module_from_spec(_validation_spec)
+_validation_spec.loader.exec_module(artifact_validation)
+_operations_spec = importlib.util.spec_from_file_location("ship_state_operations", Path(__file__).resolve().parent.parent / "lib" / "state_operations.py")
+state_operations = importlib.util.module_from_spec(_operations_spec)
+_operations_spec.loader.exec_module(state_operations)
+_baseline_spec = importlib.util.spec_from_file_location("ship_baseline", Path(__file__).resolve().parent.parent / "lib" / "baseline.py")
+baseline_module = importlib.util.module_from_spec(_baseline_spec)
+_baseline_spec.loader.exec_module(baseline_module)
+_capture_spec = importlib.util.spec_from_file_location("ship_git_capture", Path(__file__).resolve().parent.parent / "lib" / "git_capture.py")
+git_capture_module = importlib.util.module_from_spec(_capture_spec)
+_capture_spec.loader.exec_module(git_capture_module)
+_paths_spec = importlib.util.spec_from_file_location("ship_descriptor_paths", Path(__file__).resolve().parent.parent / "lib" / "descriptor_paths.py")
+descriptor_paths = importlib.util.module_from_spec(_paths_spec)
+_paths_spec.loader.exec_module(descriptor_paths)
 nul_paths = git_index.nul_paths
 isolated_git_env = git_index.isolated_git_env
 exclude_index_entry = git_index.exclude_index_entry
@@ -141,6 +153,13 @@ def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False,
 def write_once(path, value, *, pinned=False):
     payload = (json.dumps(value, indent=2, ensure_ascii=True) + "\n").encode()
     publish_once(path, lambda handle: handle.write(payload), pinned=pinned)
+
+
+def write_text_exclusive(path, text):
+    with open_directory(path.parent, create=True) as directory:
+        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=directory)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
 
 
 def capture_usage_locked(root, policies=()):
@@ -285,58 +304,24 @@ def guard_excluded_path(path, root, read_excludes, *, pinned=False):
     return guard_excluded_paths(path, ((Path(root).absolute(), read_excludes),) if read_excludes else (), pinned=pinned)
 
 
-@contextmanager
 def open_directory(path, *, create=False):
-    """Open an absolute directory one component at a time without following links."""
-    path = Path(path)
-    require(path.is_absolute() and ".." not in path.parts, "Expected a resolved directory path")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(path.anchor, flags)
-    try:
-        for part in path.parts[1:]:
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(part, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
+    return descriptor_paths.open_directory(path, create=create, require=require)
 
 
 def capture_lstat(path):
-    if path == path.parent:
-        return path.lstat()
-    with open_directory(path.parent) as parent:
-        return os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    return descriptor_paths.capture_lstat(path, open_directory=open_directory)
 
 
 def capture_readlink(path):
-    with open_directory(path.parent) as parent:
-        return os.readlink(path.name, dir_fd=parent)
+    return descriptor_paths.capture_readlink(path, open_directory=open_directory)
 
 
-@contextmanager
 def capture_open(path, expected=None):
-    with open_directory(path.parent) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        require(stat.S_ISREG(info.st_mode) and (expected is None or os.path.samestat(info, expected)),
-                "Source or metadata changed while opening a file")
-        yield handle
+    return descriptor_paths.capture_open(path, expected, open_directory=open_directory, require=require)
 
 
 def capture_bytes(path):
-    with capture_open(path) as handle:
-        return handle.read()
+    return descriptor_paths.capture_bytes(path, capture_open=capture_open)
 
 
 def guard_excluded_paths(path, policies, *, scope=False, pinned=False):
@@ -675,350 +660,28 @@ def guarded_git_executable(cwd, guard):
     raise ValueError("Cannot find a permitted Git executable")
 
 
-class CaptureGit:
-    """Run Git against a private index, refs and ignore files with no live repository pointers."""
-
+class CaptureGit(git_capture_module.CaptureGit):
     def __init__(self, scratch, names, tables):
-        self.names = names
-        self.tables = tables
-        self.gitdir = scratch / "git"
-        self.common = self.gitdir
-        self.worktree = scratch / "worktree"
-        self.worktree.mkdir()
-        (self.gitdir / "objects").mkdir(parents=True)
-        (self.gitdir / "refs").mkdir()
-        (self.gitdir / "HEAD").write_bytes(b"ref: refs/heads/unused\n")
-        self.env = isolated_git_env()
-        self.parsed = {}
-        self.condition_kinds = {}
-        self.git = guarded_git_executable(self.worktree, self.guard)
-
-    def guard(self, path):
-        return resolve_guarded(path, self.tables)
-
-    def guarded_file(self, path):
-        return guarded_file(path, self.guard)
-
-    def run(self, *args, **kwargs):
-        return subprocess.run([self.git, "--git-dir", str(self.gitdir), "--work-tree", str(self.worktree), *args],
-                              cwd=self.worktree, env=self.env, capture_output=True, **kwargs)
-
-    def config(self, path):
-        config = self.guarded_file(path)
-        if config is None:
-            return path, []
-        if config in self.parsed:
-            return config, self.parsed[config]
-        result = self.run("config", "--file", "-", "--no-includes", "--null", "--list",
-                          input=capture_bytes(config))
-        require(result.returncode == 0, "Cannot read Git config for restricted capture")
-        entries = [entry.partition(b"\n") for entry in result.stdout.split(b"\0") if entry]
-        self.parsed[config] = [(key, value if separator else b"true") for key, separator, value in entries]
-        return config, self.parsed[config]
-
-    def config_path(self, value, parent):
-        if value.startswith(b"%(prefix)/"):
-            quoted = value.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n")
-            result = self.run("config", "--file", "-", "--path", "--get", "ship.path",
-                              input=b'[ship]\npath = "' + quoted + b'"\n')
-            require(result.returncode == 0, "Cannot expand Git config path")
-            return parent / os.fsdecode(result.stdout.removesuffix(b"\n"))
-        return git_config_path(value, parent)
-
-    def system_config(self):
-        disabled = os.environ.get("GIT_CONFIG_NOSYSTEM", "").lower()
-        if disabled in {"1", "true", "yes", "on"}:
-            return None
-        if "GIT_CONFIG_SYSTEM" in os.environ:
-            return self.names.root / os.environ["GIT_CONFIG_SYSTEM"]
-        # An isolated `git var` suppresses disclosure of its default path. Discover the
-        # build constant without allowing Git to open the live config to report it.
-        reported = self.run("--exec-path")
-        require(reported.returncode == 0, "Cannot find the Git installation")
-        installed = Path(os.fsdecode(reported.stdout.removesuffix(b"\n")))
-        binary = installed.parent.parent / "bin/git"
-        if self.guarded_file(binary) is None:
-            binary = Path(self.git)
-        executable = self.guarded_file(binary)
-        require(executable is not None, "Cannot read the Git executable")
-        candidates = set(re.findall(rb"(?:^|\0)((?:/|etc/)[^\0\r\n\t]{0,512}/?gitconfig)(?=\0)",
-                                    capture_bytes(executable)))
-        # An Xcode Git launcher can delegate to a platform Git that uses /etc.
-        if not candidates and sys.platform == "darwin" and binary == Path("/usr/bin/git"):
-            candidates = {b"/etc/gitconfig"}
-        require(len(candidates) == 1, "Cannot find the system Git config safely; set GIT_CONFIG_SYSTEM")
-        path = candidates.pop()
-        return self.config_path(path if path.startswith(b"/") else b"%(prefix)/" + path, self.names.root)
-
-    def supports_condition(self, name):
-        if name not in self.condition_kinds:
-            probe = self.gitdir / "include-probe"
-            probe.write_bytes(b"[ship]\nmatched = yes\n")
-            # The only possible included file is generated inside the private Git directory.
-            config = b'[includeIf "' + name + b':**"]\npath = ' + os.fsencode(probe) + b"\n"
-            result = self.run("config", "--file", "-", "--includes", "--get", "ship.matched", input=config)
-            self.condition_kinds[name] = result.returncode == 0 and result.stdout == b"yes\n"
-        return self.condition_kinds[name]
-
-    def effective_config(self, sources, git_dirs, branch):
-        remote_prefix = b"hasconfig:remote.*.url:"
-
-        def condition(raw, source, remotes):
-            key, _, value = raw.partition(b":")
-            if key in (b"gitdir", b"gitdir/i", b"worktree", b"worktree/i"):
-                if key.startswith(b"worktree") and not self.supports_condition(key):
-                    return False
-                paths = git_dirs if key.startswith(b"gitdir") else (self.names.root,)
-                return any(match_path(key, value, source, actual) for actual in paths)
-            if key == b"onbranch":
-                return branch is not None and git_wildmatch(value + (b"**" if value.endswith(b"/") else b""), branch)
-            if key == b"hostname":
-                return self.supports_condition(key) and git_wildmatch(value, socket.gethostname(), pathname=False)
-            if raw.startswith(remote_prefix):
-                return any(git_wildmatch(raw[len(remote_prefix):], url) for url in remotes)
-            return False
-
-        def match_path(key, value, source, actual):
-            if value.startswith(b"./"):
-                base = str(source.parent) + "/"
-                text = str(actual)
-                left, right = os.fsencode(text), os.fsencode(base)
-                if key.endswith(b"/i"):
-                    left, right = left.lower(), right.lower()
-                if not left.startswith(right):
-                    return False
-                text, pattern = text[len(base):], os.fsdecode(value[2:])
-            else:
-                text = str(actual)
-                pattern = os.fsdecode(value)
-                if pattern.startswith("~"):
-                    user, separator, suffix = pattern.partition("/")
-                    home = os.path.expanduser(user)
-                    if not home.startswith("~"):
-                        pattern = str(self.guard(Path(home).absolute())) + separator + suffix
-                elif pattern.startswith("%(prefix)/"):
-                    expanded = str(self.config_path(value, actual))
-                    pattern = expanded + ("/" if pattern.endswith("/") else "")
-                if not pattern.startswith("/"):
-                    pattern = "**/" + pattern
-            return git_wildmatch(pattern + ("**" if pattern.endswith("/") else ""), text,
-                                 fold=key.endswith(b"/i"))
-
-        def entries(paths, remotes, parents=(), found_by_url=False):
-            for path in paths:
-                source, rows = self.config(path)
-                require(source not in parents and len(parents) <= 10, "Cyclic or deeply nested Git config includes")
-                for key, value in rows:
-                    match = key.removeprefix(b"includeif.").removesuffix(b".path")
-                    by_url = key.startswith(b"includeif." + remote_prefix)
-                    if key == b"include.path" or (key.startswith(b"includeif.") and key.endswith(b".path") and
-                                                  condition(match, source, remotes)):
-                        included = self.config_path(value, path.parent)
-                        yield from entries([included], remotes, (*parents, source), found_by_url or by_url)
-                    elif key.startswith(b"remote.") and key.endswith(b".url"):
-                        require(not found_by_url, "Remote URLs are forbidden inside hasconfig includes")
-                        yield key, value
-                    elif not key.startswith(b"includeif."):
-                        yield key, value
-
-        remotes = [value for key, value in entries(sources, ()) if key.startswith(b"remote.") and key.endswith(b".url")]
-        return dict(entries(sources, remotes))
-
-    def tracked(self, index, git_dir, common, algorithm):
-        excludes = {f":(top,exclude,literal){name}" for name in self.names.read_excludes}
-        options, sparse_flag = [], []
-        collapsed = {}
-        if index is not None:
-            oid_length = 32 if algorithm == b"sha256" else 20
-            data = capture_bytes(index)
-            shared, sparse, collapsed = isolated_index_exclusions(data, oid_length, self.names, excludes)
-            (self.gitdir / "index").write_bytes(data)
-            if shared:
-                name = f"sharedindex.{shared}"
-                shared_index = self.guarded_file(git_dir / name)
-                require(shared_index is not None, "Missing shared Git index")
-                data = capture_bytes(shared_index)
-                nested, shared_sparse, _ = isolated_index_exclusions(data, oid_length, self.names, excludes)
-                require(nested is None and not shared_sparse, "Invalid shared Git index")
-                (self.gitdir / name).write_bytes(data)
-            if sparse:
-                (self.gitdir / "info").mkdir()
-                (self.gitdir / "info/sparse-checkout").write_text("/*\n!/*/\n")
-                options = ["-c", "core.sparseCheckout=true", "-c", "core.sparseCheckoutCone=true",
-                           "-c", "index.sparse=true"]
-                sparse_flag = ["--sparse"]
-        result = self.run(*options, "ls-files", "-z", "--cached", *sparse_flag, "--", *sorted(excludes))
-        require(result.returncode == 0 and not result.stderr, "Cannot read isolated Git index for capture")
-        (self.gitdir / "index").unlink(missing_ok=True)
-        paths = nul_paths(result.stdout)
-        require(not any(self.names.excluded(path, include_ancestors=True) for path in paths),
-                "Isolated Git index lookup returned a path intersecting read_excludes")
-        return paths | (self.expand_sparse(common, collapsed, oid_length) if collapsed else set())
-
-    def expand_sparse(self, common, collapsed, oid_length):
-        stores, seen = [common / "objects"], set()
-        object_dirs = []
-        for candidate in stores:
-            directory = self.guard(candidate)
-            if directory in seen:
-                continue
-            seen.add(directory)
-            object_dirs.append(directory)
-            alternates = self.guarded_file(directory / "info/alternates")
-            if alternates is not None:
-                for entry in capture_bytes(alternates).splitlines():
-                    if entry:
-                        stores.append(directory / os.fsdecode(unquote_git_path(entry)))
-        target = self.common / "objects"
-        pack_dir = target / "pack"
-        pack_dir.mkdir(exist_ok=True)
-        paths = set()
-        with ExitStack() as stack:
-            packs = {}
-            for directory in object_dirs:
-                parent = self.guard(directory / "pack")
-                if not directory_status(parent, True):
-                    continue
-                with open_directory(parent) as fd:
-                    entries = os.listdir(fd)
-                for name in entries:
-                    if name in packs or not re.fullmatch(r"pack-[0-9a-f]+\.(?:pack|idx)", name):
-                        continue
-                    source = self.guarded_file(parent / name)
-                    require(source is not None, "Git pack changed during capture")
-                    handle = stack.enter_context(capture_open(source))
-                    packs[name] = handle.fileno()
-                    link = pack_dir / name
-                    link.symlink_to(f"/dev/fd/{handle.fileno()}")
-                    stack.callback(link.unlink)
-            pending = [(path, oid, frozenset()) for path, oid in collapsed.items()]
-            while pending:
-                prefix, oid, ancestors = pending.pop()
-                require(oid not in ancestors, "Sparse Git tree contains an object cycle")
-                loose = f"{oid[:2]}/{oid[2:]}"
-                for directory in object_dirs:
-                    source = self.guarded_file(directory / loose)
-                    if source is None:
-                        continue
-                    (target / loose).parent.mkdir(exist_ok=True)
-                    with capture_open(source) as handle:
-                        (target / loose).write_bytes(handle.read())
-                    break
-                for fd in packs.values():
-                    os.lseek(fd, 0, os.SEEK_SET)
-                result = self.run("cat-file", "tree", oid, pass_fds=tuple(packs.values()))
-                require(result.returncode == 0, "Cannot read allowed Git tree from sparse index")
-                for mode, name, child in tree_entries(result.stdout, oid_length):
-                    path = f"{prefix}/{name}"
-                    tree = mode == b"40000"
-                    if self.names.excluded(path, include_ancestors=not tree):
-                        continue
-                    if tree:
-                        pending.append((path, child, ancestors | {oid}))
-                    else:
-                        paths.add(path)
-        return paths
-
-    def reftable(self, git_dir, common):
-        if git_dir != common:
-            self.common = self.gitdir.parent / "common"
-            (self.common / "objects").mkdir(parents=True)
-            (self.common / "refs").mkdir()
-            (self.gitdir / "commondir").write_text("../common\n")
-        for source, target in ((common, self.common), (git_dir, self.gitdir)):
-            if (target / "reftable").exists():
-                continue
-            (target / "HEAD").write_bytes(b"ref: refs/heads/.invalid\n")
-            tables = target / "reftable"
-            tables.mkdir()
-            listing = self.guarded_file(source / "reftable/tables.list")
-            if listing is None:
-                continue
-            data = capture_bytes(listing)
-            for line in data.splitlines():
-                require(re.fullmatch(rb"[A-Za-z0-9._-]+\.ref", line), "Invalid Git reftable filename")
-                name = os.fsdecode(line)
-                table = self.guarded_file(source / "reftable" / name)
-                require(table is not None, "Missing Git reftable")
-                (tables / name).write_bytes(capture_bytes(table))
-            (tables / "tables.list").write_bytes(data)
-
-    def head(self, git_dir, common):
-        path, filename = git_dir / "HEAD", "HEAD"
-        seen = set()
-        while True:
-            require(filename not in seen and len(seen) < 10, "Invalid Git HEAD reference chain")
-            seen.add(filename)
-            entry = self.guarded_file(path)
-            if entry is None:
-                require(filename != "HEAD", "Missing Git HEAD")
-                packed = self.guarded_file(common / "packed-refs")
-                if packed is not None:
-                    (self.gitdir / "packed-refs").write_bytes(capture_bytes(packed))
-                break
-            data = capture_bytes(entry)
-            destination = self.gitdir / filename
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(data)
-            if not data.startswith(b"ref:"):
-                break
-            filename = os.fsdecode(data[4:].strip())
-            require(filename.startswith("refs/") and self.run("check-ref-format", filename).returncode == 0,
-                    "Invalid Git HEAD symbolic reference")
-            per_worktree = filename.startswith(("refs/bisect/", "refs/worktree/", "refs/rewritten/"))
-            path = (git_dir if per_worktree else common) / filename
-        result = self.run("rev-parse", "--verify", "HEAD")
-        return result.stdout.decode().strip() if result.returncode == 0 else None
-
-    def untracked(self, tracked, common, excludesfile):
-        others = set()
-
-        def walk(fd, directory, prefix=""):
-            with os.scandir(fd) as entries:
-                for entry in entries:
-                    name = prefix + entry.name
-                    if (spelling_key(entry.name) == ".git" and entry.name == self.names.entry(directory, ".git")
-                            or self.names.excluded(name)):
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                        try:
-                            walk(child, directory / entry.name, name + "/")
-                        finally:
-                            os.close(child)
-                    elif name not in tracked and not self.names.excluded(name, include_ancestors=True):
-                        others.add(name)
-
-        with open_directory(self.names.root) as fd:
-            walk(fd, self.names.root)
-        if not others:
-            return others
-        for directory in {p for name in others for p in PurePosixPath(name).parents}:
-            ignore = directory / ".gitignore"
-            target = self.worktree / ignore
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # Git does not follow symlinks for in-tree ignore files.
-            source = self.names.root / ignore
-            require(not self.names.excluded(ignore.as_posix()), "Git ignore rules intersect read_excludes")
-            try:
-                info = capture_lstat(source)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                with capture_open(source, info) as handle:
-                    target.write_bytes(handle.read())
-        args = []
-        if excludesfile is not None:
-            (self.gitdir / "user-excludes").write_bytes(capture_bytes(excludesfile))
-            args = ["-c", f"core.excludesFile={self.gitdir / 'user-excludes'}"]
-        info = self.guarded_file(common / "info/exclude")
-        if info is not None:
-            (self.common / "info").mkdir(exist_ok=True)
-            (self.common / "info/exclude").write_bytes(capture_bytes(info))
-        result = self.run(*args, "check-ignore", "--no-index", "-z", "--stdin",
-                          input=b"\0".join(map(os.fsencode, others)) + b"\0")
-        require(result.returncode in (0, 1) and not result.stderr, "Cannot check isolated Git ignore rules")
-        return others - nul_paths(result.stdout)
+        access = git_capture_module.GitCaptureAccess(
+            capture_bytes=capture_bytes,
+            capture_lstat=capture_lstat,
+            capture_open=capture_open,
+            directory_status=directory_status,
+            git_config_path=git_config_path,
+            git_wildmatch=git_wildmatch,
+            guarded_file=guarded_file,
+            guarded_git_executable=guarded_git_executable,
+            isolated_git_env=isolated_git_env,
+            isolated_index_exclusions=isolated_index_exclusions,
+            nul_paths=nul_paths,
+            open_directory=open_directory,
+            require=require,
+            resolve_guarded=resolve_guarded,
+            spelling_key=spelling_key,
+            tree_entries=tree_entries,
+            unquote_git_path=unquote_git_path,
+        )
+        super().__init__(scratch, names, tables, access=access)
 
 
 def restricted_git_capture(names, marker, tables):
@@ -1295,137 +958,36 @@ def match_source(left, right, read_excludes=()):
     require(same_source(left, right, read_excludes), "Stale certification: source states differ")
 
 
+def baseline_access():
+    return baseline_module.BaselineAccess(
+        PathNames=PathNames,
+        baseline_record=baseline_record,
+        capture_bytes=capture_bytes,
+        capture_lstat=capture_lstat,
+        digest=digest,
+        file_state=file_state,
+        guard_excluded_paths=guard_excluded_paths,
+        guarded_exists=guarded_exists,
+        load=load,
+        open_directory=open_directory,
+        relative_path=relative_path,
+        require=require,
+        safe_path=safe_path,
+        spelling_key=spelling_key,
+        write_once=write_once,
+    )
+
+
 def baseline_record(root, directory, path, *, guard=Path, pinned=False):
-    markers = guard(directory / ".ship-state")
-    if pinned:
-        marker_name = digest(path) + ".json"
-        try:
-            with open_directory(markers) as descriptor:
-                with os.scandir(descriptor) as entries:
-                    names = sorted(entry.name for entry in entries if entry.name.endswith(".json"))
-                records = []
-                for name in names:
-                    guard(markers / name)
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
-                    with os.fdopen(fd, "rb") as handle:
-                        info = os.fstat(handle.fileno())
-                        require(stat.S_ISREG(info.st_mode), "Invalid baseline marker")
-                        record = json.load(handle)
-                    recorded_path = relative_path(record.get("path"))
-                    require(name == digest(recorded_path) + ".json", "Baseline marker does not match path")
-                    if name == marker_name or spelling_key(recorded_path) == spelling_key(path):
-                        records.append(record)
-        except FileNotFoundError:
-            return None
-        source = guard(root / path)
-        try:
-            capture_lstat(source)
-        except FileNotFoundError:
-            return next((record for record in records if record["path"] == path), None)
-        names = PathNames(root, pinned=True)
-        entry = names.key(path)
-        matches = []
-        for record in records:
-            guard(root / record["path"])
-            if names.key(record["path"]) == entry:
-                target = safe_path(directory, record["path"], guard=guard)
-                require(file_state(target, pinned=True) == record["state"], "Baseline was modified")
-                matches.append(record)
-        require(len(matches) <= 1, "Conflicting baseline markers for source path")
-        return matches[0] if matches else None
-    require(not markers.is_symlink(), "Symlinked baseline marker directory")
-    marker = guard(markers / (digest(path) + ".json"))
-    exact = None
-    if os.path.lexists(marker):
-        require(not marker.is_symlink() and marker.is_file(), "Invalid baseline marker")
-        exact = load(marker)
-        require(exact.get("path") == path, "Baseline marker does not match path")
-    names = PathNames(root)
-    guard(root / path)
-    entry = names.key(path)
-    if not os.path.lexists(safe_path(root, path, guard=guard)):
-        return exact
-    matches = [exact] if exact is not None else []
-    for candidate in markers.glob("*.json") if markers.is_dir() else ():
-        if candidate == marker:
-            continue
-        guard(candidate)
-        require(not candidate.is_symlink() and candidate.is_file(), "Invalid baseline marker")
-        record = load(candidate)
-        name = relative_path(record.get("path"))
-        require(candidate.name == digest(name) + ".json", "Baseline marker does not match path")
-        if spelling_key(name) != spelling_key(path):
-            continue
-        guard(root / name)
-        if names.key(name) == entry:
-            require(file_state(safe_path(directory, name, guard=guard)) == record["state"], "Baseline was modified")
-            matches.append(record)
-    require(len(matches) <= 1, "Conflicting baseline markers for source path")
-    return matches[0] if matches else None
+    return baseline_module.baseline_record(root, directory, path, guard=guard, pinned=pinned, access=baseline_access())
 
 
 def baseline(root, directory, path, *, pinned_directory=None, policies=()):
-    root = guard_excluded_paths(Path(root).absolute(), policies, pinned=bool(policies))
-    if not policies:
-        root = root.resolve()
-    guard = lambda item: guard_excluded_paths(Path(item).absolute(), policies, pinned=bool(policies))
-    source = safe_path(root, path, guard=guard if policies else Path)
-    directory = Path(pinned_directory) if pinned_directory is not None else Path(directory).resolve()
-    if pinned_directory is not None:
-        with open_directory(directory, create=True):
-            pass
-    marker = directory / ".ship-state" / (digest(path) + ".json")
-    record = baseline_record(root, directory, path, guard=guard if policies else Path,
-                             pinned=pinned_directory is not None)
-    if record is not None:
-        require(file_state(safe_path(directory, record["path"]), pinned=pinned_directory is not None) == record["state"], "Baseline was modified")
-        return
-    if policies:
-        guard(source)
-    before = file_state(source, pinned=bool(policies))
-    target = safe_path(directory, path)
-    require(not guarded_exists(target, policies), "Unrecorded baseline already exists")
-    if before["kind"] == "file":
-        with open_directory(target.parent, create=True) as parent:
-            fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=parent)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(capture_bytes(source) if policies else source.read_bytes())
-                source_info = capture_lstat(source) if policies else source.stat()
-                os.fchmod(handle.fileno(), stat.S_IMODE(source_info.st_mode))
-    elif before["kind"] == "symlink":
-        with open_directory(target.parent, create=True) as parent:
-            os.symlink(before["target"], target.name, dir_fd=parent)
-    require(file_state(source, pinned=bool(policies)) == before
-            and file_state(target, pinned=pinned_directory is not None) == before,
-            "Source changed during baseline capture")
-    write_once(marker, {"path": path, "state": before}, pinned=True)
+    return baseline_module.baseline(root, directory, path, pinned_directory=pinned_directory, policies=policies, access=baseline_access())
 
 
 def delta(root, directory, scope):
-    root, directory = Path(root).resolve(), Path(directory).resolve()
-    changes = []
-    names = PathNames(root)
-    seen = set()
-    for name in scope:
-        record = baseline_record(root, directory, name)
-        require(record is not None, f"Missing first-touch record: {name}")
-        old_path, new_path = safe_path(directory, record["path"]), safe_path(root, name)
-        before, after = file_state(old_path), file_state(new_path)
-        require(before == record["state"], f"Baseline modified: {name}")
-        key = names.key(name)
-        if before == after or key in seen:
-            continue
-        seen.add(key)
-        entry = {"path": name, "before": before, "after": after}
-        if before["kind"] in {"file", "missing"} and after["kind"] in {"file", "missing"}:
-            try:
-                old = old_path.read_text().splitlines(keepends=True) if before["kind"] == "file" else []
-                new = new_path.read_text().splitlines(keepends=True) if after["kind"] == "file" else []
-                entry["diff"] = "".join(difflib.unified_diff(old, new, "baseline/" + name, "current/" + name))
-            except UnicodeError:
-                entry["binary"] = True
-        changes.append(entry)
-    return {"repo_path": str(root), "diff_base": "baseline", "changes": changes}
+    return baseline_module.delta(root, directory, scope, access=baseline_access())
 
 
 def text(value, field):
@@ -1433,87 +995,15 @@ def text(value, field):
 
 
 def findings(value, repo, round_number, manifest=None, prior=()):
-    require(isinstance(value, dict), "Findings must be an object")
-    require(value.get("repo") == repo and value.get("round") == round_number, "Wrong repo/round")
-    require(type(value.get("round")) is int and round_number > 0, "Invalid round")
-    require(isinstance(value.get("findings"), list), "Missing findings array")
-    if manifest is not None:
-        require(value.get("source_fingerprint") == manifest["fingerprint"], "Stale review fingerprint")
-        coverage = value.get("coverage")
-        require(isinstance(coverage, dict) and isinstance(coverage.get("read"), list)
-                and isinstance(coverage.get("skipped"), list), "Missing review coverage")
-    old_ids = {entry["id"] for history in prior for entry in history["findings"]}
-    suffixes = [int(item[len(repo) + 1:]) for item in old_ids
-                if item.startswith(repo + "-") and item[len(repo) + 1:].isdigit()]
-    maximum = max(suffixes, default=0)
-    seen = set()
-    for entry in value["findings"]:
-        require(isinstance(entry, dict), "Finding must be an object")
-        identifier = entry.get("id")
-        text(identifier, "id")
-        require(identifier not in seen, f"Duplicate finding ID: {identifier}")
-        seen.add(identifier)
-        require(identifier.startswith(repo + "-") and identifier[len(repo) + 1:].isdigit(),
-                "Invalid finding ID")
-        require(entry.get("severity") in SEVERITIES, "Invalid severity")
-        require(entry.get("status") in {"new", "recurring", "regressed"}, "Invalid finding status")
-        if entry["status"] == "new":
-            require(identifier not in old_ids and int(identifier[len(repo) + 1:]) > maximum,
-                    "New finding reuses a historical ID")
-        else:
-            require(identifier in old_ids, "Carry-forward ID missing from prior history")
-        relative_path(entry.get("file"))
-        require(type(entry.get("line")) is int and entry["line"] > 0, "Invalid finding line")
-        for field in ("category", "description", "recommendation", "failure_scenario", "verification_expectation"):
-            text(entry.get(field), field)
-        require(isinstance(entry.get("criterion_ids"), list)
-                and all(isinstance(item, str) for item in entry["criterion_ids"]), "Invalid criterion IDs")
+    return artifact_validation.findings(value, repo, round_number, manifest, prior, require=require, text=text, relative_path=relative_path, severities=SEVERITIES)
 
 
 def applied(value, review):
-    require(isinstance(value, dict) and value.get("round") == review["round"], "Wrong applied round")
-    expected = [entry["id"] for entry in review["findings"]]
-    require(len(expected) == len(set(expected)), "Duplicate source finding IDs")
-    seen = []
-    for group in ("applied", "failed", "skipped"):
-        require(isinstance(value.get(group), list), f"Missing {group} array")
-        for entry in value[group]:
-            require(isinstance(entry, dict), f"Invalid {group} entry")
-            text(entry.get("id"), "id")
-            text(entry.get("verified" if group == "applied" else "reason"), "evidence/reason")
-            seen.append(entry["id"])
-    require(len(seen) == len(set(seen)) and set(seen) == set(expected),
-            "Each finding must occur exactly once in applied/failed/skipped")
+    return artifact_validation.applied(value, review, require=require, text=text)
 
 
 def evidence(value, final, read_excludes=(), *, historical=False, guard=Path, loader=load, file_check=None):
-    require(isinstance(value, dict), "Evidence must be an object")
-    for field in ("criterion_id", "environment", "data_scope"):
-        text(value.get(field), field)
-    require(value.get("producer") in {"implementer", "orchestrator", "reviewer", "checker"}, "Invalid evidence producer")
-    if value.get("producer") in {"reviewer", "checker"}:
-        require(value.get("kind") == "static", "Reviewer/checker evidence must be read-only inspection")
-    require(value.get("kind") in {"static", "empirical"}, "Invalid evidence kind")
-    require(value.get("status") in {"passed", "failed", "unverified"}, "Invalid evidence status")
-    if value["status"] != "passed":
-        text(value.get("reason"), "failure/unverified reason")
-    if value["kind"] == "empirical":
-        text(value.get("command"), "command")
-        if value["status"] == "unverified":
-            require(value.get("exit_code") is None, "Unverified check must not claim an exit status")
-        else:
-            require(type(value.get("exit_code")) is int, "Missing actual exit code")
-            require((value["exit_code"] == 0) == (value["status"] == "passed"), "Exit/status mismatch")
-    else:
-        text(value.get("assertion"), "static assertion")
-    artifacts = value.get("artifact_paths")
-    require(isinstance(artifacts, list) and bool(artifacts), "Missing evidence artifacts")
-    for path in artifacts:
-        require(Path(path).is_absolute() and (historical or (file_check(path) if file_check else guard(path).is_file())),
-                f"Missing absolute artifact: {path}")
-    after = checked_manifest(guard(value["after_manifest"]), loader=loader)
-    match(checked_manifest(guard(value["before_manifest"]), loader=loader), after)
-    match_source(after, final, read_excludes)
+    return artifact_validation.evidence(value, final, read_excludes, historical=historical, guard=guard, loader=loader, file_check=file_check, require=require, text=text, checked_manifest=checked_manifest, match=match, match_source=match_source)
 
 
 def main():
@@ -1902,28 +1392,23 @@ def dispatch(args):
             return
         else:
             raise AssertionError(args.command)
-    elif args.command == "capture":
-        pinned = bool(args.read_exclude)
-        scope = guard_excluded_path(Path(args.scope).absolute(), args.repo, args.read_exclude, pinned=pinned)
-        out = guard_excluded_path(Path(args.out).absolute(), args.repo, args.read_exclude, pinned=pinned)
-        write_once(out, capture(args.repo, scope_paths(scope, pinned=pinned), args.exclude, args.read_exclude),
-                   pinned=pinned)
-    elif args.command == "project-ignored-dependencies":
-        write_once(args.out, project_ignored_dependencies(args.manifest, args.dependencies))
-    elif args.command == "baseline":
-        baseline(args.repo, args.baseline, args.path, pinned_directory=args.baseline,
-                 policies=getattr(args, "_read_policy", ()))
-    elif args.command == "delta":
-        write_once(args.out, delta(args.repo, args.baseline, scope_paths(args.scope)))
-    elif args.command == "match":
-        match(checked_manifest(args.left), checked_manifest(args.right))
-    elif args.command == "validate-findings":
-        findings(load(args.file), args.repo, args.round, checked_manifest(args.manifest),
-                 [load(path) for path in args.prior])
-    elif args.command == "validate-applied":
-        applied(load(args.file), load(args.findings))
     else:
-        evidence(load(args.file), checked_manifest(args.manifest))
+        access = state_operations.StateOperationsAccess(
+            applied=applied,
+            baseline=baseline,
+            capture=capture,
+            checked_manifest=checked_manifest,
+            delta=delta,
+            evidence=evidence,
+            findings=findings,
+            guard_excluded_path=guard_excluded_path,
+            load=load,
+            match=match,
+            project_ignored_dependencies=project_ignored_dependencies,
+            scope_paths=scope_paths,
+            write_once=write_once
+        )
+        return state_operations.dispatch(args, access=access)
     print("OK: " + args.command)
 
 

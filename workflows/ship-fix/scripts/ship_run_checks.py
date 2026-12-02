@@ -74,10 +74,7 @@ def checks_module():
 
 
 def write_text_once(state, path, text):
-    with state.open_directory(path.parent, create=True) as directory:
-        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+    state.write_text_exclusive(path, text)
 
 
 def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail, *,
