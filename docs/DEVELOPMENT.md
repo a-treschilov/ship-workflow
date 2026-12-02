@@ -2,6 +2,7 @@
 
 This repository is the source for the installed workflow snapshot. Changes here affect every project that
 installs the next tag, so keep behavior, tests, templates and documentation aligned in the same change.
+Follow the [code principles](CODE-PRINCIPLES.md) when designing and reviewing changes.
 
 ## Local loop
 

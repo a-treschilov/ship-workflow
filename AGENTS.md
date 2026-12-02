@@ -5,11 +5,13 @@ helpers. Projects install a pinned snapshot into their `.agents/` tree; this rep
 and keeps no run state.
 
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` and keep both entry points identical.
+Follow [`docs/CODE-PRINCIPLES.md`](docs/CODE-PRINCIPLES.md) when designing and reviewing code changes.
 
 ## Start here
 
 - [`docs/AI-CONTEXT.md`](docs/AI-CONTEXT.md) — short context pack and common tasks.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — components, state, evidence and invariants.
+- [`docs/CODE-PRINCIPLES.md`](docs/CODE-PRINCIPLES.md) — SOLID, domain modeling and clean-code principles.
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — change map, tests, roles, helpers and releases.
 - [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — install, upgrade, configuration and troubleshooting.
 - [`workflows/ship-fix/PROTOCOL.md`](workflows/ship-fix/PROTOCOL.md) — canonical lifecycle and artifact rules.

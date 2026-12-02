@@ -17,6 +17,7 @@ lifecycle helpers, host adapters for Claude Code and Codex, and an installer.
 3. [`docs/DEVELOPMENT.md`](DEVELOPMENT.md) for the change map and release process.
 4. [`workflows/ship-fix/PROTOCOL.md`](../workflows/ship-fix/PROTOCOL.md) before changing lifecycle behavior.
 5. [`AGENTS.md`](../AGENTS.md) for repository rules.
+6. [`docs/CODE-PRINCIPLES.md`](CODE-PRINCIPLES.md) for code design principles.
 
 ## Repository map
 

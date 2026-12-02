@@ -270,6 +270,7 @@ The full lifecycle, artifact schemas, budgets, telemetry, and historical compati
 Start with [`docs/README.md`](docs/README.md) for the reading order and source-of-truth map.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — package layout, runtime components, state and evidence model.
+- [`docs/CODE-PRINCIPLES.md`](docs/CODE-PRINCIPLES.md) — principles for code design and review.
 - [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — detailed install, upgrade, configuration, and troubleshooting.
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — development loop, tests, roles, helpers, and release process.
 - [`docs/AI-CONTEXT.md`](docs/AI-CONTEXT.md) — short context pack for coding agents working in this repository.

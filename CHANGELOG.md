@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Document code design, automated test coverage, and Boy Scout principles for contributors.
+
 ### Bug Fixes
 
 - Report invalid evidence batch inputs, duplicate outputs and publication failures as per-record errors.
