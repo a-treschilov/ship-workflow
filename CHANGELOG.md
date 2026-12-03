@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+- Keep prepared but unchanged files out of touched scope and validate first-touch baselines for changed paths.
 - Restrict Codex run accounting and orchestration metrics to the selected session when overriding a session.
 
 ## v1.14.1 - 2026-12-02

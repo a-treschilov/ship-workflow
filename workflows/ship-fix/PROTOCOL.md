@@ -376,6 +376,21 @@ artifacts that recorded them.
 Before first edit/delete/rename (both paths):
 `python3 -I -B HELPER_PATH baseline --repo REPO_PATH --baseline BASELINE_DIR --path RELATIVE_PATH`.
 Union every changed/deleted path into touched-files; never shrink it or overwrite baseline records.
+The implementer helper's `begin-edit` records a prepared path and its baseline without adding it to
+the touched array. A newly created baseline must match the initialized source manifest. An existing
+first-touch record remains the comparison base for later edits, including from-review repairs.
+After the writer stops, run `ship_artifacts.py scope-check` before source capture,
+capsule sealing or a transition, including when a repair is interrupted. The check confirms prepared
+paths whose current state differs from their first-touch baseline, accumulates them in touched-files,
+and checks for unowned or out-of-scope changes. Once confirmed, a path stays in touched-files even if
+later restored. A path restored before the check is not added. The helper keeps a run-local journal
+beside the touched array so an interrupted update can be retried. Previous run artifacts retain their
+recorded format and scope. Non-Git scope-check requires an initialized source manifest and enumerated
+source dependencies, so it can compare the current files with their recorded starting states.
+If the check finds another ownership violation, it retains the observed authorized changes and returns
+failure until that violation is resolved.
+When a repo task uses a separate scope file, include every confirmed touched path in that file before
+capturing source and publishing a transition. A replacement scope file must retain confirmed paths.
 `capture --repo ... --scope SOURCE_SCOPE --out UNIQUE_MANIFEST` and
 `delta --repo ... --scope TOUCHED_FILES_OUT --baseline ... --out UNIQUE_DELTA` remain available.
 The helper compares against initial source and blocks changed paths outside writable scope or baselines

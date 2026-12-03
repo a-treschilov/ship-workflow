@@ -157,6 +157,7 @@ class FirstRunTests(unittest.TestCase):
                 "import subprocess, sys\n"
                 "def count(path):\n    return subprocess.check_output([sys.executable, 'count_lines.py', path], text=True).strip()\n"
                 "assert count('empty.txt') == '0'\nassert count('nonempty.txt') == '2'\nprint('fixture assertions passed')\n")
+            run(["python3", "-I", "-B", artifacts, "--task", task, "scope-check"], project)
             matrix = save("matrix.json", artifact(criteria=[{"criterion_id": "fix.ac-1", "implementation": "count_lines.py",
                 "assertion": "exact empty and nonempty outputs", "status": "unverified", "reason": "independent acceptance pending", "evidence_paths": []}]))
             capsule = save("capsule-draft.json", {"task": "Fix the empty file count", "decisions": ["Use splitlines"],

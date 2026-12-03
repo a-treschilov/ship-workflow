@@ -469,6 +469,50 @@ def transition(contract_path, repo, request_path, out, *, access):
     require(guarded_resolve(Path(out).absolute(), value) == output, "Transition output must be next immutable state")
     scope_path = request.get("scope_path", previous.get("scope_path"))
     scope = scope_input(scope_path, value)
+    journal = None
+    journal_baseline = request.get("baseline_dir", previous.get("baseline_dir"))
+    if previous.get("baseline_dir"):
+        require(isinstance(journal_baseline, str) and Path(journal_baseline).is_absolute()
+                and guarded_resolve(Path(journal_baseline), value) ==
+                guarded_resolve(Path(previous["baseline_dir"]), value),
+                "Cannot remove or replace first-touch baseline")
+    if journal_baseline:
+        policies = read_policy(value)
+        journal_scope = guarded_resolve(Path(scope_path).absolute(), value)
+        journal_root = guarded_resolve(Path(value["repo_paths"][repo]).absolute(), value)
+        journal_baseline = guarded_resolve(Path(journal_baseline).absolute(), value)
+        registry = pinned_directory / "scope-journals" / ("repo-" + state.digest(str(journal_scope)) + ".json")
+        registry = state.guard_excluded_paths(registry, policies, pinned=True)
+        if state.guarded_exists(registry, policies):
+            binding = state.touched_scope.load_json(state, registry, policies)
+            require(isinstance(binding, dict) and binding.get("scope_file") == str(journal_scope)
+                    and binding.get("baseline") == str(journal_baseline) and binding.get("root") == str(journal_root),
+                    "Repository touched journal binding differs")
+            journal_scope = guarded_resolve(Path(binding["touched"]).absolute(), value)
+        journal_exact = journal_scope == guarded_resolve(Path(scope_path).absolute(), value)
+        journal = state.touched_scope.read(state, journal_scope, repo, journal_root, journal_baseline, policies)
+        if state.guarded_exists(registry, policies):
+            require(journal is not None, "Missing repository touched journal")
+        if journal:
+            observed = state.touched_scope.observations(state, journal, journal_root, journal_baseline, policies)
+            journal_names = source_names(value, repo)
+            expected = journal_names.keys(journal["initial"] | journal["confirmed"])
+            require((journal_names.keys(scope) == expected if journal_exact else expected <= journal_names.keys(scope)),
+                    "Touched scope differs from confirmed changes; run scope-check")
+            require(journal_names.keys(observed) <= journal_names.keys(journal["confirmed"] | journal["initial"]),
+                    "Prepared source changed without scope-check")
+        for touched_path, tracked in state.touched_scope.repository_journals(
+                state, pinned_directory / "scope-journals", repo, journal_root, journal_baseline, policies):
+            tracked_names = source_names(value, repo)
+            expected = tracked_names.keys(tracked["initial"] | tracked["confirmed"])
+            observed = state.touched_scope.observations(state, tracked, journal_root, journal_baseline, policies)
+            require(tracked_names.keys(scope_input(touched_path, value)) == expected
+                    and expected <= tracked_names.keys(scope) and tracked_names.keys(observed) <= expected,
+                    "Repository scope omits confirmed or pending changes; run scope-check")
+    else:
+        state.touched_scope.repository_journals(
+            state, pinned_directory / "scope-journals", repo,
+            guarded_resolve(Path(value["repo_paths"][repo]).absolute(), value), None, read_policy(value))
     source_path = request.get("source_manifest")
     exclusions = previous.get("excludes", request.get("excludes", []))
     dependency_scope_path = request.get("source_scope_path", previous.get("source_scope_path", scope_path))
@@ -511,6 +555,11 @@ def transition(contract_path, repo, request_path, out, *, access):
     initial_path = previous.get("initial_manifest", source_path)
     initial = manifest(value, repo, initial_path)
     names = source_names(value, repo)
+    if before == "needs-fix" and status == "blocked":
+        additions = names.keys(scope) - names.keys(previous.get("scope", []))
+        observed = names.changed(event_manifest(value, repo, previous), final, missing=state.MISSING)
+        confirmed = names.keys(journal["confirmed"]) if journal else set()
+        require(additions <= observed | confirmed, "Blocked scope includes unconfirmed paths")
     review_base_seals = []
     if (value.get("original_review_base", {}).get("repo") == repo
             and (status == "initialized" or (events and set(scope) - set(events[0][2].get("scope", []))))):
@@ -637,15 +686,21 @@ def transition(contract_path, repo, request_path, out, *, access):
     if changed and not value.get("from_review"):
         baseline_dir = data.get("baseline_dir")
         require(isinstance(baseline_dir, str) and Path(baseline_dir).is_absolute(), "Missing first-touch baseline directory")
-        delta = state.delta(value["repo_paths"][repo], baseline_dir, scope)
+        state.delta(value["repo_paths"][repo], baseline_dir, scope)
         if value.get("original_review_base", {}).get("repo") == repo:
             sealed += successor_review_base(value, repo, contract_path, scope, baseline_dir)
             review_initial = manifest(value, repo, value["original_review_base"]["initial_manifest"])
         else:
             review_initial = initial
         initial_files = names.files(review_initial["files"])
-        for entry in delta["changes"]:
-            require(entry["before"] == initial_files.get(names.key(entry["path"]), state.MISSING),
+        guard = lambda item: state.guard_excluded_paths(Path(item).absolute(), read_policy(value),
+                                                        pinned=bool(read_policy(value)))
+        baseline_root = guarded_resolve(Path(value["repo_paths"][repo]).absolute(), value)
+        baseline_directory = guarded_resolve(Path(baseline_dir).absolute(), value)
+        for path in changed & names.keys(scope):
+            record = state.baseline_record(baseline_root, baseline_directory, path, guard=guard,
+                                           pinned=bool(read_policy(value)))
+            require(record is not None and record["state"] == initial_files.get(names.key(path), state.MISSING),
                     "First-touch baseline differs from run start; resolve concurrent edits")
     context = TransitionEvidenceContext(
         accepting=accepting,
@@ -700,5 +755,27 @@ def transition(contract_path, repo, request_path, out, *, access):
     check_gate_sources_current(lineage.cache)
     if is_grant_transition:
         validate_history(contract_path, repo, _candidate=(data["sequence"], expected_out, data))
+    if journal:
+        latest_journal = state.touched_scope.read(state, journal_scope, repo, journal_root, journal_baseline, policies)
+        require(latest_journal is not None, "Touched journal is missing")
+        observed = state.touched_scope.observations(state, latest_journal, journal_root, journal_baseline, policies)
+        expected = names.keys(latest_journal["initial"] | latest_journal["confirmed"])
+        require(names.keys(scope_input(scope_path, value)) == names.keys(scope)
+                and (names.keys(scope) == expected if journal_exact else expected <= names.keys(scope))
+                and names.keys(observed) <= names.keys(latest_journal["initial"] | latest_journal["confirmed"]),
+                "Touched scope changed during transition")
+        fresh(value, repo, source_path, sorted(set(scope) | set(dependency_scope)), exclusions)
+    if journal_baseline:
+        tracked_journals = state.touched_scope.repository_journals(
+            state, pinned_directory / "scope-journals", repo, journal_root, journal_baseline, policies)
+        for touched_path, tracked in tracked_journals:
+            expected = names.keys(tracked["initial"] | tracked["confirmed"])
+            observed = state.touched_scope.observations(state, tracked, journal_root, journal_baseline, policies)
+            require(names.keys(scope_input(touched_path, value)) == expected and expected <= names.keys(scope)
+                    and names.keys(observed) <= expected, "Repository touched scope changed during transition")
+        if tracked_journals and not journal:
+            require(names.keys(scope_input(scope_path, value)) == names.keys(scope),
+                    "Repository scope changed during transition")
+            fresh(value, repo, source_path, sorted(set(scope) | set(dependency_scope)), exclusions)
     state.write_once(output, data, pinned=True)
     return data

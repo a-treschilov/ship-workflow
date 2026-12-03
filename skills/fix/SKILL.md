@@ -92,6 +92,7 @@ Include the protocol's `SHIP_USAGE` marker with the actual run directory and pha
 If a nonblocking dispatch returns an agent ID before the hook records it, use `usage-dispatch` as specified in the protocol.
 Stop/report exact spawn error, never substitute a model or launch a nested agent runner. Save the original instance
 ID as original_agent_id. For repo review-fix use review-fix-next below. For other repairs follow protocol "Author rotation". Prepare TASK_PATH with `init-task` and seal the returned capsule with the actual agent ID.
+After the writer stops, including interruption, run `ship_artifacts.py --task TASK_PATH scope-check` before capturing source, sealing a capsule or recording a transition. This confirms changed prepared paths in the touched array.
 Wrap all phases/resumes/checkpoints with protocol telemetry; actual IDs only, unknown usage is unknown.
 Record actual original_agent_id on implemented. For each newly dispatched repair choose a new unique phase_id:
 phase-start before the host's continuation capability or fresh spawn → wait for the specific actual result (delivery

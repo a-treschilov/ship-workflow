@@ -85,6 +85,7 @@ The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`; 
 commands are dispatched by `workflows/ship-fix/lib/state_operations.py`.
 Its finding, disposition and evidence record validators are in `workflows/ship-fix/lib/artifact_validation.py`.
 First-touch baseline capture and source comparison are in `workflows/ship-fix/lib/baseline.py`.
+Prepared paths and cumulative confirmed touched-scope records are in `workflows/ship-fix/lib/touched_scope.py`.
 Git index and configuration parsing for guarded capture is in `workflows/ship-fix/lib/git_index.py`.
 Isolated Git metadata and worktree capture is in `workflows/ship-fix/lib/git_capture.py`.
 Contract rule validation is in `workflows/ship-fix/lib/contract_rules.py`. Codex transcript discovery and
