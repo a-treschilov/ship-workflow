@@ -2519,6 +2519,7 @@ def digest_access():
         delivery_status=delivery_status,
         digest=digest,
         guard_path=guard_path,
+        guarded_bytes=guarded_bytes,
         guarded_exists=guarded_exists,
         guarded_load=guarded_load,
         guarded_names=guarded_names,

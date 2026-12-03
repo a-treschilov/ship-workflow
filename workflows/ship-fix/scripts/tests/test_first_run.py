@@ -1,5 +1,6 @@
 """Exercise the installed first-run path with deterministic test roles."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -156,6 +157,7 @@ class FirstRunTests(unittest.TestCase):
                 "import subprocess, sys\n"
                 "def count(path):\n    return subprocess.check_output([sys.executable, 'count_lines.py', path], text=True).strip()\n"
                 "assert count('empty.txt') == '0'\nassert count('nonempty.txt') == '2'\nprint('fixture assertions passed')\n")
+            run(["python3", "-I", "-B", artifacts, "--task", task, "scope-check"], project)
             matrix = save("matrix.json", artifact(criteria=[{"criterion_id": "fix.ac-1", "implementation": "count_lines.py",
                 "assertion": "exact empty and nonempty outputs", "status": "unverified", "reason": "independent acceptance pending", "evidence_paths": []}]))
             capsule = save("capsule-draft.json", {"task": "Fix the empty file count", "decisions": ["Use splitlines"],
@@ -203,9 +205,17 @@ class FirstRunTests(unittest.TestCase):
             self.assertIn("Missing rubric pass", rejected.stderr)
             phase("review", "end", "test-reviewer")
             move("reviewed", review_path=str(review))
-            phase("gates", "start")
-            gate = test_proof("gate", "gate.tests")
-            phase("gates", "end")
+            gate_runner = ".agents/workflows/ship-fix/scripts/ship_run_checks.py"
+            gate_output = run(["python3", "-I", "-B", gate_runner, "gates", "--contract", contract_path,
+                               "--repo", "app", "--scope", scope, "--out-dir", run_dir / "gate-output",
+                               "--phase-id", "gates", "--format", "json"], project)
+            gate_summary = json.loads(gate_output.stdout)["repos"]["app"]
+            self.assertEqual("passed", gate_summary["phase_status"])
+            gate_check = gate_summary["checks"]["gate.tests"]
+            self.assertEqual(("passed", 0), (gate_check["status"], gate_check["exit_code"]))
+            gate = Path(gate_check["evidence"]["path"])
+            self.assertEqual(gate_check["evidence"]["sha256"],
+                             hashlib.sha256(gate.read_bytes()).hexdigest())
             move("gates-passed", gate_evidence_paths=[str(gate)])
             proof = test_proof("acceptance", "fix.ac-1")
             assessment = save("assessment.json", artifact(producer="orchestrator", requirements_match=True,

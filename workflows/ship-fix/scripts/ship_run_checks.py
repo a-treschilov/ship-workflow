@@ -21,8 +21,11 @@ resources (for example a preflight check that exits non-zero when a scratch DB i
 immediately-before-run observations to the run. Existing outputs are never overwritten (write-once).
 """
 import argparse
+import contextlib
 import fcntl
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -78,7 +81,7 @@ def write_text_once(state, path, text):
 
 
 def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail, *,
-              deliverable_manifest=None, slice_id=None, schedule=None, progress=None):
+              deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None):
     repo_path = contract["repo_paths"][repo]
     workflow = workflow_module()
     if contract.get("external_stores") or workflow.staged_deliverables(contract, repo) or deliverable_manifest:
@@ -124,10 +127,15 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
         inputs, observed = workflow.before_check_inputs(contract, repo, check, out_dir / f"{cid}-inputs",
                                                         pinned_out_dir=out_dir / f"{cid}-inputs")
         done = run(check["argv"], cwd=repo_path)
+        if summary is not None:
+            summary[cid].update(status="unverified", exit_code=done.returncode,
+                                reason="execution completed; evidence recording did not complete")
         if progress is not None:
             progress[cid].update(status="unverified", exit_code=done.returncode,
                                  reason="execution completed; evidence recording did not complete")
         write_text_once(workflow.state, log, sanitize((done.stdout + "\n--- stderr ---\n" + done.stderr).encode()))
+        if summary is not None:
+            summary[cid]["log"] = workflow.artifact_reference(log, contract)
         write_text_once(workflow.state, marker, f"{done.returncode}\n")
         inputs, bindings = workflow.after_check_inputs(contract, check, inputs, observed)
         workflow.require(delivery == workflow.check_delivery(contract, repo, group, deliverable_manifest, slice_item=item),
@@ -160,7 +168,23 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
         if progress is None:
             print(f"{cid}: exit={done.returncode} {note[0]}", flush=True)
         if rec.returncode != 0:
+            if summary is not None:
+                summary[cid]["reason"] = f"record-evidence refused: {note[0]}"
             raise SystemExit(f"{cid}: record-evidence refused: {note[0]}")
+        if summary is not None:
+            record_path = out_dir / f"{cid}-record.json"
+            record_bytes = workflow.guarded_bytes(record_path, contract)
+            record = json.loads(record_bytes)
+            if record.get("artifact_hashes", {}).get(str(log)) != summary[cid]["log"]["sha256"]:
+                summary[cid]["reason"] = "log changed while recording evidence"
+                raise ValueError(f"{cid}: {summary[cid]['reason']}")
+            summary[cid]["evidence"] = {"path": str(record_path),
+                                        "sha256": hashlib.sha256(record_bytes).hexdigest()}
+            summary[cid]["status"] = status
+            if status == "failed":
+                summary[cid]["reason"] = body["reason"]
+            else:
+                summary[cid].pop("reason", None)
         if progress is not None:
             progress[cid]["status"] = status
             progress[cid].pop("reason", None)
@@ -169,25 +193,30 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
     return results
 
 
-def required_results(contract, repo, wanted):
-    checks = contract["required_gates"][repo]
-    available = {check["id"] for check in checks}
-    if not wanted <= available:
+def summarize_checks(contract, repo, group, wanted):
+    """Prepare status entries without claiming execution or evidence success."""
+    checks = contract[group][repo]
+    identifiers = {item["id"] for item in checks}
+    if not wanted <= identifiers:
         raise SystemExit("Unknown check id requested")
-    selected = wanted or available
-    gate_results = {}
+    entries = {}
     for check in checks:
-        cid = check["id"]
-        entry = {"selected": cid in selected, "status": "not-selected", "exit_code": None}
-        if cid in selected:
-            if "argv" in check:
-                entry.update(status="not-run", reason="execution did not complete")
-            else:
-                action = ("Run the declared command independently and record evidence with record-evidence"
-                          if check["kind"] == "empirical" else
-                          "Perform the declared inspection independently and record evidence with record-evidence")
-                entry.update(status="unsupported", action=action)
-        gate_results[cid] = entry
+        selected = not wanted or check["id"] in wanted
+        entry = {"selected": selected, "status": "not-selected", "exit_code": None}
+        if selected and "argv" in check:
+            entry.update(status="not-run", reason="execution did not complete")
+        elif selected:
+            action = ("Run the declared command independently and record evidence with record-evidence"
+                      if check["kind"] == "empirical" else
+                      "Perform the declared inspection independently and record evidence with record-evidence")
+            entry.update(status="unsupported", action=action)
+        entries[check["id"]] = entry
+    return entries
+
+
+def required_results(contract, repo, wanted):
+    gate_results = summarize_checks(contract, repo, "required_gates", wanted)
+    selected = {cid for cid, result in gate_results.items() if result["selected"]}
     return selected, gate_results
 
 
@@ -367,7 +396,7 @@ def report_required(gate_results, stop_on_fail):
 
 
 def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=False,
-          session_id=None, at=None):
+          session_id=None, at=None, summary=None):
     contract = json.loads(Path(contract_path).read_text())
     if repo not in contract["repo_paths"]:
         raise SystemExit("Unknown repo")
@@ -375,6 +404,9 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
     wanted = {i for i in ids.split(",") if i}
     checks = contract["required_gates"][repo]
     selected, gate_results = required_results(contract, repo, wanted)
+    if summary is not None:
+        summary.update(repo=repo, phase_id=phase_id, phase_status=None,
+                       checks=summarize_checks(contract, repo, "required_gates", wanted))
     workflow.mark_work_started(contract_path, repo)
     run_dir = Path(contract_path).resolve().parent
     start_path = run_dir / "telemetry" / f"{phase_id}-start.json"
@@ -384,12 +416,14 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
     try:
         runnable = {cid for cid in selected if gate_results[cid]["status"] == "not-run"}
         results = run_group(contract_path, contract, repo, scope, out_dir, "required_gates", runnable, stop_on_fail,
-                            progress=gate_results) if runnable else {}
-    except (Exception, SystemExit):
+                            progress=gate_results, summary=summary["checks"] if summary is not None else None) if runnable else {}
+    except (Exception, SystemExit) as error:
         report_required(gate_results, stop_on_fail)
         record_gate_boundary(workflow, contract_path, end_path, phase_id=phase_id, phase="gates",
                              event="phase-end", repo=repo, status="blocked",
                              end_reason="unknown", session_id=session_id, gate_results=gate_results)
+        if summary is not None:
+            summary.update(phase_status="blocked", reason=str(error))
         raise
     report_required(gate_results, stop_on_fail)
     selected_passed = all(gate_results[cid]["status"] == "passed" for cid in selected)
@@ -398,6 +432,12 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
     record_gate_boundary(workflow, contract_path, end_path, phase_id=phase_id, phase="gates",
                          event="phase-end", repo=repo, status=phase_status, end_reason="done",
                          session_id=session_id, gate_results=gate_results)
+    if summary is not None:
+        summary["phase_status"] = phase_status
+        if stop_on_fail and any(result["status"] == "failed" for result in summary["checks"].values()):
+            for entry in summary["checks"].values():
+                if entry["status"] == "not-run":
+                    entry["reason"] = "stopped after a failed check"
     count = sum(entry["status"] == "passed" for entry in gate_results.values())
     if wanted:
         print(f"gates: {count}/{len(selected)} selected checks passed", flush=True)
@@ -406,7 +446,7 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
 
 
 def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template="{repo}-gates-1",
-                    ids="", stop_on_fail=False, session_id=None, at=None):
+                    ids="", stop_on_fail=False, session_id=None, at=None, summary=None):
     contract = json.loads(Path(contract_path).read_text())
     repo_list = (list(contract["repos"]) if repos is None
                  else [r.strip() for r in repos.split(",") if r.strip()])
@@ -418,6 +458,9 @@ def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template=
     scope_dir = Path(scope_dir)
     results = {}
     for repo in repo_list:
+        repo_summary = {} if summary is not None else None
+        if summary is not None:
+            summary["repos"][repo] = repo_summary
         scope = scope_dir / f"{repo}-scope.json"
         if not scope.is_file():
             raise SystemExit(f"Missing scope for {repo}: {scope}")
@@ -425,10 +468,12 @@ def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template=
         repo_out = Path(out_dir) / repo
         try:
             _, status = gates(contract_path, repo, str(scope), str(repo_out), phase_id,
-                              ids, stop_on_fail, session_id, at)
+                              ids, stop_on_fail, session_id, at, repo_summary)
             phase_end = Path(contract_path).resolve().parent / "telemetry" / f"{phase_id}-end.json"
             phase_status = json.loads(phase_end.read_text())["status"]
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as error:
+            if repo_summary is not None:
+                repo_summary.update(phase_status="blocked", reason=str(error))
             if stop_on_fail:
                 raise
             status = "blocked"
@@ -475,7 +520,44 @@ def main():
     parser.add_argument("--phase-id-template", default="{repo}-gates-1")
     parser.add_argument("--session-id")
     parser.add_argument("--at")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args()
+    if args.format == "text":
+        execute(args)
+        return
+    if args.command not in {"checks", "gates"}:
+        raise SystemExit("--format json is available for checks and gates")
+    summary = {"command": args.command, "status": "blocked", "repos": {}}
+    error = None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            execute(args, summary)
+        code = 0
+    except SystemExit as exc:
+        code = exc.code if type(exc.code) is int else 1
+        if exc.code is not None and type(exc.code) is not int:
+            error = str(exc.code)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        code = 1
+        error = str(exc)
+    summary["exit_code"] = code
+    entries = [entry for repo in summary["repos"].values() for entry in repo.get("checks", {}).values()
+               if entry.get("selected")]
+    incomplete = any(entry.get("status") in {"not-run", "unsupported", "unverified"} for entry in entries)
+    incomplete = incomplete or any(repo.get("phase_status") == "blocked" for repo in summary["repos"].values())
+    if code:
+        summary["status"] = "failed"
+    elif incomplete:
+        summary["status"] = "incomplete"
+    else:
+        summary["status"] = "passed"
+    if error:
+        summary["reason"] = error
+    print(json.dumps(summary, separators=(",", ":"), ensure_ascii=False))
+    sys.exit(code)
+
+
+def execute(args, summary=None):
     if args.command == "recovery-evidence":
         if not all((args.repo, args.recovery_phase_id, args.finding_id, args.phase_id, args.argv_json,
                     args.assertion, args.environment, args.data_scope)):
@@ -507,15 +589,18 @@ def main():
         if args.repo:
             if not args.scope or not args.phase_id:
                 raise SystemExit("gates --repo requires --scope and --phase-id")
+            repo_summary = {} if summary is not None else None
+            if summary is not None:
+                summary["repos"][args.repo] = repo_summary
             _, status = gates(args.contract, args.repo, args.scope, args.out_dir, args.phase_id,
-                              args.ids, args.stop_on_fail, args.session_id, args.at)
+                              args.ids, args.stop_on_fail, args.session_id, args.at, repo_summary)
             sys.exit(0 if status == "passed" else 1)
         if args.all_repos or args.repos:
             run_dir = Path(args.contract).resolve().parent
             scope_dir = args.scope_dir or str(run_dir / "inputs")
             _, status = gates_all_repos(args.contract, args.repos, scope_dir, args.out_dir,
                                         args.phase_id_template, args.ids, args.stop_on_fail,
-                                        args.session_id, args.at)
+                                        args.session_id, args.at, summary)
             sys.exit(0 if status == "passed" else 1)
         raise SystemExit("gates requires --repo or --all-repos/--repos")
     if not args.group:
@@ -524,24 +609,36 @@ def main():
     if not args.repo or not args.scope:
         raise SystemExit("checks requires --repo and --scope")
     wanted = {i for i in args.ids.split(",") if i}
+    check_summary = None
+    if summary is not None:
+        check_summary = summarize_checks(contract, args.repo, args.group, wanted)
+        summary["repos"][args.repo] = {"repo": args.repo, "group": args.group, "checks": check_summary}
     if args.group == "required_gates":
         selected, gate_results = required_results(contract, args.repo, wanted)
         runnable = {cid for cid in selected if gate_results[cid]["status"] == "not-run"}
         try:
             run_group(args.contract, contract, args.repo, args.scope, args.out_dir, args.group,
                       runnable, args.stop_on_fail, deliverable_manifest=args.deliverable_manifest,
-                      slice_id=args.slice, schedule=args.schedule, progress=gate_results)
+                      slice_id=args.slice, schedule=args.schedule, progress=gate_results, summary=check_summary)
         except (Exception, SystemExit):
             report_required(gate_results, args.stop_on_fail)
             raise
         report_required(gate_results, args.stop_on_fail)
+        if check_summary is not None:
+            for cid, result in gate_results.items():
+                if result["status"] == "not-run" and result.get("reason"):
+                    check_summary[cid]["reason"] = result["reason"]
         count = sum(result["status"] == "passed" for result in gate_results.values())
         print(f"checks: {count}/{len(selected)} selected checks passed; "
               f"{count}/{len(gate_results)} required checks passed", flush=True)
         sys.exit(0 if all(gate_results[cid]["status"] == "passed" for cid in selected) else 1)
     results = run_group(args.contract, contract, args.repo, args.scope, args.out_dir,
                         args.group, wanted, args.stop_on_fail, deliverable_manifest=args.deliverable_manifest,
-                        slice_id=args.slice, schedule=args.schedule)
+                        slice_id=args.slice, schedule=args.schedule, summary=check_summary)
+    if check_summary is not None and args.stop_on_fail and any(code != 0 for code, _ in results.values()):
+        for entry in check_summary.values():
+            if entry["status"] == "not-run":
+                entry["reason"] = "stopped after a failed check"
     sys.exit(0 if all(code == 0 for code, _ in results.values()) else 1)
 
 

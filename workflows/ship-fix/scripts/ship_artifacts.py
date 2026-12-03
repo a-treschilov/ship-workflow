@@ -6,7 +6,7 @@ the implementer's JSON input. Every output is write-once. Check commands come fr
 so a run cannot quietly substitute a weaker command for a declared one.
 
 Task file (written by the orchestrator, read-only here), absolute paths:
-  contract, repo, repo_path, baseline_dir, touched (JSON array file, updated by begin-edit), write_scope
+  contract, repo, repo_path, baseline_dir, touched (JSON array file), write_scope
   (list of patterns), evidence_dir; optional: scope_file (repo) or slice_id, source_scope, findings + round_dir.
 Created by `init-task` (orchestrator, before each spawn); `capsule-check` needs no task file.
   source_scope (JSON array file of dependency paths included in run manifests).
@@ -108,18 +108,58 @@ def backup_for(task, path):
     return max(numbered)[1] if numbered else None
 
 
-def begin_edit(task, paths):
+def begin_edit(task, paths, *, work_started=False):
     root = Path(task["repo_path"]).resolve()
     names = state.PathNames(root)
-    touched = set(task["touched_list"])
     for path in paths:
         require_readable(task, path)
         require(workflow.in_scope(path, task["write_scope"], names), f"Outside write_scope: {path}")
-    workflow.mark_work_started(task["contract"], task["repo"])
+    if not work_started:
+        workflow.mark_work_started(task["contract"], task["repo"])
+    journal = state.touched_scope.create(state, task["_pinned_touched"], task["repo"], root,
+                                         task["_pinned_baseline_dir"], task["read_policy"])
+    if task.get("slice_id"):
+        registry = (Path(task["contract"]).resolve().parent / task["repo"] / "scope-journals" /
+                    (state.digest(task["slice_id"]) + ".json"))
+        registry = state.guard_excluded_paths(registry, task["read_policy"], pinned=True)
+        binding = {"slice_id": task["slice_id"], "scope": str(task["_pinned_touched"]),
+                   "baseline": str(task["_pinned_baseline_dir"]), "root": str(root)}
+        if state.guarded_exists(registry, task["read_policy"]):
+            require(state.touched_scope.load_json(state, registry, task["read_policy"]) == binding,
+                    "Slice touched journal cannot be replaced")
+        else:
+            state.write_once(registry, binding, pinned=True)
+    elif task.get("scope_file"):
+        scope_file = workflow.guarded_resolve(Path(task["scope_file"]).absolute(), task_load(task, task["contract"]))
+        registry = (Path(task["contract"]).resolve().parent / task["repo"] / "scope-journals" /
+                    ("repo-" + state.digest(str(scope_file)) + ".json"))
+        registry = state.guard_excluded_paths(registry, task["read_policy"], pinned=True)
+        binding = {"scope_file": str(scope_file), "touched": str(task["_pinned_touched"]),
+                   "baseline": str(task["_pinned_baseline_dir"]), "root": str(root)}
+        if state.guarded_exists(registry, task["read_policy"]):
+            require(state.touched_scope.load_json(state, registry, task["read_policy"]) == binding,
+                    "Repository touched journal cannot be replaced")
+        else:
+            state.write_once(registry, binding, pinned=True)
+    events = workflow.history(Path(task["contract"]).resolve().parent / task["repo"])
+    initial_files = None
+    if events:
+        initial = state.checked_manifest(events[0][2]["initial_manifest"],
+                                         loader=lambda path: task_load(task, path))
+        initial_files = names.files(initial["files"])
+    guard = lambda item: state.guard_excluded_paths(Path(item).absolute(), task["read_policy"], pinned=True)
     for path in paths:
+        existing = state.baseline_record(root, task["_pinned_baseline_dir"], path, guard=guard, pinned=True)
+        source = state.safe_path(root.resolve(), path, guard=guard)
+        if existing is None and initial_files is not None:
+            require(state.file_state(source, pinned=True) == initial_files.get(names.key(path), state.MISSING),
+                    "First-touch baseline differs from run start; resolve concurrent edits")
         state.baseline(root, task["baseline_dir"], path, pinned_directory=task["_pinned_baseline_dir"],
                        policies=task["read_policy"])
-        source = state.safe_path(root.resolve(), path)
+        record = state.baseline_record(root, task["_pinned_baseline_dir"], path, guard=guard, pinned=True)
+        if existing is None and initial_files is not None:
+            require(record is not None and record["state"] == initial_files.get(names.key(path), state.MISSING),
+                    "First-touch baseline differs from run start; resolve concurrent edits")
         if source.is_file():
             folder = task["_pinned_evidence_dir"] / "backups" / Path(path).parent
             with state.open_directory(folder, create=True) as directory:
@@ -136,14 +176,9 @@ def begin_edit(task, paths):
                     handle.write(workflow.guarded_bytes(source, {"_read_policy": task["read_policy"]}))
             target = Path(task["evidence_dir"]) / "backups" / Path(path).parent / name
             print(f"backup {path} -> {target}")
-        touched.add(path)
-    touched_path = task["_pinned_touched"]
-    with state.open_directory(touched_path.parent, create=True) as directory:
-        fd = os.open(touched_path.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-                     0o666, dir_fd=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(sorted(touched), indent=2) + "\n")
-    print(f"begin-edit ok: {len(paths)} path(s), touched={len(touched)}")
+        state.touched_scope.write_record(state, journal, "prepared", path,
+                                         {"path": path, "baseline": record}, task["read_policy"])
+    print(f"begin-edit ok: {len(paths)} path(s)")
 
 
 def check_file(task, paths):
@@ -197,7 +232,13 @@ def run(task, name, argv, check, deliverable_manifest=None):
     require(argv, "Give --check ID or argv after --")
     workflow.mark_work_started(task["contract"], task["repo"])
     dependencies, excludes = workflow.capture_policy(task["contract"], task["repo"])
-    scope = sorted(set(task["touched_list"]) | set(task["source_scope_list"]) | set(dependencies))
+    journal = state.touched_scope.read(state, task["_pinned_touched"], task["repo"],
+                                       Path(task["repo_path"]).resolve(), task["_pinned_baseline_dir"],
+                                       task["read_policy"])
+    observed = (state.touched_scope.observations(state, journal, Path(task["repo_path"]).resolve(),
+                                                  task["_pinned_baseline_dir"], task["read_policy"])
+                if journal else set())
+    scope = sorted(set(task["touched_list"]) | observed | set(task["source_scope_list"]) | set(dependencies))
     root = task["repo_path"]
     before = state.capture(root, scope, excludes, task.get("read_excludes", []), policies=task.get("read_policy", ()))
     before_path = evidence / "runs" / f"{name}-before.json"
@@ -220,6 +261,12 @@ def run(task, name, argv, check, deliverable_manifest=None):
         require(delivery == workflow.deliverable_binding(contract, repo, deliverable_manifest, slice_item=item)[0],
                 "Deliverable version changed during execution")
     references = workflow.execution_references(inputs, input_bindings, delivery)
+    if journal:
+        after_observed = state.touched_scope.observations(state, journal, Path(task["repo_path"]).resolve(),
+                                                          task["_pinned_baseline_dir"], task["read_policy"])
+        names = state.PathNames(Path(root).resolve())
+        require(names.keys(after_observed) <= names.keys(scope),
+                "A prepared path changed during the check; run scope-check before retrying")
     after = state.capture(root, scope, excludes, task.get("read_excludes", []), policies=task.get("read_policy", ()))
     after_path = evidence / "runs" / f"{name}-after.json"
     state.write_once(pinned_evidence(task, after_path), after, pinned=True)
@@ -485,37 +532,50 @@ def scope_check(task):
               state.guard_excluded_path(root / ".git", root, read_excludes, pinned=pinned))
     try:
         state.capture_lstat(marker) if pinned else marker.stat()
+        is_git = True
     except FileNotFoundError:
-        print("scope-check skipped: non-git source root")
-        return
+        is_git = False
     events = workflow.history(Path(task["contract"]).resolve().parent / task["repo"])
     names = state.PathNames(root.resolve(), read_excludes)
+    journal = state.touched_scope.read(state, task["_pinned_touched"], task["repo"], root.resolve(),
+                                       task["_pinned_baseline_dir"], policies)
+    observed = state.touched_scope.observations(state, journal, root.resolve(), task["_pinned_baseline_dir"], policies) if journal else set()
+    touched = set(task["touched_list"])
+    prepared = set(journal["prepared"]) if journal else set()
+    if journal:
+        expected = journal["initial"] | journal["confirmed"]
+        require(touched <= expected, "Touched scope contains unconfirmed paths")
+        touched |= expected | observed
     changed = None
     if events:
         initial_path = events[0][2].get("initial_manifest")
         require(initial_path, "Initialized state lacks initial manifest")
         initial = state.checked_manifest(initial_path)
         dependencies, excludes = workflow.capture_policy(task["contract"], task["repo"])
-        scope = sorted(set(initial["files"]) | set(task["touched_list"]) | set(dependencies))
+        scope = sorted(set(initial["files"]) | touched | prepared | set(dependencies))
         current = state.capture(root, scope, excludes, read_excludes, policies=policies)
         require(initial["repo_path"] == current["repo_path"], "Initial manifest belongs to another repo")
         path_keys = names.changed(initial, current, missing=state.MISSING)
-        spellings = names.spellings(initial["files"].keys() | current["files"].keys() | set(task["touched_list"]))
+        spellings = names.spellings(initial["files"].keys() | current["files"].keys() | touched | prepared)
         outside = sorted(p for p in path_keys
                          if not any(workflow.in_scope(path, task["write_scope"], names) for path in spellings[p]))
-        unowned = sorted(path_keys - names.keys(task["touched_list"]))
+        unowned = sorted(path_keys - names.keys(touched))
         changed = path_keys
     else:
-        require(not pinned, "scope-check requires initialized history with read_excludes")
+        require(not pinned and is_git, "scope-check requires initialized history")
         changed = git_changes(task["repo_path"])
         outside = sorted(p for p in changed if not workflow.in_scope(p, task["write_scope"], names))
-        unowned = sorted(names.keys(changed) - names.keys(task["touched_list"]))
-    touched = set(task["touched_list"])
+        unowned = sorted(names.keys(changed) - names.keys(touched))
     print(f"changed={len(changed)} touched={len(touched)}")
     for path in outside:
         print(f"OUTSIDE write_scope: {path}")
     for path in unowned:
         print(f"NOT in touched: {path}")
+    if journal:
+        for path in sorted(observed):
+            require(workflow.in_scope(path, task["write_scope"], names), f"Outside write_scope: {path}")
+            state.touched_scope.write_record(state, journal, "confirmed", path, {"path": path}, policies)
+        state.touched_scope.publish(state, task["_pinned_touched"], touched)
     require(not outside and not unowned, "Scope violations; resolve ownership before continuing")
     print("scope-check ok")
 
@@ -717,9 +777,25 @@ def main(argv):
         task = state.load(args.task)
         workflow.mark_work_started(task["contract"], task["repo"])
     task = task_file(args.task)
-    if args.command == "begin-edit":
-        begin_edit(task, args.paths)
-    elif args.command == "check-file":
+    if args.command in {"begin-edit", "scope-check"}:
+        if args.command == "begin-edit":
+            names = state.PathNames(Path(task["repo_path"]).resolve())
+            for path in args.paths:
+                require_readable(task, path)
+                require(workflow.in_scope(path, task["write_scope"], names), f"Outside write_scope: {path}")
+            workflow.mark_work_started(task["contract"], task["repo"])
+        with state.open_directory(task["_pinned_touched"].parent, create=True) as descriptor:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                task = task_file(args.task)
+                if args.command == "begin-edit":
+                    begin_edit(task, args.paths, work_started=True)
+                else:
+                    scope_check(task)
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return
+    if args.command == "check-file":
         check_file(task, args.paths)
     elif args.command == "run":
         command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
@@ -732,8 +808,6 @@ def main(argv):
         applied(task, args.result)
     elif args.command == "preflight":
         preflight(task, args.plan)
-    elif args.command == "scope-check":
-        scope_check(task)
     elif args.command == "capsule":
         capsule(task, args.draft, args.agent_id)
     elif args.command == "since-capsule":

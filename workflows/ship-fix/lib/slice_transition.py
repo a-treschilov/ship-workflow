@@ -443,6 +443,22 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     base = manifest(value, repo, base_path)
     touched = sorted(set(previous.get("touched", [])) | set(request.get("touched", [])))
     require(set(previous.get("touched", [])) <= set(touched), "Slice touched files must not shrink")
+    policies = read_policy(value)
+    registry = pinned_root / repo / "scope-journals" / (state.digest(slice_id) + ".json")
+    registry = state.guard_excluded_paths(registry, policies, pinned=True)
+    journal = None
+    if state.guarded_exists(registry, policies):
+        binding = state.touched_scope.load_json(state, registry, policies)
+        require(isinstance(binding, dict) and binding.get("slice_id") == slice_id and binding.get("root") == str(names.root),
+                "Slice touched journal binding differs")
+        journal_scope = Path(binding["scope"])
+        journal_base = Path(binding["baseline"])
+        journal = state.touched_scope.read(state, journal_scope, repo, names.root, journal_base, policies)
+        require(journal is not None, "Missing slice touched journal")
+        observed = state.touched_scope.observations(state, journal, names.root, journal_base, policies)
+        confirmed = journal["initial"] | journal["confirmed"]
+        require(names.keys(touched) == names.keys(confirmed), "Slice touched scope differs from confirmed changes")
+        require(names.keys(observed) <= names.keys(confirmed), "Prepared source changed without scope-check")
     outside = [p for p in touched if not in_scope(p, item["write_scope"], names)]
     require(not outside, "Touched file outside slice write_scope: " + ", ".join(outside))
     carry_seals = []
@@ -569,5 +585,13 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     sealed, delivery = validate_transition_evidence(context, access=access)
 
     data["artifact_hashes"] = extend_seals(value, previous, [p for p in sealed if p], delivery)
+    if journal:
+        latest = state.touched_scope.read(state, journal_scope, repo, names.root, journal_base, policies)
+        require(latest is not None, "Missing slice touched journal")
+        observed = state.touched_scope.observations(state, latest, names.root, journal_base, policies)
+        confirmed = latest["initial"] | latest["confirmed"]
+        require(names.keys(touched) == names.keys(confirmed) and names.keys(observed) <= names.keys(confirmed),
+                "Slice touched scope changed during transition")
+        fresh(value, repo, request.get("source_manifest"), touched)
     state.write_once(output, data, pinned=True)
     return data

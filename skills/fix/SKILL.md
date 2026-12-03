@@ -18,6 +18,8 @@ Repeat this exact constraint in every agent dispatch and resume prompt. Do not r
 Before run creation, replacement, contract freezing or any agent dispatch, perform the session capability check in HOST-ADAPTERS.md. Repeat it on resume before continuing. Stop with the capability, consequence and developer action if unsupported or unverified.
 `--resume-run RUN_DIR` continues the same contract/history/counters after verifying brief and repo paths;
 do not initialize a replacement run to hide blocked work or reset budgets.
+On resume use one `ship_state.py digest --contract CONTRACT --all-repos` for a multi-repo run or `--repo REPO`
+for one repo, then inspect the reported state, blockers and pending or stale bindings.
 Work from the project root. Before any agent dispatch, run
 `python3 -I -B .agents/workflows/ship-fix/scripts/agent_models.py check` as a standalone shell invocation.
 If it reports drift, stop; regenerate the native agent files and restart the configured host before continuing.
@@ -90,6 +92,7 @@ Include the protocol's `SHIP_USAGE` marker with the actual run directory and pha
 If a nonblocking dispatch returns an agent ID before the hook records it, use `usage-dispatch` as specified in the protocol.
 Stop/report exact spawn error, never substitute a model or launch a nested agent runner. Save the original instance
 ID as original_agent_id. For repo review-fix use review-fix-next below. For other repairs follow protocol "Author rotation". Prepare TASK_PATH with `init-task` and seal the returned capsule with the actual agent ID.
+After the writer stops, including interruption, run `ship_artifacts.py --task TASK_PATH scope-check` before capturing source, sealing a capsule or recording a transition. This confirms changed prepared paths in the touched array.
 Wrap all phases/resumes/checkpoints with protocol telemetry; actual IDs only, unknown usage is unknown.
 Record actual original_agent_id on implemented. For each newly dispatched repair choose a new unique phase_id:
 phase-start before the host's continuation capability or fresh spawn → wait for the specific actual result (delivery
@@ -160,6 +163,8 @@ Report historical, current and cumulative gate-fix usage and remaining attempts.
 Gate failure uses GATE_FAILURE/GATE_ATTEMPT_DIR and original implementer; read result, return every edit to
 pre-review/fresh review/final gates, including previously green affected checks. Required unavailable checks
 remain unverified. All final independent gates are executed by orchestrator, not claimed from agent checks.
+Use `--format json` with `ship_run_checks.py checks` and `gates` to obtain check status, log and evidence
+references. Follow reported unsupported actions and preserve the separate phase status.
 For unsupported gates follow the runner's independent execution or inspection action and record evidence.
 An `--ids` subset has its own exit status and does not pass the complete gates phase.
 Batch output labels selected-check results and reports each phase status. The `checks --group required_gates`
@@ -170,6 +175,9 @@ Single-repo skips pause, not validation. Keep scope confined to original brief a
 ### Batch per-repo fan-outs
 
 Issue each cross-repo-independent operation once, not once per repo: one exec cell with `Promise.all` or one batch flag. Use `ship_state.py digest --contract CONTRACT --all-repos`, `ship_state.py record-evidence --contract CONTRACT --batch FILE`, and `ship_run_checks.py gates --contract CONTRACT --all-repos` (or `--repos a,b --phase-id-template {repo}-gates-1 --scope-dir DIR`). Before validation ask: one repo or a fan-out? is there an `--all-repos`/`--repos` flag? can the reads merge into one cell? A one-repo-per-cell loop is forbidden.
+
+Use the digest state hash and pending or stale bindings when reconciling status. Wait for agent results using
+the host adapter's blocking or notification mechanism, including after a timeout.
 
 ## 3. Prove the original fix goal
 

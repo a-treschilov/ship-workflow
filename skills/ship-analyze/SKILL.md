@@ -19,6 +19,8 @@ Set `SHIP_ANALYZE_TRANSCRIPTS` to a directory of compatible session transcripts 
 the default Claude Code project directory; transcript accounting is optional when only run artifacts exist.
 --run accepts run-ID prefix/latest; --workflow ship/fix selects namespace; --session overrides transcript
 session for analysis only and limits v2 accounting to that session's local logs; --no-cost skips USD calculation and the legacy CCR query.
+For v2 runs, `--session` resolves an unambiguous Claude or Codex root-session ID prefix in the current workspace;
+an ambiguous or missing prefix is an error. The run's recorded session is never changed.
 `--format compact` renders one human-readable phase table and diagnostics; default output and `--json`
 remain detailed JSON. Do not truncate JSON with head: parse the fields needed, or use compact output.
 Strictly read-only; sqlite uses immutable mode. Do not open raw transcripts directly in the model context;
@@ -104,6 +106,10 @@ have different scope. Uncovered requests are not automatically review-fix work; 
 cannot be assigned by traversal order. Phase durations are dispatch-to-result envelopes, not pure model time.
 
 Repository estimates include all attributed agent phases for that repository, including slice phases. Slice estimates aggregate explicitly attributed agent phases by repository and slice. The observed run estimate includes agent phases and orchestrator usage. Human-readable USD amounts are rounded to cents; JSON retains calculation precision. USD estimates use attributed requests and offline public prices. Override model prices in `.agents/model-pricing.json` with model IDs mapped to `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `output_tokens` prices per million tokens. Partial estimates state their coverage. Catalog rates were checked on 2026-11-30 against OpenAI, Anthropic, Z.AI and DeepSeek public pricing. These current rates also apply to historical runs. Estimates assume standard processing, short cache retention, and DeepSeek peak rates. Subscription charges, other tiers and tool fees may differ.
+The orchestrator cost per closed agent phase divides the observed orchestrator estimate by the number of valid
+agent phase boundaries. It covers the session observation window, which may include work on other runs.
+Codex reports the number of real root requests after identified timed-out `wait_agent` results in the observation
+window. Missing transcripts or ambiguous wait results leave this count unknown. A shared session may cover other runs.
 When Codex provides a context window and input count for a correlated orchestrator session, its root entry
 includes the latest timestamped context snapshot in the observation window. This is not cumulative token usage.
 

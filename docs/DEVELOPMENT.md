@@ -72,6 +72,8 @@ Batch evidence publication and per-record failure reporting are in `workflows/sh
 Evidence record preparation and artifact bindings are in `workflows/ship-fix/lib/evidence_record.py`.
 Review deferrals and acceptance decisions are validated in `workflows/ship-fix/lib/review_decisions.py`.
 Read-only lifecycle summaries are built in `workflows/ship-fix/lib/digest.py`.
+The check runner's `--format json` output reports per-check status and published artifact references while
+retaining the runner's exit codes. The analyzer's Codex accounting counts real requests after timed-out waits.
 Completion certification is in `workflows/ship-fix/lib/completion.py`. Repository and slice transitions are in
 `workflows/ship-fix/lib/repo_transition.py` and `workflows/ship-fix/lib/slice_transition.py`.
 Repository retry inspection is in `workflows/ship-fix/lib/repo_recovery.py`, and retry evidence validation is in
@@ -83,6 +85,7 @@ The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`; 
 commands are dispatched by `workflows/ship-fix/lib/state_operations.py`.
 Its finding, disposition and evidence record validators are in `workflows/ship-fix/lib/artifact_validation.py`.
 First-touch baseline capture and source comparison are in `workflows/ship-fix/lib/baseline.py`.
+Prepared paths and cumulative confirmed touched-scope records are in `workflows/ship-fix/lib/touched_scope.py`.
 Git index and configuration parsing for guarded capture is in `workflows/ship-fix/lib/git_index.py`.
 Isolated Git metadata and worktree capture is in `workflows/ship-fix/lib/git_capture.py`.
 Contract rule validation is in `workflows/ship-fix/lib/contract_rules.py`. Codex transcript discovery and

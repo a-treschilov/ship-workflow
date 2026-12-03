@@ -199,6 +199,28 @@ class ParallelBatchTests(unittest.TestCase):
         self.write("c.txt", "c1\n")
         self.bases_c = self.cap([])
 
+    def test_slice_transition_requires_confirmed_prepared_paths(self):
+        start = self.start()
+        script = str(SCRIPT.with_name("ship_artifacts.py"))
+        touched = self.run / "api/a-touched.json"
+        task = self.run / "tasks/a.json"
+        subprocess.run([sys.executable, "-I", "-B", script, "init-task", "--contract", self.contract,
+                        "--repo", "api", "--slice", "a", "--schedule", self.schedule,
+                        "--touched", str(touched), "--baseline", str(self.baselines),
+                        "--evidence-dir", str(self.run / "api/a-evidence"), "--out", str(task)],
+                       check=True, capture_output=True)
+        command = [sys.executable, "-I", "-B", script, "--task", str(task)]
+        subprocess.run([*command, "begin-edit", "a.txt"], check=True, capture_output=True)
+        (self.repo / "a.txt").write_text("a1\n")
+        barrier = self.barrier(start)
+        with self.assertRaisesRegex(ValueError, "confirmed changes"):
+            self.move_slice("a", "implemented", ["a.txt"], author_agent_id="agent-a",
+                            matrix_path=self.slice_matrix("a"), batch_barrier_path=barrier)
+        subprocess.run([*command, "scope-check"], check=True, capture_output=True)
+        result = self.move_slice("a", "implemented", ["a.txt"], author_agent_id="agent-a",
+                                 matrix_path=self.slice_matrix("a"), batch_barrier_path=barrier)
+        self.assertEqual("implemented", result["status"])
+
     def test_unowned_change_is_a_recorded_violation_that_blocks_the_next_batch(self):
         start = self.start()
         self.write("a.txt", "a1\n")

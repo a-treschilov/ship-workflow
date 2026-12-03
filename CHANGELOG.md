@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.15.0 - 2026-12-03
+
+### Improvements
+
+- Reduce agent-wait polling and report requests after timeouts and orchestrator cost per closed agent phase.
+- Include current state hashes and pending bindings in lifecycle digests and offer structured check summaries.
+
+### Bug Fixes
+
+- Keep prepared but unchanged files out of touched scope and validate first-touch baselines for changed paths.
+- Restrict Codex run accounting and orchestration metrics to the selected session when overriding a session.
+
 ## v1.14.1 - 2026-12-02
 
 ### Improvements

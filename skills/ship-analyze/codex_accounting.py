@@ -33,6 +33,78 @@ codex_observation_id = _stream.codex_observation_id
 CODEX_ENV = "SHIP_ANALYZE_CODEX_TRANSCRIPTS"
 
 
+def requests_after_wait_timeout(root, stream, first, last, windows, *, records, at, in_session_window):
+    """Count real root requests after identified timed-out waits within the observation window."""
+    if not first or not last or stream.get("reasons"):
+        return None
+    real_indices = {event[0] for event in stream["real"]}
+    calls = set()
+    pending_window = None
+    count = 0
+    token_index = -1
+    indexed_events = root.get("token_events")
+    session = root.get("session_id") or root["thread_id"]
+    window_key = ("codex", session) if ("codex", session) in windows else (None, session)
+    intervals = windows.get(window_key)
+    for record in records(root["path"]):
+        if not isinstance(record, dict) or record.get("_invalid"):
+            return None
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        moment = at(record.get("timestamp"))
+        in_window = bool(moment and first <= moment <= last and in_session_window(
+            windows, session, moment, "codex"))
+        window_id = (next((index for index, (start, end) in enumerate(intervals)
+                           if start <= moment <= end), None) if in_window and intervals is not None
+                     else 0 if in_window else None)
+        kind = record.get("type")
+        item_type = payload.get("type")
+        if kind == "response_item" and item_type in {"function_call", "custom_tool_call"}:
+            if payload.get("name") == "wait_agent" and isinstance(payload.get("call_id"), str):
+                calls.add(payload["call_id"])
+        elif kind == "response_item" and item_type in {"function_call_output", "custom_tool_call_output"}:
+            if payload.get("call_id") not in calls:
+                continue
+            calls.remove(payload["call_id"])
+            if moment is None:
+                return None
+            if not in_window:
+                continue
+            output = payload.get("output")
+            if isinstance(output, str):
+                try:
+                    output = json.loads(output)
+                except ValueError:
+                    return None
+            if not isinstance(output, dict) or type(output.get("timed_out")) is not bool:
+                return None
+            if output["timed_out"]:
+                pending_window = window_id
+        elif kind == "event_msg" and item_type == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, dict) or not isinstance(info.get("total_token_usage"), dict):
+                continue
+            token_index += 1
+            if indexed_events is not None and token_index >= len(indexed_events) and in_window:
+                return None
+            if indexed_events is not None and token_index < len(indexed_events):
+                last_usage = info.get("last_token_usage")
+                current = (moment, last_usage if isinstance(last_usage, dict) else None,
+                           info["total_token_usage"])
+                if current != indexed_events[token_index]:
+                    return None
+            if token_index in real_indices:
+                if moment is None and pending_window is not None:
+                    return None
+                if in_window and pending_window is not None and pending_window == window_id:
+                    count += 1
+                pending_window = None
+    if indexed_events is not None and token_index + 1 < len(indexed_events):
+        return None
+    return count
+
+
 def codex_roots():
     """(dated_roots, flat_roots) for Codex rollout transcripts; env override replaces defaults."""
     override = os.environ.get(CODEX_ENV)
@@ -147,7 +219,7 @@ def build_codex_index(wall_start, wall_end, *, records, at, roots=codex_roots):
             {
                 "path": path,
                 "thread_id": thread_id,
-                "session_id": meta.get("session_id"),
+                "session_id": meta.get("session_id") if isinstance(meta.get("session_id"), str) else None,
                 "parent_thread_id": meta.get("parent_thread_id"),
                 "forked_from_id": meta.get("forked_from_id"),
                 "history_mode": meta.get("history_mode"),
@@ -261,17 +333,21 @@ def codex_join(
     in_session_window,
     model_breakdown,
     transcript_subtotals,
+    include_wait_metrics=True,
+    session_filter=None,
 ):
     """Codex rollout join: exact thread attribution, per-request usage, fork baseline, window split."""
     here = Path(__file__).resolve()
     workspace = workspace or (here.parents[3] if (here.parents[3] / ".agents").is_dir() else here.parents[2])
     tool_use_by_phase = tool_use_by_phase or {}
     session_windows = session_windows or {}
-    declared = list(meta.get("session_ids") or ([meta.get("session_id")] if meta.get("session_id") else []))
-    for phase in phases:
-        session_id = phase.get("session_id")
-        if isinstance(session_id, str) and session_id:
-            declared.append(session_id)
+    declared = ([session_filter] if session_filter else
+                list(meta.get("session_ids") or ([meta.get("session_id")] if meta.get("session_id") else [])))
+    if not session_filter:
+        for phase in phases:
+            session_id = phase.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                declared.append(session_id)
     declared = sorted({s for s in declared if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]+", s)})
     threads = build_codex_index(wall_start, wall_end, records=records, at=at, roots=roots)
     threads_by_id = {}
@@ -290,6 +366,13 @@ def codex_join(
             if t["thread_id"] not in root_seen:
                 root_seen.add(t["thread_id"])
                 all_roots.append(t)
+    ambiguous_session_filter = False
+    if session_filter:
+        all_roots = [root for root in all_roots
+                     if session_filter == root["thread_id"] or session_filter == root.get("session_id")]
+        if len(all_roots) > 1:
+            ambiguous_session_filter = True
+            all_roots = []
 
     def subtree_of(root):
         tree = {root["thread_id"]}
@@ -320,10 +403,20 @@ def codex_join(
     }
     missing_declared = sorted(relevant_declared - matched_declared)
     notes = []
+    if ambiguous_session_filter:
+        notes.append(f"Ambiguous Codex root match for session override: {session_filter}")
     if declared and not declared_roots:
         notes.append("No Codex root conversation matches declared session ids in run window")
+    allowed_sessions = {session_filter} if session_filter else set()
+    if session_filter:
+        allowed_sessions.update(root[key] for root in all_roots for key in ("thread_id", "session_id") if root.get(key))
+    eligible_phases = [phase for phase in phases if not session_filter or not phase.get("session_id")
+                       or phase.get("session_id") in allowed_sessions]
+    for phase in phases:
+        if phase not in eligible_phases and phase.get("phase") in AGENT_PHASES:
+            phase["usage_reasons"] = ["Phase belongs to a different session"]
     phase_rows = _correlation.match_phases(
-        phases, meta, tool_use_by_phase, all_roots, all_subtrees, children, threads_by_id, notes,
+        eligible_phases, meta, tool_use_by_phase, all_roots, all_subtrees, children, threads_by_id, notes,
         records=records, resolve_tool_call=codex_resolve_tool_call, agent_phases=AGENT_PHASES,
     )
     stream = {}
@@ -617,10 +710,15 @@ def codex_join(
     run_root_ids = {root["thread_id"] for root in run_roots}
     run_subtrees = set().union(*(all_subtrees[tid] for tid in run_root_ids)) if run_root_ids else set()
     orchestrator_usage = None
+    timeout_counts = []
     if run_roots:
         per_root = []
         for root in run_roots:
             state = stream[root["thread_id"]]
+            if include_wait_metrics:
+                timeout_counts.append(requests_after_wait_timeout(
+                    root, state, wall_start, wall_end, session_windows, records=records,
+                    at=at, in_session_window=in_session_window))
             rows_in_window = [
                 e
                 for e in state["real"]
@@ -708,6 +806,17 @@ def codex_join(
             orchestrator_usage["reasons"].append(
                 "Missing declared Codex sessions: " + ", ".join(missing_declared)
             )
+    timeout_count = (sum(timeout_counts) if timeout_counts and all(value is not None for value in timeout_counts)
+                     and not missing_declared else None)
+    timeout_reason = None
+    if not include_wait_metrics:
+        timeout_reason = "Wait metrics are omitted during usage capture"
+    elif not run_roots:
+        timeout_reason = "No unambiguous Codex root transcript is available"
+    elif missing_declared:
+        timeout_reason = "A declared Codex session transcript is unavailable"
+    elif timeout_count is None:
+        timeout_reason = "A Codex root transcript is incomplete, ambiguous or changed during analysis"
     other_sessions = {}
     uncorrelated = {}
     for t in threads:
@@ -745,6 +854,8 @@ def codex_join(
         "join": "codex thread/agent exact join (agent_path + parent_thread_id)",
         "agents": agents,
         "orchestrator": orchestrator_usage,
+        "requests_after_wait_timeout": {"requests": timeout_count, "host": "codex",
+                                         "scope": "root sessions in the observation window", "reason": timeout_reason},
         "coverage": coverage,
         "other_sessions_in_window": other_sessions,
         "uncorrelated_agents_in_window": uncorrelated,

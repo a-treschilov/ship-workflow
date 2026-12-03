@@ -59,6 +59,10 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | --- | --- | --- |
 | `ship_state.py` | Report the next repo review repair action; capture source, baselines and deltas; validate contracts, findings, evidence, slices and history; apply transitions, phase telemetry, budgets and completion | Execute checks or dispatch agents |
 | `ship_artifacts.py` | Implementer-side mechanics: task files, first-touch backups, declared check runs, evidence records, matrices, applied results, capsules | Decide semantic success or run independent gates |
+
+`begin-edit` prepares first-touch records. `scope-check` compares prepared paths with their baselines and
+records confirmed changes in the cumulative touched scope. Its adjacent journal permits retry after an
+interrupted update and retains confirmed paths after later restoration.
 | `ship_run_checks.py` | Orchestrator-side execution of declared `argv` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
 | `ship_checks.py` | Opt-in single declared check execution with an explicit execution spec and digest | Become the default `/ship` executor |
 | `ship_workflow.py`, `ship_store.py` | Versioned lifecycle validation, transition rules and descriptor-based STORE observations | Launch agents or execute project code |
@@ -106,6 +110,9 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `agent_models.py` | Validate and initialize model profiles, generate native Claude and Codex role files, and detect drift | Guess an unavailable model or alias |
 | `ocx_models.py` | Refresh the optional OCX model catalog and Claude aliases | Change role assignments |
 | `trusted_policy.py` | Conservative auto-approval for a simple helper or repository-bound test/lint command | Approve shell composition, expansion, redirection or unknown commands |
+
+Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
+metrics use identified Codex wait results and real root requests within the session observation window.
 
 Completion reads slice histories through pinned directories, and transitions use pinned access for repository
 and slice histories. Parallel batch directories and start records also use pinned access. Transition requests,

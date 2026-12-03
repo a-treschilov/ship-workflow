@@ -318,6 +318,96 @@ class CheckTests(unittest.TestCase):
                         self.assertIn("record-evidence", recorded["action"])
                         self.assertIn(entry["id"] + ": unsupported", result.stdout)
 
+    def test_json_gates_reports_partial_phase_and_artifact_hashes(self):
+        self.contract["required_gates"]["api"] = [self.entry("gate.one"), self.entry("gate.two")]
+        self.persist()
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "gates",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(self.run_dir / "json-gates"), "--phase-id", "json-gates",
+            "--ids", "gate.one", "--format", "json"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(("incomplete", 0), (data["status"], data["exit_code"]))
+        repo = data["repos"]["api"]
+        self.assertEqual("blocked", repo["phase_status"])
+        self.assertEqual("not-selected", repo["checks"]["gate.two"]["status"])
+        check = repo["checks"]["gate.one"]
+        self.assertEqual(("passed", 0), (check["status"], check["exit_code"]))
+        for field in ("log", "evidence"):
+            self.assertEqual(workflow.sha(check[field]["path"]), check[field]["sha256"])
+        evidence = json.loads(Path(check["evidence"]["path"]).read_text())
+        self.assertEqual(check["log"]["sha256"], evidence["artifact_hashes"][check["log"]["path"]])
+
+    def test_json_gates_reports_evidence_refusal(self):
+        out = self.run_dir / "json-refused"
+        out.mkdir()
+        (out / "gate.tests-record.json").write_text("existing\n")
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "gates",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(out), "--phase-id", "json-refused", "--format", "json"],
+            capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        data = json.loads(result.stdout)
+        repo = data["repos"]["api"]
+        self.assertEqual("blocked", repo["phase_status"])
+        check = repo["checks"]["gate.tests"]
+        self.assertEqual(("unverified", 0), (check["status"], check["exit_code"]))
+        self.assertIn("record-evidence refused", check["reason"])
+        self.assertNotIn("evidence", check)
+
+    def test_json_gates_blocks_if_log_hash_differs_from_evidence(self):
+        out = self.run_dir / "json-race"
+        original_run = runner.run
+
+        def alter_record(argv, **kwargs):
+            result = original_run(argv, **kwargs)
+            if "record-evidence" in argv and result.returncode == 0:
+                path = out / "gate.tests-record.json"
+                record = json.loads(path.read_text())
+                record["artifact_hashes"][str(out / "gate.tests.log")] = "0" * 64
+                path.write_text(json.dumps(record))
+            return result
+
+        summary = {}
+        with mock.patch.object(runner, "run", side_effect=alter_record):
+            with self.assertRaisesRegex(ValueError, "log changed while recording evidence"):
+                runner.gates(str(self.path), "api", self.scope, str(out), "json-race", summary=summary)
+        self.assertEqual("blocked", summary["phase_status"])
+        self.assertEqual("unverified", summary["checks"]["gate.tests"]["status"])
+        self.assertEqual("blocked", state.load(self.run_dir / "telemetry/json-race-end.json")["status"])
+
+    def test_json_checks_reports_unsupported_action(self):
+        self.contract["preflight_checks"]["api"].append(
+            {"id": "env.manual", "kind": "static", "verification": "inspect"})
+        self.persist()
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "checks",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(self.run_dir / "json-checks"), "--group", "preflight_checks",
+            "--format", "json"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(("incomplete", 0), (data["status"], data["exit_code"]))
+        entries = data["repos"]["api"]["checks"]
+        self.assertEqual("passed", entries["env.tests"]["status"])
+        self.assertEqual("unsupported", entries["env.manual"]["status"])
+        self.assertIn("record-evidence", entries["env.manual"]["action"])
+
+    def test_json_batch_gates_keeps_each_repo_result(self):
+        self.add_gates_repo("web", "raise SystemExit(19)")
+        scopes = self.run_dir / "scopes"
+        scopes.mkdir()
+        for repo in ("api", "web"):
+            (scopes / f"{repo}-scope.json").write_text(json.dumps(["source.txt"]))
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "gates",
+            "--contract", str(self.path), "--all-repos", "--scope-dir", str(scopes),
+            "--out-dir", str(self.run_dir / "json-batch"), "--format", "json"],
+            capture_output=True, text=True)
+        self.assertEqual(1, result.returncode, result.stderr)
+        repos = json.loads(result.stdout)["repos"]
+        self.assertEqual("passed", repos["api"]["phase_status"])
+        self.assertEqual("failed", repos["web"]["phase_status"])
+        self.assertEqual(19, repos["web"]["checks"]["required_gates-web"]["exit_code"])
+
     def add_gates_repo(self, name, code):
         other = self.root / name
         other.mkdir()

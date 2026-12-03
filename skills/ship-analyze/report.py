@@ -237,10 +237,21 @@ def compact(report):
 
     ocx = telemetry.get("ocx") or {}
     lines += ["", "## Пробелы и доказательства"]
+    timeout_requests = ocx.get("requests_after_wait_timeout") or {}
+    lines.append(f"- Запросы Codex после таймаута ожидания: {number(timeout_requests.get('requests'))}; "
+                 "окно сессии оркестратора.")
+    if timeout_requests.get("requests") is None:
+        lines.append(f"  - {cell(timeout_requests.get('reason') or 'Источник Codex недоступен для этого отчёта')}.")
     for name, bucket in telemetry.get("coverage", {}).items():
         if isinstance(bucket, dict):
             lines.append(f"- Coverage / {cell(name)}: {number(bucket.get('requests'))} requests.")
     orchestrator = ocx.get("orchestrator")
+    efficiency = telemetry.get("orchestration_efficiency") or {}
+    per_phase = efficiency.get("orchestrator_usd_per_closed_agent_phase")
+    if per_phase is not None:
+        lines.append(f"- Оркестратор на агентскую фазу с валидными границами: ${per_phase:.4f}; "
+                     f"фаз={number(efficiency.get('closed_agent_phases'))}; "
+                     "сессия может включать другую работу.")
     if ocx.get("orchestrator_disagreement"):
         lines.append(f"- Расхождение данных оркестратора: {cell(ocx['orchestrator_disagreement'])}.")
     if isinstance(orchestrator, dict):

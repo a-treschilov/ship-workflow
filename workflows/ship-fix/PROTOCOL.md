@@ -376,6 +376,21 @@ artifacts that recorded them.
 Before first edit/delete/rename (both paths):
 `python3 -I -B HELPER_PATH baseline --repo REPO_PATH --baseline BASELINE_DIR --path RELATIVE_PATH`.
 Union every changed/deleted path into touched-files; never shrink it or overwrite baseline records.
+The implementer helper's `begin-edit` records a prepared path and its baseline without adding it to
+the touched array. A newly created baseline must match the initialized source manifest. An existing
+first-touch record remains the comparison base for later edits, including from-review repairs.
+After the writer stops, run `ship_artifacts.py scope-check` before source capture,
+capsule sealing or a transition, including when a repair is interrupted. The check confirms prepared
+paths whose current state differs from their first-touch baseline, accumulates them in touched-files,
+and checks for unowned or out-of-scope changes. Once confirmed, a path stays in touched-files even if
+later restored. A path restored before the check is not added. The helper keeps a run-local journal
+beside the touched array so an interrupted update can be retried. Previous run artifacts retain their
+recorded format and scope. Non-Git scope-check requires an initialized source manifest and enumerated
+source dependencies, so it can compare the current files with their recorded starting states.
+If the check finds another ownership violation, it retains the observed authorized changes and returns
+failure until that violation is resolved.
+When a repo task uses a separate scope file, include every confirmed touched path in that file before
+capturing source and publishing a transition. A replacement scope file must retain confirmed paths.
 `capture --repo ... --scope SOURCE_SCOPE --out UNIQUE_MANIFEST` and
 `delta --repo ... --scope TOUCHED_FILES_OUT --baseline ... --out UNIQUE_DELTA` remain available.
 The helper compares against initial source and blocks changed paths outside writable scope or baselines
@@ -1230,8 +1245,13 @@ phase-start/phase-end, at UTC. End adds status passed/failed/blocked/interrupted
 implementer checkpoint. The same helper accepts the boundary as flags (`--repo`, `--phase-id`, `--phase`,
 `--event`, `--status`, `--end-reason`, `--agent-id`, `--tool-use-id`, `--round`, `--attempt`, `--capsule-path`, `--session-id`, `--at`); `at` defaults to now
 and `session_id` is read from CODEX_SESSION_ID/CODEX_THREAD_ID. `digest --contract ... --repo ...` (or `--all-repos`) prints a
-compact read-only status, and `ship_run_checks.py gates --contract ... --repo ... --scope ... --out-dir ...
+compact read-only status including the latest state hash and pending or stale bindings, and `ship_run_checks.py gates --contract ... --repo ... --scope ... --out-dir ...
 --phase-id ...` runs required_gates with phase telemetry; batch a repo fan-out with `gates --all-repos` / `gates --repos a,b` plus `--phase-id-template {repo}-gates-1` and `--scope-dir DIR`.
+For `checks` and `gates`, `--format json` returns per-check status, selection, exit code, failure reason or
+unsupported action, and path/SHA-256 references for published logs and evidence. Gate summaries include the
+whole-phase status independently of the selected-check exit code. The default text output remains available.
+The JSON `exit_code` is the command exit code. Its `status` is `incomplete` when the selected command exits
+successfully but a selected check is unsupported, unverified or unrun, or the gates phase is blocked.
 `unknown` is legitimate; never infer a reason (e.g. context overflow) from duration alone.
 Contracts with `telemetry_policy.run_local_seals: true` make `complete` reject sealing mutable documents outside
 RUN_DIR and the assigned repos (stage-05's certificate sealed the live `stage-05.md`, so a later status edit

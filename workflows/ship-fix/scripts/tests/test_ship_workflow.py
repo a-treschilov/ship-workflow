@@ -512,6 +512,29 @@ class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual(2, result["summary"]["total_repos"])
         self.assertEqual(2, result["checks"]["repos_ok"])
 
+    def test_digest_reports_latest_state_hash(self):
+        self.ready()
+        result = workflow.digest(self.contract, "api")
+        reference = result["artifacts"]
+        self.assertEqual(workflow.sha(reference["state"]), reference["state_sha256"])
+        batch = workflow.digest_all_repos(self.contract)
+        self.assertEqual(reference["state_sha256"], batch["repos"]["api"]["artifacts"]["state_sha256"])
+
+    def test_digest_refuses_state_changed_before_hash(self):
+        self.ready()
+        guarded_bytes = workflow.guarded_bytes
+
+        def changed(path, value):
+            if Path(path).name.startswith("state-"):
+                return b"{}"
+            return guarded_bytes(path, value)
+
+        with patch.object(workflow, "guarded_bytes", side_effect=changed):
+            result = workflow.digest(self.contract, "api")
+        self.assertEqual("failed", result["status"])
+        self.assertIn("Latest state changed", result["errors"]["state"])
+        self.assertNotIn("state_sha256", result["artifacts"])
+
     def test_digest_all_repos_still_prints_failed_repo(self):
         self.add_second_repo()
         (self.run / "web").mkdir(exist_ok=True)
@@ -788,6 +811,113 @@ class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
 
     def test_repo_partial_review_fix_resume(self):
         self.exercise_repo_partial_review_fix()
+
+    def test_interrupted_review_fix_ignores_prepared_unchanged_path(self):
+        candidate = self.repo / "candidate.txt"
+        candidate.write_text("unchanged\n")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", "commit", "-qm", "Initial"], check=True)
+        self.initial = self.capture("initial-git.json")
+        self.enable_policy()
+        self.ready()
+        self.implement()
+        finding = {"id": "api-1", "file": "source.txt", "line": 1, "severity": "Warning",
+                   "status": "new", "category": "Logic", "description": "wrong output",
+                   "recommendation": "fix result", "failure_scenario": "wrong result",
+                   "verification_expectation": "assert output", "criterion_ids": ["fix.ac-1"],
+                   "verification_kind": "empirical"}
+        self.move("needs-fix", review_path=self.review([finding]))
+        prior_path, prior = workflow.history(self.run / "api")[-1][1:]
+        phase = dict(phase_id="partial", phase="review-fix", repo="api", agent_id="original-1",
+                     round=prior["latest_review_round"], action="review-fix", previous_state_path=str(prior_path),
+                     previous_state_sha256=workflow.sha(prior_path))
+        workflow.phase_from_flags(self.contract, str(self.run / "telemetry/partial-start.json"),
+                                  event="phase-start", **phase)
+        script = str(SCRIPT.with_name("ship_artifacts.py"))
+        task = self.run / "tasks/repair.json"
+        subprocess.run([sys.executable, "-I", "-B", script, "init-task", "--contract", self.contract,
+                        "--repo", "api", "--touched", self.scope, "--scope-file", self.scope,
+                        "--baseline", str(self.base), "--evidence-dir", str(self.run / "api/evidence"),
+                        "--out", str(task)], check=True, capture_output=True)
+        command = [sys.executable, "-I", "-B", script, "--task", str(task)]
+        subprocess.run([*command, "begin-edit", "source.txt", "candidate.txt"], check=True, capture_output=True)
+        self.source.write_text("partial\n")
+        candidate.write_text("unconfirmed edit\n")
+        with self.assertRaisesRegex(ValueError, "without scope-check"):
+            self.move("blocked", reason="interrupted")
+        candidate.write_text("unchanged\n")
+        subprocess.run([*command, "scope-check"], check=True, capture_output=True)
+        Path(self.scope).write_text("[]")
+        with self.assertRaisesRegex(ValueError, "Touched scope differs from confirmed changes"):
+            self.move("blocked", reason="interrupted")
+        subprocess.run([*command, "scope-check"], check=True, capture_output=True)
+        checkpoint = self.save("partial-applied.json", self.artifact(round=1, applied=[],
+                               failed=[{"id": "api-1", "reason": "interrupted"}], skipped=[]))
+        workflow.phase_from_flags(self.contract, str(self.run / "telemetry/partial-end.json"),
+                                  event="phase-end", status="interrupted", end_reason="unknown",
+                                  checkpoint_path=checkpoint, **phase)
+        blocked = self.move("blocked", reason="interrupted")
+        self.assertEqual(prior["scope"], blocked["scope"])
+        result = workflow.review_fix_next(self.contract, "api", blocked_phase_id="partial", retry_phase_id="retry")
+        self.assertEqual("ready", result["status"], result)
+
+    def test_transition_rejects_baseline_recorded_after_edit(self):
+        late = self.repo / "late.txt"
+        late.write_text("before\n")
+        self.scope = self.save("scope.json", ["late.txt", "source.txt"])
+        self.capture = lambda name: self.save(name, state.capture(self.repo, ["late.txt", "source.txt"]))
+        self.initial = self.capture("initial-late.json")
+        self.ready()
+        late.write_text("after\n")
+        state.baseline(self.repo, self.base, "late.txt")
+        with self.assertRaisesRegex(ValueError, "First-touch baseline differs from run start"):
+            self.move("blocked", reason="interrupted")
+
+    def test_transition_checks_separate_touched_and_scope_files(self):
+        self.ready()
+        script = str(SCRIPT.with_name("ship_artifacts.py"))
+        task = self.run / "tasks/separate.json"
+        touched = self.run / "api/touched.json"
+        subprocess.run([sys.executable, "-I", "-B", script, "init-task", "--contract", self.contract,
+                        "--repo", "api", "--touched", str(touched), "--scope-file", self.scope,
+                        "--baseline", str(self.base), "--evidence-dir", str(self.run / "api/evidence"),
+                        "--out", str(task)], check=True, capture_output=True)
+        command = [sys.executable, "-I", "-B", script, "--task", str(task)]
+        subprocess.run([*command, "begin-edit", "source.txt"], check=True, capture_output=True)
+        self.source.write_text("partial\n")
+        with self.assertRaisesRegex(ValueError, "without scope-check"):
+            self.move("blocked", reason="interrupted")
+        subprocess.run([*command, "scope-check"], check=True, capture_output=True)
+        self.assertEqual("blocked", self.move("blocked", reason="interrupted")["status"])
+
+    def test_replacing_scope_file_cannot_drop_confirmed_change(self):
+        candidate = self.repo / "candidate.txt"
+        candidate.write_text("before\n")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", "commit", "-qm", "Initial"], check=True)
+        self.initial = self.capture("initial-candidate.json")
+        self.ready()
+        script = str(SCRIPT.with_name("ship_artifacts.py"))
+        task = self.run / "tasks/separate.json"
+        touched = self.run / "api/touched.json"
+        subprocess.run([sys.executable, "-I", "-B", script, "init-task", "--contract", self.contract,
+                        "--repo", "api", "--touched", str(touched), "--scope-file", self.scope,
+                        "--baseline", str(self.base), "--evidence-dir", str(self.run / "api/evidence"),
+                        "--out", str(task)], check=True, capture_output=True)
+        command = [sys.executable, "-I", "-B", script, "--task", str(task)]
+        subprocess.run([*command, "begin-edit", "candidate.txt"], check=True, capture_output=True)
+        candidate.write_text("changed\n")
+        subprocess.run([*command, "scope-check"], check=True, capture_output=True)
+        candidate.write_text("before\n")
+        replacement = self.save("replacement-scope.json", ["source.txt"])
+        with self.assertRaisesRegex(ValueError, "Cannot remove or replace first-touch baseline"):
+            self.move("blocked", reason="interrupted", scope_path=replacement, baseline_dir=None)
+        with self.assertRaisesRegex(ValueError, "omits confirmed or pending changes"):
+            self.move("blocked", reason="interrupted", scope_path=replacement)
 
     def test_repo_partial_review_fix_capsule_handoff(self):
         self.exercise_repo_partial_review_fix(rotation=True)

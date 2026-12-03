@@ -173,6 +173,40 @@ def resolve_session(session_arg, run_meta):
     return sessions[0]
 
 
+def resolve_v2_session(session_arg, telemetry):
+    """Resolve an explicit session prefix against Claude and Codex root transcripts."""
+    if session_arg == "latest":
+        path = resolve_session(session_arg, None)
+        return path.stem, path.parent
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_arg):
+        sys.exit("error: invalid session ID prefix")
+    matches = {}
+    for path in PROJECT_DIR.glob(f"{session_arg}*.jsonl"):
+        matches[("claude", path.stem)] = path
+    dated, flat = telemetry.codex_roots()
+    for root in [*dated, *flat]:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("rollout-*.jsonl"):
+            meta = telemetry.codex_session_meta(path)
+            if not isinstance(meta, dict) or meta.get("thread_source") != "user" or meta.get("agent_path"):
+                continue
+            if meta.get("cwd") != str(WORKSPACE):
+                continue
+            identifier = meta.get("id")
+            session = meta.get("session_id")
+            if not isinstance(identifier, str) or not any(
+                    isinstance(value, str) and value.startswith(session_arg) for value in (identifier, session)):
+                continue
+            matches[("codex", identifier)] = path
+    if not matches:
+        sys.exit(f"error: no session transcript matching {session_arg!r}")
+    if len(matches) != 1:
+        sys.exit(f"error: ambiguous session transcript prefix {session_arg!r}")
+    (host, identifier), path = next(iter(matches.items()))
+    return identifier, path.parent if host == "claude" else PROJECT_DIR
+
+
 def _run_recency_key(run_dir):
     """Actual recency of a run, not the lexical order of its directory name.
 
@@ -681,11 +715,11 @@ def main():
         spec.loader.exec_module(module)
         if args.session:
             # Explicit override is local to analysis, never rewrites run history.
-            session_path = resolve_session(args.session, None)
-            project = session_path.parent
+            session_id, project = resolve_v2_session(args.session, module)
         else:
+            session_id = None
             project = PROJECT_DIR
-        telemetry = module.analyze(run_dir, project, session_path.stem if args.session else None, WORKSPACE,
+        telemetry = module.analyze(run_dir, project, session_id, WORKSPACE,
                                    calculate_cost=not args.no_cost)
         insight_spec = importlib.util.spec_from_file_location("run_insights", Path(__file__).with_name("insights.py"))
         insight_module = importlib.util.module_from_spec(insight_spec)

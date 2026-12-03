@@ -165,15 +165,104 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(artifacts.workflow.sha(path), rows[0][0]["sha256"])
         self.assertNotIn(str(path), record["artifact_hashes"])
 
-    def test_begin_edit_baselines_backs_up_and_tracks_touched(self):
+    def test_begin_edit_baselines_and_backs_up_before_tracking_changes(self):
         self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
-        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt"])
+        self.assertEqual(json.loads(self.touched.read_text()), [])
         backup = self.evidence / "backups/src/1.a.txt.bak"
         self.assertEqual(backup.read_text(), "alpha\n")
         self.assertTrue((self.baseline / "src/a.txt").is_file())
         # A second edit gets a new backup name; earlier backups are never replaced.
         self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
         self.assertTrue((self.evidence / "backups/src/2.a.txt.bak").is_file())
+        (self.repo / "src/a.txt").write_text("changed\n")
+        self.assertEqual(self.cli("scope-check").returncode, 0)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt"])
+
+    def test_scope_check_records_only_observed_changes_and_keeps_confirmed_paths(self):
+        original = self.repo / "src/a.txt"
+        other = self.repo / "src/new.txt"
+        self.assertEqual(self.cli("begin-edit", "src/a.txt", "src/new.txt").returncode, 0)
+        self.assertEqual(self.cli("scope-check").returncode, 0)
+        self.assertEqual(json.loads(self.touched.read_text()), [])
+        original.write_text("temporary\n")
+        original.write_text("alpha\n")
+        self.assertEqual(self.cli("scope-check").returncode, 0)
+        self.assertEqual(json.loads(self.touched.read_text()), [])
+        original.rename(other)
+        self.assertEqual(self.cli("scope-check").returncode, 0)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt", "src/new.txt"])
+        other.rename(original)
+        self.assertEqual(self.cli("scope-check").returncode, 0)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt", "src/new.txt"])
+        self.touched.write_text("[]")
+        self.assertEqual(self.cli("scope-check").returncode, 0)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt", "src/new.txt"])
+
+    def test_scope_check_refuses_modified_first_touch_backup(self):
+        self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
+        (self.repo / "src/a.txt").write_text("changed\n")
+        (self.baseline / "src/a.txt").write_text("changed\n")
+        result = self.cli("scope-check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("baseline", result.stderr.lower())
+        self.assertEqual(json.loads(self.touched.read_text()), [])
+
+    def test_begin_edit_rejects_late_baseline_from_review(self):
+        contract = json.loads(self.contract.read_text())
+        contract["from_review"] = True
+        self.contract.write_text(json.dumps(contract))
+        initial = self.run_dir / "repo/initial.json"
+        initial.write_text(json.dumps(artifacts.state.capture(self.repo, ["src/a.txt"])))
+        (self.run_dir / "repo/state-1.json").write_text(json.dumps({
+            "status": "initialized", "initial_manifest": str(initial), "source_scope": [], "excludes": []}))
+        (self.repo / "src/a.txt").write_text("already changed\n")
+        result = self.cli("begin-edit", "src/a.txt")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("First-touch baseline differs from run start", result.stderr)
+        self.assertFalse((self.baseline / "src/a.txt").exists())
+
+    def test_scope_check_refuses_deleted_preparation_journal(self):
+        self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
+        (self.repo / "src/a.txt").write_text("changed\n")
+        journal = self.touched.parent / ".touched.json.ship-touched"
+        shutil.rmtree(journal)
+        result = self.cli("scope-check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("journal is missing", result.stderr)
+
+    def test_scope_violation_does_not_forget_observed_authorized_edit(self):
+        self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
+        (self.repo / "src/a.txt").write_text("changed\n")
+        (self.repo / "other.txt").write_text("foreign\n")
+        result = self.cli("scope-check")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("OUTSIDE write_scope", result.stdout)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt"])
+        (self.repo / "src/a.txt").write_text("alpha\n")
+        (self.repo / "other.txt").write_text("outside\n")
+        self.assertEqual(0, self.cli("scope-check").returncode)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt"])
+
+    def test_scope_check_confirms_changes_in_initialized_non_git_source(self):
+        shutil.rmtree(self.repo / ".git")
+        initial = self.run_dir / "repo/initial.json"
+        initial.write_text(json.dumps(artifacts.state.capture(self.repo, ["src/a.txt"])))
+        (self.run_dir / "repo/state-1.json").write_text(json.dumps({
+            "status": "initialized", "initial_manifest": str(initial), "source_scope": ["src/a.txt"],
+            "excludes": []}))
+        self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
+        (self.repo / "src/a.txt").write_text("changed\n")
+        result = self.cli("scope-check")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt"])
+
+    def test_check_refuses_new_prepared_ignored_file_created_during_command(self):
+        (self.repo / ".gitignore").write_text("src/ignored.txt\n")
+        self.assertEqual(self.cli("begin-edit", "src/ignored.txt").returncode, 0)
+        result = self.cli("run", "creates-file", "--", sys.executable, "-c",
+                          "from pathlib import Path; Path('src/ignored.txt').write_text('new')")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("prepared path changed during the check", result.stderr)
 
     def test_check_file_flags_inflation_against_backup(self):
         self.cli("begin-edit", "src/a.txt")

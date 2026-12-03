@@ -26,7 +26,7 @@ inputs and explicit paths from task context. Apply this invocation rule to ship_
 helper, including in resumes. The script prints short results and exits 2 on refusal.
 
 - `begin-edit PATH...` before the first edit, delete or rename of each path. It checks write_scope, records the
-  first-touch baseline, makes a unique backup, and updates touched.
+  first-touch baseline and makes a unique backup. It registers the path for later scope confirmation.
 - `check-file PATH...` after any scripted or large edit. A FAIL means restore from the printed backup before
   anything else.
 - `run NAME --check ID` runs a declared check; `run NAME -- argv...` runs an exploratory command. Logs are
@@ -38,7 +38,7 @@ helper, including in resumes. The script prints short results and exits 2 on ref
 - `applied RESULT.json` for review-fix only: `applied` (id, verified, runs), `failed` and `skipped` (id, reason).
   Record explicitly deferred findings in `skipped` with the user's reason while addressing the other findings.
   Every finding ID appears exactly once. A failed edit reason starts with `Edited but unverified: `.
-- `scope-check` before reporting: it lists changes outside write_scope or touched.
+- `scope-check` before reporting: it confirms registered changes in touched and lists changes outside write_scope or touched.
 - `capsule-check DRAFT.json` as the last artifact step of every task (see below). The orchestrator seals the capsule; do not run `capsule` yourself.
 
 ## Editing rules
