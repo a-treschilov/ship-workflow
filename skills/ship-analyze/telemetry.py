@@ -569,11 +569,12 @@ def codex_resolve_tool_call(path, tool_use_id):
 
 
 def codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase=None, workspace=None,
-               observations=None, session_windows=None):
+               observations=None, session_windows=None, include_wait_metrics=True, session_filter=None):
     return _codex.codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase, workspace,
                              observations, session_windows, records=records, at=at, roots=codex_roots,
                              in_session_window=in_session_window, model_breakdown=model_breakdown,
-                             transcript_subtotals=transcript_subtotals)
+                             transcript_subtotals=transcript_subtotals, include_wait_metrics=include_wait_metrics,
+                             session_filter=session_filter)
 
 
 def seal_audit(seals, run_dir=None):
@@ -626,7 +627,7 @@ def saved_observations(run_dir, run_id):
 
 
 def mixed_host_join(project, phases, jobs, wall_start, wall_end, meta, calls, workspace, observations, windows,
-                    claude_sessions, codex_sessions, codex_phase_ids):
+                    claude_sessions, codex_sessions, codex_phase_ids, include_wait_metrics=True):
     """Account independently attributed phases when a run changes hosts."""
     claude_jobs = [job for job in jobs if job[0]["phase_id"] not in codex_phase_ids]
     claude = ocx_join(project, claude_sessions, claude_jobs, wall_start, wall_end, observations, windows,
@@ -637,7 +638,8 @@ def mixed_host_join(project, phases, jobs, wall_start, wall_end, meta, calls, wo
                      usage_source=None, usage_complete=False, correlation_complete=False,
                      accounting_complete=False, usage_reasons=[])
     codex_meta = {**meta, "session_ids": codex_sessions, "session_id": ""}
-    codex = codex_join(project, codex_phases, wall_start, wall_end, codex_meta, calls, workspace, observations, windows)
+    codex = codex_join(project, codex_phases, wall_start, wall_end, codex_meta, calls, workspace, observations,
+                       windows, include_wait_metrics)
     codex_results = {phase["phase_id"]: phase for phase in codex_phases}
     for phase in phases:
         if phase["phase_id"] in codex_results:
@@ -689,6 +691,7 @@ def mixed_host_join(project, phases, jobs, wall_start, wall_end, meta, calls, wo
               "coverage": coverage, "orchestrator": orchestrator,
               "notes": claude.get("notes", []) + codex.get("notes", []),
               "scope": "separate host request observations within the run window"}
+    result["requests_after_wait_timeout"] = codex.get("requests_after_wait_timeout")
     for field in ("agents", "other_sessions_in_window", "uncorrelated_agents_in_window"):
         result[field] = {host + ":" + key: value for host, source in (("claude", claude), ("codex", codex))
                          for key, value in source.get(field, {}).items()}
@@ -856,9 +859,10 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
                          and phase.get("session_id") not in host_sessions["claude"])}
         ocx = mixed_host_join(project, phases, ocx_jobs, wall_start, wall_end, meta, tool_use_by_phase,
                               workspace, local_requests, windows, sorted(host_sessions["claude"]),
-                              sorted(host_sessions["codex"]), codex_ids)
+                              sorted(host_sessions["codex"]), codex_ids, not usage_only)
     elif not ocx_jobs and not any((project / f"{session}.jsonl").is_file() for session in sessions):
-        ocx = codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase, workspace, local_requests, windows)
+        ocx = codex_join(project, phases, wall_start, wall_end, meta, tool_use_by_phase, workspace, local_requests,
+                         windows, not usage_only, session_override)
     else:
         ocx = ocx_join(project, sessions, ocx_jobs, wall_start, wall_end, local_requests, windows,
                        strict_identity=meta.get("usage_schema_version") == 1)
@@ -950,6 +954,25 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
     else:
         phase_cost = None
         total_cost = None
+    orchestrator = ocx.get("orchestrator") or {}
+    selected_session_ids = {session_override} if session_override else set()
+    if session_override:
+        selected_session_ids.update(root[key] for root in (orchestrator.get("roots") or []) if isinstance(root, dict)
+                                    for key in ("thread_id", "session_id") if isinstance(root.get(key), str))
+    closed_agent_phases = sum(1 for phase in llm_phases if phase.get("event_valid") and
+                              (not session_override or phase.get("session_id") in selected_session_ids or
+                               not phase.get("session_id") and phase.get("correlation_complete")))
+    if session_override and not orchestrator:
+        closed_agent_phases = None
+    orchestrator_cost = (orchestrator.get("cost") or {}).get("estimated_usd")
+    orchestration_efficiency = {
+        "closed_agent_phases": closed_agent_phases,
+        "orchestrator_usd_per_closed_agent_phase": (
+            orchestrator_cost / closed_agent_phases
+            if orchestrator_cost is not None and closed_agent_phases else None
+        ),
+        "scope": "orchestrator session observation window; shared sessions may include other work",
+    }
     repo_groups, slice_groups = {}, {}
     for phase in llm_phases:
         repo, slice_id = phase.get("repo"), phase.get("slice_id")
@@ -975,7 +998,7 @@ def analyze(run_dir, project, session_override=None, workspace=None, observation
     slices = [{"repo": repo, "slice_id": slice_id, **aggregate(items)}
               for (repo, slice_id), items in sorted(slice_groups.items())]
     return {
-        "ocx": ocx,
+        "ocx": ocx, "orchestration_efficiency": orchestration_efficiency,
         "source": "versioned run phase events", "phases": phases, "repositories": repositories, "slices": slices, "usage": totals, "cost": phase_cost, "total_cost": total_cost,
         "accounting_complete": event_complete and correlation_complete and usage_complete,
         "completeness": completeness, "coverage": coverage,

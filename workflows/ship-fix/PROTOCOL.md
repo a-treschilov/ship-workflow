@@ -1230,8 +1230,13 @@ phase-start/phase-end, at UTC. End adds status passed/failed/blocked/interrupted
 implementer checkpoint. The same helper accepts the boundary as flags (`--repo`, `--phase-id`, `--phase`,
 `--event`, `--status`, `--end-reason`, `--agent-id`, `--tool-use-id`, `--round`, `--attempt`, `--capsule-path`, `--session-id`, `--at`); `at` defaults to now
 and `session_id` is read from CODEX_SESSION_ID/CODEX_THREAD_ID. `digest --contract ... --repo ...` (or `--all-repos`) prints a
-compact read-only status, and `ship_run_checks.py gates --contract ... --repo ... --scope ... --out-dir ...
+compact read-only status including the latest state hash and pending or stale bindings, and `ship_run_checks.py gates --contract ... --repo ... --scope ... --out-dir ...
 --phase-id ...` runs required_gates with phase telemetry; batch a repo fan-out with `gates --all-repos` / `gates --repos a,b` plus `--phase-id-template {repo}-gates-1` and `--scope-dir DIR`.
+For `checks` and `gates`, `--format json` returns per-check status, selection, exit code, failure reason or
+unsupported action, and path/SHA-256 references for published logs and evidence. Gate summaries include the
+whole-phase status independently of the selected-check exit code. The default text output remains available.
+The JSON `exit_code` is the command exit code. Its `status` is `incomplete` when the selected command exits
+successfully but a selected check is unsupported, unverified or unrun, or the gates phase is blocked.
 `unknown` is legitimate; never infer a reason (e.g. context overflow) from duration alone.
 Contracts with `telemetry_policy.run_local_seals: true` make `complete` reject sealing mutable documents outside
 RUN_DIR and the assigned repos (stage-05's certificate sealed the live `stage-05.md`, so a later status edit

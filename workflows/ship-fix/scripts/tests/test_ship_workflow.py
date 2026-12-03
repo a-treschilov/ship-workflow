@@ -512,6 +512,29 @@ class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual(2, result["summary"]["total_repos"])
         self.assertEqual(2, result["checks"]["repos_ok"])
 
+    def test_digest_reports_latest_state_hash(self):
+        self.ready()
+        result = workflow.digest(self.contract, "api")
+        reference = result["artifacts"]
+        self.assertEqual(workflow.sha(reference["state"]), reference["state_sha256"])
+        batch = workflow.digest_all_repos(self.contract)
+        self.assertEqual(reference["state_sha256"], batch["repos"]["api"]["artifacts"]["state_sha256"])
+
+    def test_digest_refuses_state_changed_before_hash(self):
+        self.ready()
+        guarded_bytes = workflow.guarded_bytes
+
+        def changed(path, value):
+            if Path(path).name.startswith("state-"):
+                return b"{}"
+            return guarded_bytes(path, value)
+
+        with patch.object(workflow, "guarded_bytes", side_effect=changed):
+            result = workflow.digest(self.contract, "api")
+        self.assertEqual("failed", result["status"])
+        self.assertIn("Latest state changed", result["errors"]["state"])
+        self.assertNotIn("state_sha256", result["artifacts"])
+
     def test_digest_all_repos_still_prints_failed_repo(self):
         self.add_second_repo()
         (self.run / "web").mkdir(exist_ok=True)

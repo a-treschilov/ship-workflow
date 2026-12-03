@@ -107,6 +107,9 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 | `ocx_models.py` | Refresh the optional OCX model catalog and Claude aliases | Change role assignments |
 | `trusted_policy.py` | Conservative auto-approval for a simple helper or repository-bound test/lint command | Approve shell composition, expansion, redirection or unknown commands |
 
+Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
+metrics use identified Codex wait results and real root requests within the session observation window.
+
 Completion reads slice histories through pinned directories, and transitions use pinned access for repository
 and slice histories. Parallel batch directories and start records also use pinned access. Transition requests,
 batch inputs, review decisions, amendments and slice integration artifacts are read under the contract's inherited

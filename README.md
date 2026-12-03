@@ -25,6 +25,9 @@ audited continuity. The protocol describes recovery when independent run histori
 The protocol also describes continuing a blocked repository review fix from recorded partial edits and
 continuing an unsuccessful reserved retry against the unchanged source with fresh finding evidence.
 Budget reports and the run digest show reserved retry passes and their observed phase status.
+The digest includes the latest state hash and pending or stale bindings. Check runners accept `--format json`
+for per-check results and references to their logs and evidence. The run analyzer reports Codex requests after
+wait timeouts and estimated orchestrator cost per closed agent phase when the relevant measurements are available.
 
 Contracts can declare read exclusions, stage deliverables by slice or whole-repo review, and bind large
 deliverables and check inputs in an approved external STORE through streaming hashes. Source capture applies

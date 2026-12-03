@@ -121,7 +121,7 @@ Dispatch implementer, reviewer and checker through the host adapter's agent capa
 Include the protocol's `SHIP_USAGE` marker with the actual run directory and phase ID in every dispatch and continuation message, including slicer proposals.
 For slicer proposals, include the exact bootstrap `read_policy` object in the marker as specified by the protocol.
 If a nonblocking dispatch returns an agent ID before the hook records it, use `usage-dispatch` as specified in the protocol.
-Wrap every post-setup spawn/resume/gate/checkpoint wait with protocol phase telemetry. Write each boundary with the helper's flag form, for example `python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py phase --contract CONTRACT --repo REPO --phase-id ID --phase review --event phase-start --out RUN_DIR/telemetry/ID-start.json` and the matching `--event phase-end --status passed|failed|blocked|interrupted --end-reason ...`; omit `--at` (the helper uses now) and `--session-id` (it reads `CODEX_SESSION_ID`/`CODEX_THREAD_ID`). Do not build phase JSON with `apply_patch` and do not call a clock tool for `at`. Wait for the actual phase result using the host adapter's supported wait form and longest supported timeout; do not poll in short loops. Record actual agent/correlation
+Wrap every post-setup spawn/resume/gate/checkpoint wait with protocol phase telemetry. Write each boundary with the helper's flag form, for example `python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py phase --contract CONTRACT --repo REPO --phase-id ID --phase review --event phase-start --out RUN_DIR/telemetry/ID-start.json` and the matching `--event phase-end --status passed|failed|blocked|interrupted --end-reason ...`; omit `--at` (the helper uses now) and `--session-id` (it reads `CODEX_SESSION_ID`/`CODEX_THREAD_ID`). Do not build phase JSON with `apply_patch` and do not call a clock tool for `at`. Wait for the actual phase result using the host adapter's notification or blocking wait rules, including after a timeout. Record actual agent/correlation
 IDs on phase-end; unknown IDs stay unknown. Record actual original_agent_id on implemented.
 For every newly dispatched repair use a new unique phase_id: phase-start before the host's continuation capability (or before the fresh spawn) to the current author →
 wait for the specific actual result (delivery acknowledgement is not completion) → phase-end with actual
@@ -143,10 +143,11 @@ Validate the submission with the protocol's `validate-submission` command before
 Pass the selected deliverable manifest to the pre-review checks and reviewer. Report pending deliverables at
 slice handoff. Use `digest` to detect stale bindings on resume and follow the protocol's recheck lifecycle.
 Run independent pre-review checks before the first expensive review. Run all final gates in one
-`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py gates --contract CONTRACT --repo REPO --scope SCOPE --out-dir DIR --phase-id ID`
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py gates --contract CONTRACT --repo REPO --scope SCOPE --out-dir DIR --phase-id ID --format json`
 call; it writes phase telemetry and prints results per check. For unsupported checks follow the reported
 independent execution or inspection action and record evidence. An `--ids` subset has its own exit status and
 does not pass the complete gates phase. Batch output labels selected-check results and reports each phase status.
+Use `--format json` with `ship_run_checks.py checks` for compact check and artifact references.
 The `checks --group required_gates` form also reports every required ID. Prepare helper packet or revision scoped diff/untracked files.
 Fresh reviewer gets scope, baselines/base, contract/excerpt, manifests/deltas
 and all prior findings/applied files. Validate stable review and transition needs-fix/reviewed. Use review-fix-next for repo review fixes; read its immutable results before transition. Every edit requires pre-review,
@@ -221,8 +222,8 @@ for each repo, the next action, open findings/blockers, user decisions still awa
 agents (must be empty). Ask the user to close the current session and start a new one with
 `/ship --resume-run <RUN_DIR>` and the same plan item or "continue".
 
-On resume: verify plan/scope/paths match, run `ship_state.py digest --contract CONTRACT --repo REPO` per repo
-(add `--verbose` for detail) instead of separate contract/history/budget reads, read the latest state and
+On resume: verify plan/scope/paths match, run `ship_state.py digest --contract CONTRACT --all-repos` for a
+multi-repo run or `--repo REPO` for a single repo (add `--verbose` for detail), read the latest state and
 blockers, and do not restart completed gates/reviews; preserve counters. Explicitly confirm
 that the old session is closed and no second orchestrator is working on RUN_DIR; if the old agent is still
 alive, wait for its result and record it rather than launching a duplicate with a new phase_id. In phase
@@ -236,7 +237,7 @@ boundaries caps its context.
 
 ### Batch per-repo fan-outs
 
-Issue each cross-repo-independent operation once, not once per repo: one exec cell with `Promise.all` or one batch flag. Use `ship_state.py digest --contract CONTRACT --all-repos`, `ship_state.py record-evidence --contract CONTRACT --batch FILE`, and `ship_run_checks.py gates --contract CONTRACT --all-repos` (or `--repos a,b --phase-id-template {repo}-gates-1 --scope-dir DIR`). Before validation ask: one repo or a fan-out? is there an `--all-repos`/`--repos` flag? can the reads merge into one cell? A one-repo-per-cell loop is forbidden.
+Issue each cross-repo-independent operation once, not once per repo: one exec cell with `Promise.all` or one batch flag. Use `ship_state.py digest --contract CONTRACT --all-repos`, `ship_state.py record-evidence --contract CONTRACT --batch FILE`, and `ship_run_checks.py gates --contract CONTRACT --all-repos` (or `--repos a,b --phase-id-template {repo}-gates-1 --scope-dir DIR`). Use the digest state hash and pending or stale bindings when reconciling status. Before validation ask: one repo or a fan-out? is there an `--all-repos`/`--repos` flag? can the reads merge into one cell? A one-repo-per-cell loop is forbidden.
 
 ## 3. Independent goal assessment and completion
 

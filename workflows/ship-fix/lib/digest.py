@@ -1,5 +1,7 @@
 """Build read-only summaries of lifecycle state and evidence."""
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -24,6 +26,7 @@ class DigestAccess(NamedTuple):
     delivery_status: Any
     digest: Any
     guard_path: Any
+    guarded_bytes: Any
     guarded_exists: Any
     guarded_load: Any
     guarded_names: Any
@@ -67,6 +70,7 @@ def digest(contract_path, repo, verbose=False, *, access):
     criteria_for = access.criteria_for
     delivery_status = access.delivery_status
     guard_path = access.guard_path
+    guarded_bytes = access.guarded_bytes
     guarded_exists = access.guarded_exists
     guarded_load = access.guarded_load
     guarded_names = access.guarded_names
@@ -162,6 +166,14 @@ def digest(contract_path, repo, verbose=False, *, access):
         "telemetry_count": len(telemetry_paths),
         "sealed_count": len(sealed),
     })
+    if latest_path:
+        try:
+            state_bytes = guarded_bytes(latest_path, value)
+            require(json.loads(state_bytes) == latest, "Latest state changed during digest")
+            summary["artifacts"]["state_sha256"] = hashlib.sha256(state_bytes).hexdigest()
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            summary["status"] = "failed"
+            errors["state"] = str(error)
     status = latest.get("status") if latest else "uninitialized"
     summary["current_status"] = status
     if value.get("deliverables", {}).get(repo):
@@ -340,7 +352,8 @@ def digest_all_repos(contract_path, verbose=False, *, access):
             result["repos"][repo] = {key: summary[key] for key in
                                      ("status", "current_status", "next_transitions",
                                       "remaining_findings", "artifacts", "checks", "review_budget", "gate_fix_budget",
-                                      "setup_replacements")
+                                      "setup_replacements", "deliverables", "check_inputs", "slices",
+                                      "pending_requirements")
                                      if key in summary}
             if "errors" in summary:
                 result["repos"][repo]["errors"] = summary["errors"]

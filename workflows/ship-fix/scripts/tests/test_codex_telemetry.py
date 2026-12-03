@@ -5,6 +5,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -128,6 +130,187 @@ class CodexTelemetryTests(unittest.TestCase):
         root = self.analyze()["ocx"]["orchestrator"]["roots"][0]
         self.assertEqual(20, root["context"]["input_tokens"])
         self.assertEqual(100, root["context"]["window_tokens"])
+
+    def test_wait_timeout_counts_next_real_request_once(self):
+        at = telemetry.at
+        def wait(identifier, timed_out):
+            return [
+                {"timestamp": "2026-10-12T00:00:10Z", "type": "response_item",
+                 "payload": {"type": "function_call", "name": "wait_agent", "call_id": identifier}},
+                {"timestamp": "2026-10-12T00:00:11Z", "type": "response_item",
+                 "payload": {"type": "function_call_output", "call_id": identifier,
+                             "output": json.dumps({"timed_out": timed_out})}},
+            ]
+        token = {"timestamp": "2026-10-12T00:00:12Z", "type": "event_msg",
+                 "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 23}}}}
+        items = [*wait("one", True), *wait("two", True), token, token,
+                 *wait("three", False), {**token, "timestamp": "2026-10-12T00:00:20Z"}]
+        path = self.catalog / "wait.jsonl"
+        path.write_text("\n".join(json.dumps(item) for item in items) + "\n")
+        stream = {"real": [(0, None, None, None), (2, None, None, None)], "reasons": []}
+        result = telemetry._codex.requests_after_wait_timeout(
+            {"path": path, "thread_id": "root"}, stream,
+            at("2026-10-12T00:00:00Z"), at("2026-10-12T00:01:00Z"), {},
+            records=telemetry.records, at=at, in_session_window=telemetry.in_session_window)
+        self.assertEqual(1, result)
+        changed_index = [(at("2026-10-12T00:00:12Z"), None, {"total_tokens": 46})]
+        self.assertIsNone(telemetry._codex.requests_after_wait_timeout(
+            {"path": path, "thread_id": "root", "token_events": changed_index}, stream,
+            at("2026-10-12T00:00:00Z"), at("2026-10-12T00:01:00Z"), {},
+            records=telemetry.records, at=at, in_session_window=telemetry.in_session_window))
+        missing_time = list(items)
+        missing_time[1] = {**missing_time[1], "timestamp": None}
+        path.write_text("\n".join(json.dumps(item) for item in missing_time) + "\n")
+        self.assertIsNone(telemetry._codex.requests_after_wait_timeout(
+            {"path": path, "thread_id": "root"}, stream,
+            at("2026-10-12T00:00:00Z"), at("2026-10-12T00:01:00Z"), {},
+            records=telemetry.records, at=at, in_session_window=telemetry.in_session_window))
+        path.unlink()
+        self.assertIsNone(telemetry._codex.requests_after_wait_timeout(
+            {"path": path, "thread_id": "root"}, stream,
+            at("2026-10-12T00:00:00Z"), at("2026-10-12T00:01:00Z"), {},
+            records=telemetry.records, at=at, in_session_window=telemetry.in_session_window))
+
+    def test_wait_timeout_is_reported_for_the_correlated_root(self):
+        self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z",
+                   agent="child-1", session_id="root-1")
+        self.rollout("root-1", cwd=str(WORKSPACE))
+        self.rollout("child-1", agent_path="/root/author", parent="root-1")
+        path = self.catalog / "rollout-root-1.jsonl"
+        items = [
+            {"timestamp": "2026-10-12T00:00:10Z", "type": "response_item",
+             "payload": {"type": "function_call", "name": "wait_agent", "call_id": "wait-1"}},
+            {"timestamp": "2026-10-12T00:00:11Z", "type": "response_item",
+             "payload": {"type": "function_call_output", "call_id": "wait-1",
+                         "output": json.dumps({"timed_out": True})}},
+            {"timestamp": "2026-10-12T00:00:12Z", "type": "event_msg",
+             "payload": {"type": "token_count", "info": {"last_token_usage": self.usage(),
+                         "total_token_usage": {"total_tokens": 23}}}},
+        ]
+        with path.open("a") as handle:
+            for item in items:
+                handle.write(json.dumps(item) + "\n")
+        result = self.analyze()
+        self.assertEqual(1, result["ocx"]["requests_after_wait_timeout"]["requests"])
+        self.assertEqual(1, result["orchestration_efficiency"]["closed_agent_phases"])
+
+    def test_codex_session_override_limits_metrics_to_selected_root(self):
+        self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z",
+                   agent="child-1", session_id="root-1")
+        self.phase("b", "review", "2026-10-12T00:01:01Z", "2026-10-12T00:02:00Z",
+                   agent="child-2", session_id="root-2")
+        self.rollout("root-1", cwd=str(WORKSPACE), events=[
+            ("2026-10-12T00:00:20Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("root-2", cwd=str(WORKSPACE), events=[
+            ("2026-10-12T00:01:20Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("child-1", agent_path="/root/one", parent="root-1")
+        self.rollout("child-2", agent_path="/root/two", parent="root-2")
+        result = telemetry.analyze(self.run, self.project, session_override="root-2", workspace=WORKSPACE)
+        orchestrator = result["ocx"]["orchestrator"]
+        self.assertEqual(["root-2"], [root["thread_id"] for root in orchestrator["roots"]])
+        self.assertEqual(1, orchestrator["requests"])
+        self.assertEqual(1, result["orchestration_efficiency"]["closed_agent_phases"])
+        phases = {phase["phase_id"]: phase for phase in result["phases"]}
+        self.assertFalse(phases["a"]["correlation_complete"])
+        self.assertEqual(["Phase belongs to a different session"], phases["a"]["usage_reasons"])
+
+        missing = telemetry.analyze(self.run, self.project, session_override="missing", workspace=WORKSPACE)
+        self.assertIsNone(missing["ocx"].get("orchestrator"))
+        self.assertIsNone(missing["ocx"]["requests_after_wait_timeout"]["requests"])
+        self.assertIn("root transcript", missing["ocx"]["requests_after_wait_timeout"]["reason"])
+
+    def test_codex_session_override_through_analyzer_cli(self):
+        workspace = (self.root / "workspace").resolve()
+        run = workspace / "plans/.fix-runs/run-1"
+        run.parent.mkdir(parents=True)
+        self.run.rename(run)
+        self.run = run
+        self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z",
+                   agent="child-1", session_id="root-1")
+        self.phase("b", "review", "2026-10-12T00:01:01Z", "2026-10-12T00:02:00Z",
+                   agent="child-2", session_id="selected-alias")
+        self.rollout("root-1", cwd=str(workspace), events=[
+            ("2026-10-12T00:00:20Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("root-2", cwd=str(workspace), session_id="selected-alias", events=[
+            ("2026-10-12T00:01:20Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("child-1", agent_path="/root/one", parent="root-1")
+        self.rollout("child-2", agent_path="/root/two", parent="root-2")
+        command = [sys.executable, "-I", "-B", str(SKILLS / "ship-analyze/analyze.py"),
+                   "--workspace", str(workspace), "--workflow", "fix", "--run", "run-1", "--session"]
+        env = {**os.environ, "SHIP_ANALYZE_TRANSCRIPTS": str(self.project)}
+        result = subprocess.run([*command, "root-2"], capture_output=True, text=True, env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        data = json.loads(result.stdout)["telemetry"]
+        self.assertEqual(["root-2"], [root["thread_id"] for root in data["ocx"]["orchestrator"]["roots"]])
+        self.assertEqual(1, data["orchestration_efficiency"]["closed_agent_phases"])
+
+        alias = subprocess.run([*command, "selected-"], capture_output=True, text=True, env=env)
+        self.assertEqual(0, alias.returncode, alias.stderr)
+        self.assertEqual(["root-2"], [root["thread_id"] for root in
+                         json.loads(alias.stdout)["telemetry"]["ocx"]["orchestrator"]["roots"]])
+        ambiguous = subprocess.run([*command, "root-"], capture_output=True, text=True, env=env)
+        self.assertNotEqual(0, ambiguous.returncode)
+        self.assertIn("ambiguous session", ambiguous.stderr)
+        self.phase("c", "review", "2026-10-12T00:02:01Z", "2026-10-12T00:03:00Z",
+                   agent="claude-agent", session_id="claude-1")
+        (self.project / "claude-1.jsonl").write_text(json.dumps({
+            "type": "assistant", "timestamp": "2026-10-12T00:02:20Z",
+            "message": {"id": "request-1", "model": "model-a", "usage": {
+                "input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 4,
+                "cache_creation_input_tokens": 0}}}) + "\n")
+        claude = subprocess.run([*command, "claude-1"], capture_output=True, text=True, env=env)
+        self.assertEqual(0, claude.returncode, claude.stderr)
+        data = json.loads(claude.stdout)["telemetry"]
+        self.assertEqual(1, data["ocx"]["orchestrator"]["requests"])
+        self.assertEqual(1, data["orchestration_efficiency"]["closed_agent_phases"])
+
+    def test_codex_session_override_refuses_ambiguous_root_alias(self):
+        self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z",
+                   agent="child-1", session_id="shared-session")
+        for root in ("root-1", "root-2"):
+            self.rollout(root, cwd=str(WORKSPACE), session_id="shared-session", events=[
+                ("2026-10-12T00:00:20Z", self.usage(), {"total_tokens": 23})])
+        result = telemetry.analyze(self.run, self.project, session_override="shared-session", workspace=WORKSPACE)
+        self.assertIsNone(result["ocx"]["orchestrator"])
+        self.assertIsNone(result["ocx"]["requests_after_wait_timeout"]["requests"])
+        self.assertIsNone(result["orchestration_efficiency"]["closed_agent_phases"])
+        self.assertTrue(any("Ambiguous Codex root match" in note for note in result["ocx"]["notes"]))
+
+    def test_codex_session_override_handles_malformed_session_metadata(self):
+        self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z",
+                   agent="child-1", session_id="root-1")
+        self.rollout("root-1", cwd=str(WORKSPACE), session_id=["malformed"], events=[
+            ("2026-10-12T00:00:20Z", self.usage(), {"total_tokens": 23})])
+        result = telemetry.analyze(self.run, self.project, session_override="root-1", workspace=WORKSPACE)
+        self.assertEqual(1, result["ocx"]["orchestrator"]["requests"])
+        self.assertEqual(1, result["orchestration_efficiency"]["closed_agent_phases"])
+
+    def test_orchestrator_cost_per_phase_uses_only_valid_closed_boundaries(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        self.save(workspace / ".agents/model-pricing.json", {
+            "model-a": {"input_tokens": 1, "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 3, "output_tokens": 4}})
+        self.phase("one", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:00:30Z",
+                   agent="child-1", session_id="root-1")
+        self.phase("two", "review", "2026-10-12T00:00:31Z", "2026-10-12T00:01:00Z",
+                   agent="child-2", session_id="root-1")
+        end_path = self.run / "telemetry/two-end.json"
+        end = json.loads(end_path.read_text())
+        end["start_sha256"] = "0" * 64
+        self.save(end_path, end)
+        self.rollout("root-1", cwd=str(workspace), events=[
+            ("2026-10-12T00:00:20Z", self.usage(), {"total_tokens": 23})])
+        self.rollout("child-1", agent_path="/root/author", parent="root-1")
+        result = telemetry.analyze(self.run, self.project, workspace=workspace)
+        efficiency = result["orchestration_efficiency"]
+        self.assertEqual(1, efficiency["closed_agent_phases"])
+        self.assertAlmostEqual((15 + 5 * 2 + 3 * 4) / 1_000_000,
+                               efficiency["orchestrator_usd_per_closed_agent_phase"])
+
+        (workspace / ".agents/model-pricing.json").unlink()
+        result = telemetry.analyze(self.run, self.project, workspace=workspace)
+        self.assertIsNone(result["orchestration_efficiency"]["orchestrator_usd_per_closed_agent_phase"])
 
     def test_codex_exact_agent_path_match(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z", agent="/root/author")

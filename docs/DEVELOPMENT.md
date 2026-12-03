@@ -72,6 +72,8 @@ Batch evidence publication and per-record failure reporting are in `workflows/sh
 Evidence record preparation and artifact bindings are in `workflows/ship-fix/lib/evidence_record.py`.
 Review deferrals and acceptance decisions are validated in `workflows/ship-fix/lib/review_decisions.py`.
 Read-only lifecycle summaries are built in `workflows/ship-fix/lib/digest.py`.
+The check runner's `--format json` output reports per-check status and published artifact references while
+retaining the runner's exit codes. The analyzer's Codex accounting counts real requests after timed-out waits.
 Completion certification is in `workflows/ship-fix/lib/completion.py`. Repository and slice transitions are in
 `workflows/ship-fix/lib/repo_transition.py` and `workflows/ship-fix/lib/slice_transition.py`.
 Repository retry inspection is in `workflows/ship-fix/lib/repo_recovery.py`, and retry evidence validation is in
