@@ -18,10 +18,11 @@ jobs:
   plan-shards:
     runs-on: ubuntu-24.04
     outputs:
-      shards: ${{ steps.plan.outputs.shards }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - id: plan
-        run: python3 -c 'import json,os; f=open(os.environ["GITHUB_OUTPUT"],"a"); print("shards=" + json.dumps(list(range(128))), file=f); f.close()'
+        run: |
+          python3 -c 'import json,os; platforms=[("ubuntu-24.04", "Ubuntu, Python 3.11", "3.11"), ("macos-15", "macOS, Python 3.14", "3.14")]; matrix=[{"shard":i,"os":os_name,"name":name,"python":version} for i in range(128) for os_name,name,version in platforms]; f=open(os.environ["GITHUB_OUTPUT"],"a"); print("matrix=" + json.dumps(matrix,separators=(",",":")),file=f); f.close()'
 
   test-shards:
     name: Test shard (${{ matrix.name }}, ${{ matrix.shard }})
@@ -30,15 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
-        shard: ${{ fromJSON(needs['plan-shards'].outputs.shards) }}
-        include:
-          - name: Ubuntu, Python 3.11
-            os: ubuntu-24.04
-            python: '3.11'
-          - name: macOS, Python 3.14
-            os: macos-15
-            python: '3.14'
+        include: ${{ fromJSON(needs['plan-shards'].outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
