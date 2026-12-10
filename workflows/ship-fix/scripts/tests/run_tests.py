@@ -149,12 +149,17 @@ def main():
             with lock:
                 if interrupted.is_set():
                     return None
+                if args.shard_count > 1:
+                    print(f"\nStarting {ids[0]}", flush=True)
+                batch_started = time.monotonic()
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                            text=True, env=env, start_new_session=True)
                 active.add(process)
             output, _ = process.communicate()
             with lock:
                 active.remove(process)
+                if args.shard_count > 1:
+                    print(f"\nFinished {ids[0]} in {time.monotonic() - batch_started:.2f}s", flush=True)
             result = json.loads(result_path.read_text()) if result_path.exists() else {"run": 0, "skipped": 0}
             return process.returncode, result, output, ids
 
