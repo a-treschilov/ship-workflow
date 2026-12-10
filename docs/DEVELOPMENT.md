@@ -49,8 +49,9 @@ adapters.
 
 GitHub Actions divides `make test` into 128 shards on each of Ubuntu with Python 3.11 and macOS with Python 3.14
 for pull requests targeting `main`, pushes to `main`, and manual dispatch. The two aggregate checks fail unless
-every shard on both platforms succeeds; both checks are required for merging into `main`. Job duration and queue
-time depend on available GitHub runners and individual test duration.
+every shard on both platforms succeeds; both checks are required for merging into `main`. Each shard has a
+15-minute timeout: a timeout fails the check rather than skipping remaining tests. Queue time depends on available
+GitHub runners and is separate from a shard's execution time.
 The checkout includes history and tags used by installer tests. Local full tests remain required.
 
 ## Change map

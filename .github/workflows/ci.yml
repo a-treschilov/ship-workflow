@@ -28,6 +28,7 @@ jobs:
     name: Test shard (${{ matrix.name }}, ${{ matrix.shard }})
     needs: plan-shards
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
