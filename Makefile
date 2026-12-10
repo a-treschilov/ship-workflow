@@ -5,6 +5,7 @@ MODE ?=
 DEV ?=
 PACKAGE := $(CURDIR)
 JOBS ?= 4
+TEST_ARGS ?=
 
 .PHONY: install update sync check test test-fast uninstall
 
@@ -19,10 +20,10 @@ check:
 	cd "$(PROJECT)" && python3 -I -B .agents/workflows/ship-fix/scripts/agent_models.py check
 
 test:
-	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --jobs "$(JOBS)"
+	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --jobs "$(JOBS)" $(TEST_ARGS)
 
 test-fast:
-	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --fast --jobs "$(JOBS)"
+	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --fast --jobs "$(JOBS)" $(TEST_ARGS)
 
 uninstall:
 	cd "$(PROJECT)" && python3 -I -B "$(PACKAGE)/install/uninstall.py" "$(PROJECT)"

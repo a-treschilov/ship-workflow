@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Distribute the complete CI test suite across isolated shards on both supported platforms while retaining
+  shared fixtures and requiring every shard to pass.
+
 ## v2.0.0 - 2026-12-10
 
 ### Breaking Changes

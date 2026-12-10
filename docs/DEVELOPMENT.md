@@ -24,6 +24,11 @@ a separate temporary `SHIP_TEST_TMPDIR`. Run `make test-fast` for the fast confi
 instruction checks while iterating. Select a module or scenario for changes outside that subset.
 Long isolated test classes may set `ship_test_batch_size` to a positive group size; classes with shared class
 fixtures stay together regardless of that setting.
+For distributed execution, `make test JOBS=2 TEST_ARGS="--batch-size 1 --shard-index 0 --shard-count 128 --discovery-buckets 32"`
+runs one zero-based shard. Run every index from 0 through 127 to cover the complete suite; a single shard is
+not a full test run. `--batch-size` splits tests only when module and class fixtures allow it. Keep shard count,
+discovery bucket count, suite and revision identical across all shards. Partitioned discovery requires test modules
+directly under the test directory and fails if nested test modules are present.
 The full `make test` remains required before completion and release. The package targets Python 3.11+ and has no third-party runtime
 dependencies. Tests must not require network access or a real model gateway.
 
@@ -42,8 +47,10 @@ adapters.
 
 ## Continuous integration
 
-GitHub Actions runs `make test` on Ubuntu with Python 3.11 and macOS with Python 3.14 for pull requests
-targeting `main`, pushes to `main`, and manual dispatch. Both checks are required for merging into `main`.
+GitHub Actions divides `make test` into 128 shards on each of Ubuntu with Python 3.11 and macOS with Python 3.14
+for pull requests targeting `main`, pushes to `main`, and manual dispatch. The two aggregate checks fail unless
+every shard on both platforms succeeds; both checks are required for merging into `main`. Job duration and queue
+time depend on available GitHub runners and individual test duration.
 The checkout includes history and tags used by installer tests. Local full tests remain required.
 
 ## Change map
