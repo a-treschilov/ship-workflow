@@ -5,8 +5,9 @@
 ### Breaking Changes
 
 - New `/ship` and `/fix` runs use the autonomous controller. Its supported lifecycle is narrower than the
-  previous interactive workflow: parallel slice batches and sliced cross-repository handoffs are not automated,
-  and unsupported plans are rejected rather than silently narrowed. Existing runs retain their original history
+  previous interactive workflow: parallel slice batches and sliced cross-repository handoffs are not automated.
+  Preparation rejects unsupported repository coupling and non-executable checks; other unsupported stages may
+  stop a run later without certifying completion. Existing runs retain their original history
   and recovery instructions; explicit `--from-review` continues to use the historical workflow.
 - Blocker diagnosis and authorized corrections require an active supervising host agent. A detached controller
   alone cannot resolve arbitrary failures, and external dependencies or unsupported operations may still require

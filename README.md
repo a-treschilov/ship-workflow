@@ -23,7 +23,8 @@ After completion, inspect `git status` and `git diff`, then run `./ship-view` fr
 ## Autonomous mode: current limits
 
 New `/ship` and `/fix` runs use the autonomous controller. Parallel slice batches and sliced cross-repository
-handoffs are not automated; unsupported plans are rejected during preparation rather than silently narrowed.
+handoffs are not automated. Preparation rejects unsupported repository coupling and non-executable declared
+checks; other unsupported stages may stop a run later without certifying completion.
 Existing runs retain their original history and recovery instructions, and explicit `--from-review` uses the
 historical workflow. See the [protocol](workflows/ship-fix/PROTOCOL.md) for supported operations and recovery.
 
