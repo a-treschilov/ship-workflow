@@ -154,6 +154,57 @@ class SlicerSetupTests(unittest.TestCase):
         self.assert_blocked(self.seal(), "contract.json")
         self.assertEqual(self.contract.read_bytes(), sealed)
 
+    def test_autonomous_selection_is_bound_to_prior_user_authorization(self):
+        self.draft["autonomy"] = {"approved_by": "user", "user_authorization": "Run this scope autonomously",
+                                  "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                                  "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                                  "technical_retries": 3, "deadline_seconds": 86400}
+        self.save("slicer-draft.json", self.draft)
+        self.start()
+        self.end()
+        self.approval()
+        decision = self.decisions["api"]
+        decision["approved_by"] = "orchestrator"
+        decision["user_authorization"] = "A different authorization"
+        schedule_path = Path(decision["schedule"]["path"])
+        schedule = json.loads(schedule_path.read_text())
+        schedule["approved_by"] = "orchestrator"
+        schedule_path.write_text(json.dumps(schedule))
+        decision["schedule"]["sha256"] = sha(schedule_path)
+        self.save("decisions.json", self.decisions)
+        self.assert_blocked(self.seal(), "prior user autonomy authorization")
+        self.assertFalse(self.contract.exists())
+        decision["user_authorization"] = self.draft["autonomy"]["user_authorization"]
+        self.save("decisions.json", self.decisions)
+        self.assertEqual(0, self.seal().returncode)
+        self.ok("validate-run", "--contract", self.contract, "--attempt-id", "final")
+        value = workflow.contract(self.contract)
+        self.assertEqual("orchestrator", value["slicer_proposals"]["api"]["approved_by"])
+        self.assertEqual(self.draft["autonomy"]["user_authorization"],
+                         value["slicer_proposals"]["api"]["user_authorization"])
+
+    def test_slicer_dispatch_requires_valid_prior_autonomy_authorization(self):
+        self.draft["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                                  "approved_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                                  "review_fix_limit": 8, "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                                  "technical_retries": 3, "deadline_seconds": 86400}
+        self.save("slicer-draft.json", self.draft)
+        self.assert_blocked(self.boundary("start"), "Autonomy authorization postdates slicer dispatch")
+        self.assertFalse(self.start_path.exists())
+        self.draft["autonomy"] = "invalid"
+        self.save("slicer-draft.json", self.draft)
+        self.assert_blocked(self.boundary("start"), "autonomy")
+        self.assertFalse(self.start_path.exists())
+
+    def test_orchestrator_cannot_select_slices_without_autonomy_authorization(self):
+        self.start()
+        self.end()
+        self.approval(sliced=False)
+        self.decisions["api"]["approved_by"] = "orchestrator"
+        self.save("decisions.json", self.decisions)
+        self.assert_blocked(self.seal(), "prior user autonomy authorization")
+        self.assertFalse(self.contract.exists())
+
     def test_failed_end_can_be_retried_and_an_interrupted_attempt_cannot_be_approved(self):
         self.start()
         self.assert_blocked(self.boundary("end", "--status", "passed", "--agent-id", "agent-1",

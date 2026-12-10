@@ -12,6 +12,47 @@ record identifiers for marked ship/fix phases and capture available measurements
 The package installs as a pinned snapshot. There is no package manager, workspace link, or runtime dependency
 on the source repository.
 
+The installed `ship_run.py` provides partial autonomous `proposal-context`, `propose`, `auto-step`, `auto`, `auto-status`, `prepare`, `launch`, `start`, `status`,
+`stop`, `resume` and `recover-preflight` controls. `proposal-context` returns guarded input and an incomplete skeleton without creating a
+run. `propose` dispatches the read-only plan-checker and returns an untrusted proposal. `prepare` currently requires a structured proposal and caller-owned authorization, repositories and
+read policy; it does not extract a proposal from a plan. New `/ship` and `/fix` requests use the autonomous
+`auto` controller by default; existing historical runs retain their recorded lifecycle. See [Development](DEVELOPMENT.md) for the proposal contract and [README](../README.md)
+for controller commands.
+For a new run with an exhausted preflight retry budget, an active supervising agent can record an environment
+correction with `recover-preflight` and resume the controller for a bounded recheck; the check must actually pass
+before work continues. Historical contracts without the separate recovery allowance retain their original limits. See the
+[recovery procedure](../workflows/ship-fix/PROTOCOL.md#autonomous-blocker-diagnosis-and-recovery).
+New autonomous runs in non-Git repositories preserve a full permitted initial inventory in run storage. Ensure
+the project has enough disk space for the original regular files and time to capture and verify them; configured
+read exclusions remain in force.
+New unsliced Git runs also preserve the permitted initial worktree, including ignored files, and save phase-bound
+copies of protected Git-invisible changes before an author or repair starts. Large worktrees can require additional
+disk space and time; read exclusions still apply. Real reserved run-history directories are excluded when they
+are inside the repository, while tracked Git files and symlink entries remain visible.
+For new sliced Git runs, the initial source snapshot includes and preserves existing files in approved slice write
+scopes, including ignored files. These files must be readable under the configured policy and can increase disk use
+and initialization time. The initial slice author can reconcile recognized unregistered in-scope edits against
+the sealed Git source and baselines; an unfamiliar change remains untouched.
+Shared criteria are supported when each earlier participant has a direct declared handoff to the final
+assessment owner; the checker receives each producer's effective read exclusions. Other cross-repository
+dependencies and sliced handoffs may still stop before execution.
+The planner can request a sequential sliced schedule for independent repositories. The bootstrap binds the
+independent slicer's observed proposal and validates its schedule before creating the run. Parallel batches and
+cross-repository sliced handoffs remain unsupported by the autonomous scheduler.
+Supported persistent slice pre-review failures can be repaired by the original author within the repository's
+gate-fix budget. The repaired slice repeats its checks and independent review. New non-Git runs can reconcile
+recognized unregistered repair edits against the initial inventory; unknown work and check outcomes still require
+resolution before the run can continue.
+Supported whole-repository review findings on accepted slice-owned paths are routed back to the original authors;
+the scheduler reserves one repo repair pass and rechecks dependent slices before repeating the whole-repo review.
+It preserves registered partial edits across bounded technical retries and can repair new slice review findings
+with the original author, refreshing that owner's original repo finding evidence. For several slice authors, the
+last author also verifies all original findings on their combined source and repeats the verification after a
+subsequent fix to that author's slice. In new Git and non-Git runs, uniquely owned new, modified or deleted unregistered files
+from an interrupted or completed author can be reconciled against the sealed inventory and adopted by that same author.
+Deletions require an unchanged original file and preserved baseline. Unknown or shared owners, unfamiliar work
+and stale finding evidence remain visible blockers.
+
 ## Before you install
 
 - Python 3.11 or newer on `PATH` as `python3`.

@@ -11,6 +11,7 @@ class SliceTransitionAccess(NamedTuple):
     SLICE_TRANSITIONS: Any
     VERSION: Any
     absolute_file: Any
+    agent_operation_seals: Any
     accept_review_findings: Any
     accepted_slices: Any
     bound: Any
@@ -37,6 +38,8 @@ class SliceTransitionAccess(NamedTuple):
     manifest: Any
     match_delivery_reference: Any
     pending_repo_recovery: Any
+    pending_slice_repo_recovery: Any
+    pending_slice_plan_gap: Any
     predecessor_provenance: Any
     read_policy: Any
     recheck_pre_review: Any
@@ -48,6 +51,12 @@ class SliceTransitionAccess(NamedTuple):
     review_source_matches: Any
     run_local_evidence_path: Any
     slice_matrix: Any
+    slice_implementation_proof: Any
+    slice_repair_proof: Any
+    slice_gate_repair_proof: Any
+    slice_pre_review_retry_proof: Any
+    slice_repo_repair_proof: Any
+    slice_plan_gap_proof: Any
     slice_only_review_base: Any
     slicer: Any
     source_names: Any
@@ -132,19 +141,25 @@ def validate_transition_evidence(context, *, access):
                 "Slice predecessors are not accepted")
         state.text(request.get("author_agent_id"), "slice author agent ID")
         data["author_agent_id"] = request["author_agent_id"]
+        if (request.get("implementation_phase_id") is not None
+                or value.get("telemetry_policy", {}).get("agent_slice_implementation_required")):
+            base_manifest = access.manifest(value, repo, data["base_manifest"])
+            sealed += access.slice_implementation_proof(contract_path, value, repo, slice_id,
+                {**request, "at": data["at"]}, base_manifest, final)
         sealed += slice_matrix(value, repo, item, request.get("matrix_path"), final)
     elif status not in {"blocked", "capped"}:
         data["author_agent_id"] = previous["author_agent_id"]
     if binding_recheck:
-        for key in ("deliverable_manifest_path", "pre_review_evidence_paths", "review_fingerprint",
+        for key in ("deliverable_manifest_path", "pre_review_evidence_paths", "slice_pre_review_retry", "review_fingerprint",
                     "deferred_finding_ids", "review_deferral_paths"):
             data.pop(key, None)
     elif status == "edited-unverified":
+        data.pop("slice_pre_review_retry", None)
         data.pop("review_acceptance_path", None)
         data.pop("deferred_finding_ids", None)
         data.pop("review_deferral_paths", None)
         action = request.get("action")
-        require(action in {"review-fix", "integration-fix"}, "Missing slice edit cause")
+        require(action in {"review-fix", "integration-fix", "gate-fix"}, "Missing slice edit cause")
         paths, new_author = (capsule_handoff(contract_path, value, repo, request, previous, events,
                                              previous["author_agent_id"], previous["source_fingerprint"], slice_id)
                              if request.get("capsule_handoff") is not None else ([], None))
@@ -158,6 +173,9 @@ def validate_transition_evidence(context, *, access):
             require(before == "needs-fix" and previous.get("review_path"), "Slice review fix needs findings")
             require(data["review_fix_count"] < data.get("review_fix_limit", SLICE_REVIEW_FIX_BUDGET),
                     "Slice review-fix budget exhausted")
+            if value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                sealed += access.slice_repair_proof(contract_path, value, repo, slice_id, events[-1][1], previous,
+                                                    {**request, "at": data["at"]}, final)
             if request.get("repair_phase_id") is not None:
                 identifier = request["repair_phase_id"]
                 require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", identifier)
@@ -186,7 +204,8 @@ def validate_transition_evidence(context, *, access):
                     boundary = absolute_file(path, value)
                     require(boundary.parent == directory and guarded_sha(boundary, value) == expected_hash,
                             "Prior repair boundary changed")
-                sealed += [str(path) for path in paths] + list(prior_boundaries)
+                sealed += ([str(path) for path in paths] + list(prior_boundaries)
+                           + access.agent_operation_seals(contract_path, value, end))
                 if start.get("repair_recovery_path"):
                     recovery_path = run_local_evidence_path(start["repair_recovery_path"], Path(contract_path).parent,
                                                             value, "Partial repair recovery")
@@ -227,6 +246,27 @@ def validate_transition_evidence(context, *, access):
             bound(value, repo, result)
             findings = guarded_load(previous["review_path"], value)
             state.applied(result, findings)
+            finding_source = final
+            if value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                path = str(run_local_evidence_path(request.get("repair_source_manifest"), Path(contract_path).parent,
+                                                   value, "Slice repair verification source"))
+                repo_events = history(Path(contract_path).parent / repo, value)
+                require(repo_events and repo_events[0][2].get("status") == "initialized",
+                        "Slice repair requires initialized repository scope")
+                initial = repo_events[0][2]
+                finding_source = access.fresh(value, repo, path,
+                    sorted(set(touched) | set(initial.get("source_scope", []))), initial.get("excludes", []))
+                names_for_source = state.PathNames(finding_source["repo_path"], access.repo_read_excludes(value, repo))
+                source_files, final_files = names_for_source.files(finding_source["files"]), names_for_source.files(final["files"])
+                compared = set(final_files)
+                if previous.get("integration_path"):
+                    checkpoint = guarded_load(absolute_file(previous["integration_path"], value), value)
+                    authority = guarded_load(absolute_file(checkpoint.get("authorization_path"), value), value)
+                    if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+                        compared = set(source_files)
+                require(all(source_files.get(key, state.MISSING) == final_files.get(key, state.MISSING) for key in compared)
+                        and finding_source.get("head") == final.get("head"), "Slice repair verification source differs")
+                sealed.append(path)
             require(set(previous.get("deferred_finding_ids", [])) <= {f["id"] for f in result["skipped"]},
                     "Deferred findings must be recorded as skipped")
             for entry in result["applied"]:
@@ -234,28 +274,84 @@ def validate_transition_evidence(context, *, access):
                 require(entry.get("verification_kind") == original["verification_kind"], "Applied kind mismatch")
                 require(entry.get("evidence_paths"), "Applied finding needs evidence")
                 for p in entry["evidence_paths"]:
-                    sealed += finding_proof(value, repo, p, final, entry["id"], original["verification_kind"])
+                    sealed += finding_proof(value, repo, p, finding_source, entry["id"], original["verification_kind"])
             sealed.append(applied_path)
+        elif action == "gate-fix":
+            require(before in {"implemented", "edited-unverified", "accepted"} and value.get("autonomy") is not None
+                    and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
+                    "Slice gate fix requires an autonomous implemented slice")
+            require(before != "accepted" or request.get("integration_path"),
+                    "Accepted dependency gate fix requires its integration checkpoint")
+            require(request.get("capsule_handoff") is None, "Slice gate fix must resume its author")
+            sealed += access.slice_gate_repair_proof(contract_path, value, repo, slice_id, events[-1][1], previous,
+                                                     {**request, "at": data["at"]}, final)
         else:
             require(before in {"accepted", "reviewed"}, "Integration fix applies to a reviewed or accepted slice")
+            checkpoint_path = request.get("integration_path")
+            if checkpoint_path:
+                checkpoint = guarded_load(absolute_file(checkpoint_path, value), value)
+                authorization = guarded_load(absolute_file(checkpoint.get("authorization_path"), value), value)
+                if authorization.get("kind") == "autonomous-slice-repo-review-v1":
+                    sealed += access.slice_repo_repair_proof(contract_path, value, repo, slice_id, events[-1][1], previous,
+                                                              {**request, "at": data["at"]}, final)
+                elif authorization.get("kind") == "autonomous-slice-plan-gap-v1":
+                    sealed += access.slice_plan_gap_proof(contract_path, value, repo, slice_id, events[-1][1], previous,
+                                                         {**request, "at": data["at"]}, final)
         for key in ("accepted_files", "dependency_states", "review_fingerprint"):
             data.pop(key, None)
     delivery = None
     if status == "pre-review-passed":
+        if request.get("slice_pre_review_retry") is not None:
+            sealed += access.slice_pre_review_retry_proof(contract_path, value, repo, slice_id, events[-1][1],
+                request["slice_pre_review_retry"], request.get("pre_review_evidence_paths"),
+                request.get("integration_path") if request.get("action") == "dependency-recheck" else None)
+        else:
+            data.pop("slice_pre_review_retry", None)
         sealed += slice_matrix(value, repo, item, request.get("matrix_path", previous.get("matrix_path")), final)
         delivery, paths = deliverable_binding(value, repo, data.get("deliverable_manifest_path"), slice_item=item)
+        check_source = final
+        if value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+            path = str(run_local_evidence_path(request.get("pre_review_source_manifest"), Path(contract_path).parent,
+                                               value, "Slice pre-review source"))
+            initial_events = history(Path(contract_path).parent / repo, value)
+            require(initial_events and initial_events[0][2].get("status") == "initialized",
+                    "Slice checks require initialized repository scope")
+            initial = initial_events[0][2]
+            check_scope = sorted(set(touched) | set(initial.get("source_scope", [])))
+            check_source = access.fresh(value, repo, path, check_scope, initial.get("excludes", []))
+            source_files = names.files(check_source["files"])
+            final_files_for_check = names.files(final["files"])
+            compared = set(final_files_for_check)
+            integration_path = request.get("integration_path") or previous.get("integration_path")
+            if integration_path:
+                checkpoint = guarded_load(absolute_file(integration_path, value), value)
+                authority = guarded_load(absolute_file(checkpoint.get("authorization_path"), value), value)
+                if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+                    compared = names.keys(check_scope)
+            require(check_source.get("repo_path") == final.get("repo_path") and check_source.get("head") == final.get("head")
+                    and all(source_files.get(key, state.MISSING) == final_files_for_check.get(key, state.MISSING)
+                            for key in compared),
+                    "Slice check source does not contain the reviewed slice source")
+            data["pre_review_source_manifest"] = path
+            sealed.append(path)
         sealed += paths + check_set(value, repo, "pre_review_checks", request.get("pre_review_evidence_paths"),
-                                    final, delivery=delivery)
+                                    check_source, delivery=delivery)
     if status in {"needs-fix", "reviewed"} and continuation_limit is None and not deferring:
         data.pop("deferred_finding_ids", None)
         data.pop("review_deferral_paths", None)
         delivery, paths = deliverable_binding(value, repo, previous.get("deliverable_manifest_path"), slice_item=item)
-        sealed += paths + recheck_pre_review(value, repo, previous, final, delivery)
+        check_source = final
+        if previous.get("pre_review_source_manifest"):
+            initial = history(Path(contract_path).parent / repo, value)[0][2]
+            check_source = access.fresh(value, repo, previous["pre_review_source_manifest"],
+                sorted(set(touched) | set(initial.get("source_scope", []))), initial.get("excludes", []))
+        sealed += paths + recheck_pre_review(value, repo, previous, check_source, delivery)
         prior_paths = [e[2]["review_path"] for e in events
                        if e[2]["status"] in {"needs-fix", "reviewed"} and not e[2].get("is_continuation")
                        and not e[2].get("deferral_applied")]
         result, paths = review(value, repo, request.get("review_path"), final, touched, prior_paths,
-                               guarded_resolve(Path(contract_path).parent, value), previous.get("artifact_hashes", {}))
+                               guarded_resolve(Path(contract_path).parent, value), previous.get("artifact_hashes", {}),
+                               proof_source=check_source if previous.get("pre_review_source_manifest") else None)
         if delivery is not None:
             match_delivery_reference(result, delivery)
         contributions = {c["criterion_id"] for c in item["contributions"]}
@@ -268,6 +364,9 @@ def validate_transition_evidence(context, *, access):
         require(bool(result["findings"]) == (status == "needs-fix"), "Findings/status mismatch")
         data["latest_review_round"] = result["round"]
         data["review_fingerprint"] = final["fingerprint"]
+        data.pop("agent_review_phase_id", None)
+        if "agent_review_phase_id" in result:
+            data["agent_review_phase_id"] = result["agent_review_phase_id"]
         sealed += paths
     if status == "accepted" or (accepting and has_bound_pre_review(value, repo)):
         delivery, paths = deliverable_binding(value, repo, previous.get("deliverable_manifest_path"), slice_item=item)
@@ -343,6 +442,8 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     transition_inputs = access.transition_inputs
     validate_review_deferral = access.validate_review_deferral
     value = contract(contract_path)
+    if value.get("autonomy") is not None:
+        SLICE_REVIEW_FIX_BUDGET = value["autonomy"]["slice_review_fix_limit"]
     slicer.require_setup(state, Path(contract_path), value, read_policy(value))
     require_unreserved(value, contract_path, repo)
     root = Path(contract_path).parent
@@ -371,6 +472,27 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
         inherited_seals = event.get("artifact_hashes", {})
     request = guarded_load(absolute_file(request_path, value), value)
     require(isinstance(request, dict), "Slice request must be an object")
+    reserved = access.pending_slice_repo_recovery(contract_path, repo)
+    if reserved:
+        candidate_path = request.get("integration_path") or previous.get("integration_path")
+        require(isinstance(candidate_path, str), "A slice repo repair reserves this repository")
+        candidate = guarded_load(absolute_file(candidate_path, value), value)
+        require(candidate.get("slice_id") == slice_id and
+                candidate.get("authorization_path") == reserved["record"]["authorization_path"] and
+                candidate.get("authorization_sha256") == reserved["record"]["authorization_sha256"] and
+                slice_id in reserved["authorization"]["execution_order"],
+                "Slice transition differs from the reserved repo repair")
+    gap_reserved = access.pending_slice_plan_gap(contract_path, repo)
+    require(not (reserved and gap_reserved), "Competing slice repair reservations")
+    if gap_reserved:
+        candidate_path = request.get("integration_path") or previous.get("integration_path")
+        require(isinstance(candidate_path, str), "A slice plan-gap reserves this repository")
+        candidate = guarded_load(absolute_file(candidate_path, value), value)
+        require(candidate.get("slice_id") == slice_id
+                and candidate.get("authorization_path") == gap_reserved["record"]["authorization_path"]
+                and candidate.get("authorization_sha256") == gap_reserved["record"]["authorization_sha256"]
+                and slice_id in gap_reserved["authorization"]["execution_order"],
+                "Slice transition differs from the reserved plan-gap repair")
     inputs = transition_inputs.validate_slice_transition_input(
         value, repo, item, previous, request, require=require,
         has_bound_pre_review=has_bound_pre_review, stale_binding=stale_binding)
@@ -412,7 +534,9 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     if status in {"blocked", "capped"}:
         require(events, "Nothing to block yet")
         state.text(request.get("reason"), "blocker reason")
-    elif continuation_limit is None and not dependency_recheck and not accepting and not binding_recheck and not deferring:
+    elif (continuation_limit is None and not dependency_recheck and not accepting and not binding_recheck and not deferring
+          and not (before in {"implemented", "edited-unverified", "accepted"} and status == "edited-unverified"
+                   and request.get("action") == "gate-fix")):
         require(status in SLICE_TRANSITIONS.get(before, set()), f"Illegal slice transition: {before} -> {status}")
     require(before not in {"blocked", "capped"} or continuation_limit is not None or accepting,
             "Exhausted slice needs explicit human continuation")
@@ -470,7 +594,15 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
             startup=base, slice_id=slice_id)
         missing = {path for path in changed_paths if owners[path] == slice_id} - names.keys(touched)
         require(not missing, "Slice omits predecessor changes: " + ", ".join(sorted(missing)))
-    final = fresh(value, repo, request.get("source_manifest"), touched)
+    capture_scope = set(touched)
+    candidate_checkpoint = request.get("integration_path") or previous.get("integration_path")
+    if candidate_checkpoint:
+        candidate = guarded_load(absolute_file(candidate_checkpoint, value), value)
+        authority = guarded_load(absolute_file(candidate.get("authorization_path"), value), value)
+        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+            start_source = manifest(value, repo, candidate.get("start_manifest"))
+            capture_scope.update(start_source["files"])
+    final = fresh(value, repo, request.get("source_manifest"), sorted(capture_scope))
     if deferring:
         require(touched == previous["touched"] and base_path == previous["base_manifest"],
                 "Deferral cannot change slice scope or base")
@@ -528,6 +660,9 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
             "schedule_sha256": plan["schedule_sha256"], "base_manifest": base_path, "touched": touched,
             "batch_barrier_path": barrier_path,
             "source_fingerprint": final["fingerprint"]}
+    if value.get("autonomy") is not None:
+        require(state.timestamp(value["autonomy"]["approved_at"]) <= state.timestamp(data["at"]),
+                "Autonomy authorization postdates lifecycle work")
     data.pop("deferral_applied", None)
     data.pop("review_deferral_path", None)
     if deferring:
@@ -541,8 +676,12 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     for key in ("review_fix_count", "latest_review_round"):
         data[key] = previous.get(key, 0)
     if not events and continuity:
-        data["review_fix_limit"] = continuity["effective_limit"] - continuity["used_passes"]
+        total_limit = (SLICE_REVIEW_FIX_BUDGET if value.get("autonomy") is not None
+                       else continuity["effective_limit"])
+        data["review_fix_limit"] = max(0, total_limit - continuity["used_passes"])
         data["historical_used_passes"] = continuity["used_passes"]
+    elif not events and value.get("autonomy") is not None:
+        data["review_fix_limit"] = SLICE_REVIEW_FIX_BUDGET
     data["is_continuation"] = continuation_limit is not None
     if continuation_limit is not None:
         data["review_fix_limit"] = continuation_limit
@@ -592,6 +731,12 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
         confirmed = latest["initial"] | latest["confirmed"]
         require(names.keys(touched) == names.keys(confirmed) and names.keys(observed) <= names.keys(confirmed),
                 "Slice touched scope changed during transition")
-        fresh(value, repo, request.get("source_manifest"), touched)
+        fresh(value, repo, request.get("source_manifest"), sorted(capture_scope))
+    if status in {"pre-review-passed", "needs-fix", "reviewed", "accepted"} and data.get("pre_review_source_manifest"):
+        repo_events = history(Path(contract_path).parent / repo, value)
+        require(repo_events and repo_events[0][2].get("status") == "initialized", "Missing initialized repository scope")
+        initial = repo_events[0][2]
+        fresh(value, repo, data["pre_review_source_manifest"],
+              sorted(set(touched) | set(initial.get("source_scope", []))), initial.get("excludes", []))
     state.write_once(output, data, pinned=True)
     return data

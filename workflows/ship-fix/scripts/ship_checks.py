@@ -333,7 +333,12 @@ def run(spec, expected_digest):
             status = "passed" if passed else "failed"
             artifacts = [str(output / name) for name in ("stdout.json", "stderr.json", "execution-spec.json",
                                                         "execution-result.json")] + inputs
-            references = workflow.execution_references(artifacts, input_bindings, delivery)
+            local_paths = [path for path in check.get("input_paths", []) if path not in check.get("external_input_stores", {})]
+            local_reference = None
+            if local_paths and value.get("telemetry_policy", {}).get("local_input_binding_required"):
+                registry = output / "inputs/manifest.json"
+                local_reference = {"path": str(registry), "sha256": workflow.guarded_sha(registry, value)}
+            references = workflow.execution_references(artifacts, input_bindings, delivery, local_reference)
             evidence = {
                 "criterion_id": spec["check_id"], "claims": [{"id": spec["check_id"], "assertion": spec["verification"]}],
                 "kind": "empirical", "producer": "orchestrator", "status": status,

@@ -19,6 +19,40 @@ state = fixtures.state
 
 
 class SliceScheduleTests(SliceLifecycleFixture, unittest.TestCase):
+    def test_slice_scope_does_not_walk_git_metadata(self):
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, capture_output=True)
+        git_info = os.stat(self.repo / ".git")
+        original = os.scandir
+        def guarded(path):
+            if isinstance(path, int) and os.path.samestat(os.fstat(path), git_info):
+                self.fail("Slice scope walker entered Git metadata")
+            return original(path)
+        with patch.object(os, "scandir", side_effect=guarded):
+            paths = workflow.slice_capture_paths(self.c, "api", ["**"])
+        self.assertIn("a.txt", paths)
+        self.assertFalse(any(path.startswith(".git/") for path in paths))
+
+    def test_slice_scope_skips_run_histories_but_observes_reserved_symlinks(self):
+        root = self.root / "nested-project"
+        run = root / "plans/.fix-runs/run-1"
+        (run / "telemetry").mkdir(parents=True)
+        (run / "telemetry/state.json").write_text("mutable history")
+        (root / "source.py").write_text("source")
+        (root / "plans/.ship-runs").symlink_to(root / "unrelated", target_is_directory=True)
+        value = {"repo_paths": {"api": str(root)}, "read_excludes": {}, "_contract_path": str(run / "contract.json")}
+        paths = workflow.slice_capture_paths(value, "api", ["**"])
+        self.assertIn("source.py", paths)
+        self.assertIn("plans/.ship-runs", paths)
+        self.assertEqual(["plans/.ship-runs"], workflow.slice_capture_paths(value, "api", ["plans/.ship-runs"]))
+        self.assertFalse(any(path.startswith("plans/.fix-runs/") for path in paths))
+        with self.assertRaisesRegex(ValueError, "reserved workflow history"):
+            workflow.slice_capture_paths(value, "api", ["plans/.fix-runs/run-1/**"])
+        legacy = root / "custom-run"
+        legacy.mkdir()
+        (legacy / "history.json").write_text("mutable history")
+        value["_contract_path"] = str(legacy / "contract.json")
+        self.assertNotIn("custom-run/history.json", workflow.slice_capture_paths(value, "api", ["**"]))
+
     def test_non_git_slice_enumeration_respects_exclusions(self):
         private = self.repo / "private"
         private.mkdir()

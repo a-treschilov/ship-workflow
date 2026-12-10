@@ -1,10 +1,16 @@
 # Host capability adapters
 
-The shared `ship` and `fix` skills define the workflow. This page maps abstract operations to the
-interactive coding agent that is running them. The lifecycle, evidence requirements, budgets and artifact
-formats are identical on every host.
+The shared `ship` and `fix` skills start the autonomous controller for new work. This page maps host
+capabilities for controller dispatch and for continuing supported historical interactive runs. The lifecycle,
+evidence requirements, budgets and artifact formats are identical on every host.
 
 ## Common operations
+
+The autonomous controller dispatches through the configured noninteractive host executable and applies the
+contract's recorded limits. Its entry point does not require the interactive session capability check or ask for
+routine decisions. The following mappings apply when continuing a historical interactive lifecycle or handling
+an explicitly requested operation that is not supported by the controller; they do not authorize bypassing
+evidence or inventing a user decision.
 
 Map these operations to the host's own capabilities:
 
@@ -21,11 +27,36 @@ Map these operations to the host's own capabilities:
 | Recover missing legacy source captures | Use the protocol's signed host observations and independent allowed-signers file. The recorder must cover the original dispatch, actual writer, file versions, result and continuation. Do not infer missing observations from the final diff. |
 | Recover already accepted slice repairs | Follow the protocol procedure with `ship_state.py slice-gate` and `ship_state.py transition`. At exhaustion, collect explicit approval for a recovery-bound grant or stop at the current repo state. Continue with independent pre-review checks and fresh repo review. |
 | Continue a partial repo review fix | Use `review-fix-next` with the interrupted and retry phase IDs, save its recovery object, and bind it to the retry phase-start. For a failed reserved retry use `--failed-retry-phase-id` and a fresh retry ID. Follow the protocol's partial repo recovery procedure, preserve the observed author and capsule handoff, and obtain new phase-bound finding evidence. |
-| Dispatch an agent | Select the matching role (`implementer`, `reviewer`, `plan-checker`, `slicer`); pass the full task handoff and record the actual agent ID and tool/session correlation IDs. Start every fresh subagent with only its explicitly passed package and no inherited parent-session history. Use the role's plan, contract or draft path, protocol and run paths, and required capsule/findings/manifests. If the host cannot spawn with fresh context, record the phase blocked or handed off under the general adapter rule. |
-| Propose slices before contract publication | Use `slicer-proposal` for both boundaries in the protocol's “Slice schedule” procedure. After a successful start, spawn a fresh read-only `slicer` with CONTRACT_DRAFT_PATH, the exact approved PLAN_PATH snapshot, repo identity, run/protocol paths and read exclusions. Collect its attributable final result and close the attempt with the real agent and correlation IDs. If dispatch or collection fails, record the observed status and end reason. Show the successfully recorded result to the user, collect explicit approval of the exact schedule or a decision to proceed unsliced, then use `seal-slicer-contract` followed by `validate-run`. |
+| Dispatch an agent | Select the matching role (`implementer`, `reviewer`, `plan-checker`, `slicer`); pass the full task handoff and record the actual agent ID and tool/session correlation IDs. Start every fresh subagent with only its explicitly passed package and no inherited parent-session history. Use the role's plan, contract or draft path, protocol and run paths, and required capsule/findings/manifests. Before a run exists, the plan-checker proposal mode instead receives the caller-owned input context and cannot certify a contract. If the host cannot spawn with fresh context, record the phase blocked or handed off under the general adapter rule. |
+| Propose slices before contract publication | Use `slicer-proposal` for both boundaries in the protocol's “Slice schedule” procedure. After a successful start, spawn a fresh read-only `slicer` with CONTRACT_DRAFT_PATH, the exact approved PLAN_PATH snapshot, repo identity, run/protocol paths and read exclusions. Collect its attributable final result and close the attempt with the real agent and correlation IDs. If dispatch or collection fails, record the observed status and end reason. Select the schedule under the contract's autonomy authorization, or collect the user's explicit decision, then use `seal-slicer-contract` followed by `validate-run`. |
+| Autonomous slicer bootstrap | When the proposal requests slicing, the detached bootstrap journals a read-only slicer before run publication, verifies its role and input under repository locks, validates a sequential schedule and binds the observed proposal and authorization into the contract. Re-entry reuses recorded operations and eligible technical retries; it does not fabricate a user decision or relax later evidence. |
+| Recover an unexpected controller or bootstrap error | Re-enter the recorded step within its bounded technical retry budget, retaining the original state, input, authorization and diagnostic chain. The detached supervisor automatically rejoins after an unexpected controller exit; inspect its status and do not start a competing controller while its lock is held. Rejoin any live operation; do not classify an explicitly reported blocker as a technical failure. The active host agent diagnoses stopped runs under the protocol and may resume after an authorized correction; ordinary checks remain required. |
+| Continue an unsliced Git author | Rejoin the recorded attempt and verify its sealed worktree observation and baseline. Preserve Git-invisible protected work before dispatch, and reconcile only changes attributed to that attempt. Bind repair source at both phase boundaries, recheck the retry chain under the original budgets and require the ordinary independent review and assessment. |
+| Recover a supported repo review across accepted slices | Retain the reserved repo pass and original authorization, resume each identified original slice author, and rejoin its recorded operation. Require source-bound finding evidence, fresh checks and independent slice reviews; recheck dependent slices and record the ordinary repo recovery before the whole-repo review. For eligible Git or non-Git unregistered edits from a failed or completed attempt, bind the scope report and initial source proof to the original attempt and ask the same author to inspect and adopt only recognized files. Count a completed handoff requiring reconciliation against the scope retry budget. If a fresh slice review requires another fix, resume its author and use the verification-only follow-up task to refresh that owner's repo evidence. For multiple authors, the last author separately verifies all original findings on the combined source and repeats that verification after its own later slice repair. |
 | Continue an agent | Resume or steer the original author when the workflow requests it. A delivery acknowledgement is not completion. Record an actual result before recording phase-end. |
 | Wait for an agent result | Use a blocking dispatch when it returns the identified result. Otherwise use a host notification when it guarantees resumption and identifies the sender; otherwise use a blocking wait with the longest timeout allowed by the current session. Pass all active targets when supported. After a timeout leave the phase open and repeat the blocking wait without a separate status check. Interrupt an agent or set end_reason only on actual grounds. A delivery acknowledgement is not completion; retain results for other agents and wait for the concrete phase result. |
+| Bind an observed agent operation | When an operation was recorded under the run's `operations/` directory, pass its task path to the phase-end helper with `--agent-operation-path`. The helper validates the actual identified response and seals its supporting records. |
+| Collect a runtime-driven read-only review | Supply `RESULT_MODE=return` and the current source manifest in the reviewer task. Materialize its returned review and static observations through the runtime before the ordinary review transition. |
 | Ask the user | Use the host's interactive user-input mechanism when a workflow requires a decision or explicit approval. Never infer approval from silence. |
+
+For a fresh autonomous CLI reviewer dispatch, the internal scheduler checks managed role adapters for the chosen
+host. On adapter drift it runs `agent_models.py sync` for that host, checks again, and launches a fresh CLI
+session; model assignments remain in the project configuration. Invalid configuration, excluded files,
+symlinked targets or failed synchronization stop the dispatch with the observed error. Existing interactive
+host sessions still follow the reload requirement below.
+For a journaled implementer, the noninteractive host receives only the phase's assigned repository as an
+additional writable directory. Autonomous whole-repository implementation binds the current ready state and
+rechecks that source after acquiring the repository lock before starting the process.
+The supported initial author returns a JSON handoff with `status`, `matrix` and capsule draft paths; the
+controller runs scope checking, seals a named capsule using the observed session identity, and records the
+operation-bound implementation transition. A blocked or incomplete author is preserved for recovery rather
+than silently restarted.
+The supported whole-repository review repair returns `status`, `applied` and capsule draft paths, plus an
+optional matrix path. The controller checks the review-fix budget first and binds the actual host session,
+the recorded finding evidence and the capsule to the repair transition.
+For supported shared criteria, the independent checker receives the bound producer observations and effective
+read exclusions. Its journaled operation holds shared locks for all participating repositories, rechecks them
+before dispatch, and records the source bindings at both phase boundaries.
 
 A new main (orchestrator) session is opened by the user; the workflow cannot start one with a tool. If the
 host has no rotation mechanism, the run continues in the current session — this is a limitation, not a

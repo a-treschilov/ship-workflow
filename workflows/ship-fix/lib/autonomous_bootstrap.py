@@ -1,0 +1,450 @@
+"""Detach and reconcile the proposal-to-controller bootstrap."""
+
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+
+def load(name, path=None):
+    spec = importlib.util.spec_from_file_location("ship_bootstrap_" + name, path or Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+planner = load("autonomous_planner")
+preintent_retry = load("bootstrap_preintent_retry")
+state, journal = planner.state, planner.journal
+
+
+@lru_cache(maxsize=1)
+def supervisor_module(loader):
+    """Reuse code within this process; every status call still reads live state."""
+    return loader("autonomous_supervisor")
+
+
+def controller_result(project, workflow, recorded, policies):
+    """Refresh a bootstrap result from its actual controller, without restarting it."""
+    contract = Path(recorded.get("contract_path", ""))
+    if (not contract.is_absolute() or ".." in contract.parts or contract.name != "contract.json"
+            or contract.parent.parent != project / "plans" / ("." + workflow + "-runs")):
+        raise ValueError("Bootstrap returned an invalid controller contract")
+    operations = contract.parent / "operations"
+    names = ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock",
+             "supervisor-guard-binding.json", "supervisor-stop.json", "supervisor-status.json",
+             "supervisor-config.json", "supervisor-stderr", "scheduler-start.json")
+    for path in (contract, operations, *(operations / name for name in names)):
+        state.guard_excluded_paths(path, policies, pinned=bool(policies))
+    supervisor = supervisor_module(load)
+    current = supervisor.status(contract)
+    if current.get("status") == "completed":
+        value = supervisor.workflow.contract(str(contract))
+        current = supervisor.schedule.completion_status(contract, value)
+    result = {**current, "contract_path": str(contract)}
+    if "preparation_status" in recorded:
+        result["preparation_status"] = recorded["preparation_status"]
+    return result
+
+
+def status(project_root, bootstrap_dir, repositories, read_policy):
+    """Observe an existing bootstrap without rereading or creating its source input."""
+    project, directory = Path(project_root), Path(bootstrap_dir)
+    if (not project.is_absolute() or not directory.is_absolute() or ".." in project.parts or ".." in directory.parts
+            or directory.parent != project / "plans/.bootstrap-operations"
+            or not re.fullmatch(r"[0-9a-f]{64}", directory.name)):
+        raise ValueError("Invalid bootstrap directory")
+    if (not isinstance(repositories, list) or not repositories or not isinstance(read_policy, dict)
+            or set(read_policy) != {"read_excludes", "inherited_read_policy"}):
+        raise ValueError("Explicit repositories and read policy are required")
+    roots = {}
+    for item in repositories:
+        if not isinstance(item, dict) or set(item) != {"id", "path"} or not isinstance(item.get("path"), str):
+            raise ValueError("Invalid repository mapping")
+        name, root = state.relative_path(item["id"]), Path(item["path"])
+        if name in roots or not root.is_absolute() or ".." in root.parts:
+            raise ValueError("Invalid repository mapping")
+        roots[name] = str(root)
+    policy_input = {"repo_paths": roots, "read_excludes": read_policy["read_excludes"]}
+    if read_policy["inherited_read_policy"] is not None:
+        policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
+    policies = state.read_policy_input(policy_input)
+    state.guard_excluded_paths(directory, policies, scope=True, pinned=bool(policies))
+    state.guard_excluded_paths(project, policies, pinned=bool(policies))
+    state.guard_excluded_paths(Path("/tmp"), policies, pinned=bool(policies))
+    state.guard_excluded_paths(Path(__file__).resolve(), policies, pinned=bool(policies))
+    config, _ = journal.read(directory / "bootstrap-config.json")
+    if (not isinstance(config, dict) or config.get("schema_version") != 1 or config.get("project") != str(project)
+            or config.get("workflow") not in {"ship", "fix"} or config.get("read_policy") != read_policy
+            or not isinstance(config.get("repositories"), list)):
+        raise ValueError("Bootstrap configuration differs from the caller's policy")
+    def normalized(items):
+        result = {}
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"id", "path"} or not isinstance(item.get("path"), str):
+                raise ValueError("Invalid bootstrap repository mapping")
+            name, path = state.relative_path(item["id"]), Path(item["path"])
+            if name in result or not path.is_absolute() or ".." in path.parts:
+                raise ValueError("Invalid bootstrap repository mapping")
+            path = state.guard_excluded_paths(path, policies, pinned=bool(policies))
+            result[name] = str(path if policies else path.resolve())
+        return result
+    if normalized(config["repositories"]) != normalized(repositories):
+        raise ValueError("Bootstrap repository mapping differs from the caller's mapping")
+    payload = json.dumps(config, sort_keys=True, ensure_ascii=True)
+    locks = journal.repository_locks.paths([str(project)], write=False)
+    for lock in locks:
+        state.guard_excluded_paths(Path(lock["path"]), policies, pinned=bool(policies))
+    deadline = config.get("bootstrap_deadline_at")
+    deadline_time = journal.parse_deadline(deadline)
+    for number in range(1, 5):
+        identifier = "bootstrap-" + str(number)
+        marker, diagnostic, _, _ = preintent_retry.paths(directory, identifier)
+        state.guard_excluded_paths(marker, policies, pinned=bool(policies))
+        state.guard_excluded_paths(diagnostic, policies, pinned=bool(policies))
+        if state.guarded_exists(marker, policies):
+            try:
+                preintent_retry.validate(directory, identifier, None, project, payload, locks, deadline,
+                                          policies=policies, state=state, journal=journal)
+            except BlockingIOError:
+                return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+            continue
+        observed = journal.inspect(directory, identifier)
+        if observed["status"] == "absent":
+            if deadline_time is not None and datetime.now(timezone.utc) >= deadline_time:
+                return {"status": "blocked", "bootstrap_dir": str(directory),
+                        "reason": "Autonomous bootstrap deadline reached"}
+            if state.guarded_exists(diagnostic, policies):
+                with journal.open_regular(diagnostic) as handle:
+                    error = handle.read().decode("utf-8", errors="replace")
+                if error:
+                    return {"status": "interrupted", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Bootstrap worker stopped before recording an operation; resume to reconcile",
+                            "diagnostic_path": str(diagnostic)}
+            return {"status": "interrupted", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+        if observed["status"] == "running":
+            return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+        intent = observed.get("intent")
+        argv = intent.get("argv") if isinstance(intent, dict) else None
+        if (not isinstance(argv, list) or len(argv) != 5 or not isinstance(argv[0], str)
+                or not Path(argv[0]).is_absolute() or argv[1:] != ["-I", "-B", str(Path(__file__).resolve()), "--worker"]):
+            raise ValueError("Invalid bootstrap operation command")
+        journal.require_same_request(intent, argv, project, payload, locks, None, deadline)
+        if observed["status"] == "uncertain":
+            if observed.get("process", {}).get("status") == "exited":
+                continue
+            return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                    "observation": observed}
+        if observed["result"].get("exit_code") != 0:
+            continue
+        with journal.open_regular(directory / (identifier + "-stdout")) as handle:
+            raw = handle.read()
+        if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
+            raise ValueError("Bootstrap result changed after observation")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+            raise ValueError("Invalid bootstrap result")
+        if result.get("contract_path") is not None:
+            result = controller_result(project, config["workflow"], result, policies)
+        return {**result, "bootstrap_dir": str(directory)}
+    return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Bootstrap technical retry limit reached"}
+
+
+def bootstrap_directory(project, context, policies):
+    """Find the original bootstrap by request identity, including earlier digest layouts."""
+    group = project / "plans" / ".bootstrap-operations"
+    state.guard_excluded_paths(group, policies, scope=True, pinned=bool(policies))
+    repository_key = sorted((item["id"], item["path"]) for item in context["repositories"])
+
+    def normalized(path):
+        value = Path(path)
+        if not value.is_absolute() or ".." in value.parts:
+            raise ValueError("Invalid existing bootstrap repository path")
+        value = state.guard_excluded_paths(value, policies, pinned=bool(policies))
+        return str(value if policies else value.resolve())
+
+    def normalized_plan(path):
+        if path is None:
+            return None
+        if not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("Invalid existing bootstrap plan path")
+        value = state.guard_excluded_paths(Path(path), policies, pinned=bool(policies))
+        return str(value if policies else value.parent.resolve() / value.name)
+    identity = state.digest({"project": str(project), "workflow": context["workflow"],
+                             "request": context["original_request"], "plan_path": context["source_path"],
+                             "repositories": repository_key})
+    target = group / identity
+    matches = []
+    with state.open_directory(group, create=True) as parent:
+        for name in sorted(os.listdir(parent)):
+            if not re.fullmatch(r"[0-9a-f]{64}", name):
+                continue
+            directory = group / name
+            state.guard_excluded_paths(directory, policies, scope=True, pinned=bool(policies))
+            config_path = directory / "bootstrap-config.json"
+            if not state.guarded_exists(config_path, policies):
+                continue
+            config, _ = journal.read(config_path)
+            if not isinstance(config, dict):
+                raise ValueError("Invalid existing bootstrap configuration")
+            repo = config.get("repositories")
+            if not isinstance(repo, list) or not all(isinstance(item, dict) and set(item) == {"id", "path"}
+                                                     and isinstance(item["id"], str) and isinstance(item["path"], str)
+                                                     for item in repo):
+                raise ValueError("Invalid existing bootstrap repository mapping")
+            if (config.get("project") == str(project) and config.get("workflow") == context["workflow"]
+                    and config.get("request") == context["original_request"]
+                    and normalized_plan(config.get("plan_path")) == context["source_path"]
+                    and sorted((item["id"], normalized(item["path"])) for item in repo) == repository_key):
+                matches.append(directory)
+    if len(matches) > 1:
+        raise ValueError("Multiple existing bootstraps require reconciliation")
+    return matches[0] if matches else target
+
+
+def advance(project_root, workflow, run_dir, request, authorization, approved_at, repositories, read_policy,
+            host, executable, *, plan_path=None):
+    """Start or observe the single bootstrap for these caller-owned inputs."""
+    project, run = Path(project_root), Path(run_dir)
+    if (not project.is_absolute() or not run.is_absolute() or ".." in project.parts or ".." in run.parts
+            or workflow not in {"ship", "fix"} or run.parent != project / "plans" / ("." + workflow + "-runs")):
+        raise ValueError("Invalid autonomous bootstrap run directory")
+    state.relative_path(run.name)
+    if (not isinstance(request, str) or not request.strip() or not isinstance(authorization, str)
+            or not authorization.strip() or not isinstance(approved_at, str)):
+        raise ValueError("Explicit autonomy authorization and original request are required")
+    approved = datetime.fromisoformat(approved_at.replace("Z", "+00:00"))
+    if approved.tzinfo is None or approved.utcoffset() is None or approved > datetime.now(timezone.utc):
+        raise ValueError("Autonomy authorization time must be known and not in the future")
+    if (host not in {"codex", "claude"} or not isinstance(executable, str)
+            or not Path(executable).is_absolute() or ".." in Path(executable).parts):
+        raise ValueError("An identified host and absolute executable are required")
+    try:
+        context = planner.context_module.build(project, workflow, request, repositories, read_policy, plan_path=plan_path)
+    except FileNotFoundError:
+        if workflow != "ship" or not isinstance(plan_path, str):
+            raise
+        policy_input = {"repo_paths": {item["id"]: item["path"] for item in repositories},
+                        "read_excludes": read_policy["read_excludes"]}
+        if read_policy["inherited_read_policy"] is not None:
+            policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
+        policies = state.read_policy_input(policy_input)
+        source = state.guard_excluded_paths(Path(plan_path), policies, pinned=bool(policies))
+        if not policies:
+            source = source.parent.resolve() / source.name
+        resolved_repos = []
+        for item in repositories:
+            path = state.guard_excluded_paths(Path(item["path"]), policies, pinned=bool(policies))
+            resolved_repos.append({"id": item["id"], "path": str(path if policies else path.resolve())})
+        identity = {"workflow": "ship", "original_request": request, "source_path": str(source),
+                    "repositories": resolved_repos}
+        original_dir = bootstrap_directory(project, identity, policies)
+        config_path = state.guard_excluded_paths(original_dir / "bootstrap-config.json", policies, pinned=bool(policies))
+        if not state.guarded_exists(config_path, policies):
+            raise ValueError("Missing plan has no matching archived bootstrap")
+        existing, _ = journal.read(config_path)
+        prior_run = Path(existing.get("run_dir", "")) if isinstance(existing, dict) else Path()
+        if (not prior_run.is_absolute() or prior_run.parent != project / "plans/.ship-runs"
+                or ".." in prior_run.parts):
+            raise ValueError("Archived bootstrap has an invalid run directory")
+        state.relative_path(prior_run.name)
+        contract = state.guard_excluded_paths(prior_run / "contract.json", policies, pinned=bool(policies))
+        archived = planner.context_module.prepare.existing.workflow.contract(str(contract), inherited_policy=policies)
+        if (archived.get("_archive", {}).get("status") not in {"archived", "recovery-required"}
+                or archived.get("plan_path") != str(source)):
+            raise ValueError("Missing plan does not match the verified archived run")
+        snapshot = state.guard_excluded_paths(Path(archived["approved_snapshot"]), policies, pinned=bool(policies))
+        data = state.capture_bytes(snapshot)
+        if hashlib.sha256(data).hexdigest() != archived.get("plan_sha256"):
+            raise ValueError("Archived approved plan snapshot changed")
+        context = planner.context_module.build(project, workflow, request, repositories, read_policy,
+                                               plan_path=plan_path, archived_source=data)
+    roots = {item["id"]: item["path"] for item in context["repositories"]}
+    policy_input = {"repo_paths": roots, "read_excludes": read_policy["read_excludes"]}
+    if read_policy["inherited_read_policy"] is not None:
+        policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
+    policies = state.read_policy_input(policy_input)
+    state.guard_excluded_paths(run, policies, pinned=bool(policies))
+    state.guard_excluded_paths(Path(__file__).resolve(), policies, pinned=bool(policies))
+    state.guard_excluded_paths(Path(sys.executable), policies, pinned=bool(policies))
+    state.guard_excluded_paths(Path("/tmp"), policies, pinned=bool(policies))
+    directory = bootstrap_directory(project, context, policies)
+    state.guard_excluded_paths(directory, policies, scope=True, pinned=bool(policies))
+    with state.open_directory(directory, create=True):
+        pass
+    started = datetime.now(timezone.utc)
+    config = {"schema_version": 1, "project": str(project), "workflow": workflow, "run_dir": str(run),
+              "request": request, "authorization": authorization, "approved_at": approved_at,
+              "repositories": repositories, "read_policy": read_policy, "plan_path": plan_path,
+              "context_sha256": state.digest(context), "host": host, "executable": executable,
+              "bootstrap_started_at": started.isoformat(), "bootstrap_deadline_at": (started + timedelta(days=1)).isoformat()}
+    config_path = directory / "bootstrap-config.json"
+    try:
+        journal.publish(config_path, config)
+    except FileExistsError:
+        existing, _ = journal.read(config_path)
+        if (not isinstance(existing, dict) or existing.get("schema_version") != 1
+                or existing.get("project") != str(project) or existing.get("context_sha256") != state.digest(context)
+                or existing.get("workflow") != workflow or existing.get("request") != request
+                or existing.get("read_policy") != read_policy or existing.get("host") not in {"codex", "claude"}
+                or not isinstance(existing.get("executable"), str) or not Path(existing["executable"]).is_absolute()
+                or not isinstance(existing.get("run_dir"), str)
+                or Path(existing["run_dir"]).parent != project / "plans" / ("." + workflow + "-runs")
+                or not isinstance(existing.get("authorization"), str) or not existing["authorization"].strip()
+                or not isinstance(existing.get("approved_at"), str)):
+            raise ValueError("Existing bootstrap differs from the original input")
+        prior = datetime.fromisoformat(existing["approved_at"].replace("Z", "+00:00"))
+        if prior.tzinfo is None or prior.utcoffset() is None or prior > datetime.now(timezone.utc):
+            raise ValueError("Existing bootstrap authorization time is invalid")
+        config = existing
+    started_text, deadline = config.get("bootstrap_started_at"), config.get("bootstrap_deadline_at")
+    if started_text is not None or deadline is not None:
+        if not isinstance(started_text, str) or not isinstance(deadline, str):
+            raise ValueError("Invalid bootstrap deadline binding")
+        start_time = datetime.fromisoformat(started_text.replace("Z", "+00:00"))
+        end_time = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+        if (start_time.tzinfo is None or start_time.utcoffset() is None or end_time.tzinfo is None
+                or end_time.utcoffset() is None or start_time > datetime.now(timezone.utc)
+                or end_time != start_time + timedelta(days=1)):
+            raise ValueError("Invalid bootstrap deadline binding")
+    payload = json.dumps(config, sort_keys=True, ensure_ascii=True)
+    argv = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker"]
+    locks = journal.repository_locks.paths([str(project)], write=False)
+    for lock in locks:
+        state.guard_excluded_paths(Path(lock["path"]), policies, pinned=bool(policies))
+    for attempt in range(1, 5):
+        identifier = "bootstrap-" + str(attempt)
+        marker, diagnostic, _, _ = preintent_retry.paths(directory, identifier)
+        state.guard_excluded_paths(marker, policies, pinned=bool(policies))
+        state.guard_excluded_paths(diagnostic, policies, pinned=bool(policies))
+        if state.guarded_exists(marker, policies):
+            try:
+                preintent_retry.validate(directory, identifier, None, project, payload, locks, deadline,
+                                          policies=policies, state=state, journal=journal)
+            except BlockingIOError:
+                return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+            continue
+        observed = journal.inspect(directory, identifier)
+        if observed["status"] == "running":
+            _, _, launch, _ = preintent_retry.paths(directory, identifier)
+            state.guard_excluded_paths(launch, policies, pinned=bool(policies))
+            if state.guarded_exists(launch, policies):
+                preintent_retry.validate_launch(directory, identifier, None, project, payload, locks, deadline,
+                                                policies=policies, state=state, journal=journal)
+        elif observed["status"] in {"uncertain", "finished"}:
+            journal.require_same_request(observed["intent"], argv, project, payload, locks, None, deadline)
+        if observed["status"] == "absent":
+            if deadline is not None and datetime.now(timezone.utc) >= end_time:
+                return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Autonomous bootstrap deadline reached"}
+            if state.guarded_exists(diagnostic, policies):
+                with journal.open_regular(diagnostic) as handle:
+                    error = handle.read().decode("utf-8", errors="replace")
+                if error:
+                    try:
+                        retired = preintent_retry.record(directory, identifier, None, project, payload, locks, deadline,
+                                                        policies=policies, state=state, journal=journal)
+                    except FileNotFoundError:
+                        return {"status": "blocked", "bootstrap_dir": str(directory),
+                                "reason": "Bootstrap launch evidence is missing", "diagnostic_path": str(diagnostic)}
+                    if retired:
+                        continue
+                    return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+            try:
+                worker = journal.start_worker(directory, identifier, argv, str(project), payload, locks=locks, deadline=deadline)
+            except ValueError:
+                if state.guarded_exists(marker, policies):
+                    return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+                raise
+            if worker is not None:
+                threading.Thread(target=worker.wait, daemon=True).start()
+            observed = journal.inspect(directory, identifier)
+        if observed["status"] in {"absent", "running"}:
+            return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+        if observed["status"] == "uncertain":
+            if observed.get("process", {}).get("status") == "exited":
+                continue
+            return {"status": "uncertain", "bootstrap_dir": str(directory), "observation": observed}
+        if observed["result"].get("exit_code") != 0:
+            continue
+        with journal.open_regular(directory / (identifier + "-stdout")) as handle:
+            raw = handle.read()
+        if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
+            raise ValueError("Bootstrap result changed after observation")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+            raise ValueError("Invalid bootstrap result")
+        if result.get("contract_path") is not None:
+            result = controller_result(project, workflow, result, policies)
+        return {**result, "bootstrap_dir": str(directory)}
+    return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Bootstrap technical retry limit reached"}
+
+
+def worker(config):
+    """Reconcile planning until the normal detached controller has started."""
+    script = Path(__file__).resolve().parent.parent / "scripts" / "ship_run.py"
+    runner = load("runner", script)
+    argv = ["auto-step", "--workflow", config["workflow"], "--run-dir", config["run_dir"],
+            "--request", config["request"], "--authorization", config["authorization"],
+            "--approved-at", config["approved_at"], "--repositories", json.dumps(config["repositories"]),
+            "--read-policy", json.dumps(config["read_policy"]), "--host", config["host"],
+            "--executable", config["executable"]]
+    if config["plan_path"] is not None:
+        argv += ["--plan-path", config["plan_path"]]
+    if config.get("bootstrap_deadline_at") is not None:
+        argv += ["--proposal-deadline", config["bootstrap_deadline_at"]]
+    revision = 0
+    feedback = None
+    technical_used = 0
+    while True:
+        try:
+            deadline = journal.parse_deadline(config.get("bootstrap_deadline_at"))
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                return {"status": "blocked", "stage": "bootstrap", "reason": "Autonomous bootstrap deadline reached"}
+            current = planner.context_module.build(config["project"], config["workflow"], config["request"],
+                config["repositories"], config["read_policy"], plan_path=config["plan_path"])
+            if state.digest(current) != config["context_sha256"]:
+                raise ValueError("Approved bootstrap input changed after the original request")
+            attempt = [*argv, "--proposal-revision", str(revision),
+                       "--proposal-retry-limit", str(3 - technical_used)]
+            if feedback is not None:
+                attempt += ["--proposal-feedback", json.dumps(feedback, ensure_ascii=True, sort_keys=True)]
+            result = runner.main(attempt)
+            if result.get("stage") == "proposal" and result.get("status") == "revise":
+                used = result.get("technical_retries_used")
+                if type(used) is not int or used < 0 or used > 3 - technical_used:
+                    raise ValueError("Invalid planner technical retry accounting")
+                technical_used += used
+                if revision >= 3:
+                    return {"status": "blocked", "stage": "proposal", "reason": "Proposal revision limit reached",
+                            "validation_path": result.get("validation_path"), "last_failure": result.get("reason")}
+                feedback = {"reason": result["reason"], "previous_proposal": result["previous_proposal"]}
+                revision += 1
+                continue
+            if result.get("stage") not in {"proposal", "slicer"} or result.get("status") not in {"running", "uncertain"}:
+                return result
+            time.sleep(.5)
+        except Exception as error:
+            try:
+                recovery = load("bootstrap_recovery")
+                result = recovery.record(config, revision, feedback, error, state=state, journal=journal,
+                                         find_directory=bootstrap_directory)
+            except Exception as recovery_error:
+                return {"status": "blocked", "stage": "bootstrap", "reason": str(error),
+                        "recovery_error": str(recovery_error)}
+            if result["status"] == "blocked":
+                return result
+            time.sleep(.5)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] != "--worker":
+        raise SystemExit("Bootstrap worker is internal")
+    print(json.dumps(worker(json.load(sys.stdin)), ensure_ascii=True, sort_keys=True))

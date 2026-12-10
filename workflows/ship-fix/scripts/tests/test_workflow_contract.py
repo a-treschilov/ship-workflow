@@ -22,12 +22,28 @@ spec.loader.exec_module(analyzer)
 
 class InstructionContractTests(unittest.TestCase):
     def setUp(self):
-        self.ship = (SKILLS / "ship/SKILL.md").read_text()
-        self.fix = (SKILLS / "fix/SKILL.md").read_text()
+        self.ship_entry = (SKILLS / "ship/SKILL.md").read_text()
+        self.fix_entry = (SKILLS / "fix/SKILL.md").read_text()
+        self.ship = self.ship_entry + "\n" + (SKILLS / "ship/references/legacy.md").read_text()
+        self.fix = self.fix_entry + "\n" + (SKILLS / "fix/references/legacy.md").read_text()
         self.protocol = (SHARED / "PROTOCOL.md").read_text()
         self.host_adapters = (SHARED / "HOST-ADAPTERS.md").read_text()
         self.agents = {name: (ROLES / f"{name}.md").read_text()
                        for name in ("implementer", "reviewer", "plan-checker", "slicer")}
+
+    def test_new_runs_default_to_the_autonomous_controller(self):
+        for name, entry in (("ship", self.ship_entry), ("fix", self.fix_entry)):
+            with self.subTest(workflow=name):
+                self.assertIn(f"ship_run.py auto --workflow {name}", entry)
+                self.assertIn("--authorization AUTHORIZATION", entry)
+                self.assertIn("--read-policy READ_POLICY_JSON", entry)
+                self.assertIn("ship_run.py auto-status", entry)
+                self.assertIn("ship_run.py status --contract CONTRACT_PATH", entry)
+                self.assertIn("references/legacy.md", entry)
+                self.assertIn("do not create an interactive legacy run for an ordinary new request", entry)
+                self.assertIn("independently checked certificate", entry)
+        self.assertIn("--plan-path PLAN_PATH", self.ship_entry)
+        self.assertNotIn("--plan-path PLAN_PATH", self.fix_entry)
 
     def test_session_capability_scenarios_and_setup_order(self):
         scenarios = (

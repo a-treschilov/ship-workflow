@@ -694,16 +694,23 @@ class SliceLifecycleFixture:
         self.save("run.json", {"schema_version": 2, "workflow": "fix", "run_id": self.run.name, "repos": ["api"]})
         return predecessor
 
-    def start_repo_recovery(self, used_passes=0):
+    def start_repo_recovery(self, used_passes=0, finding_names=("a", "b"), suggestion_first=False, autonomous=False):
         (self.repo / ".gitignore").write_text("vendor/\n")
         (self.repo / "vendor").mkdir()
         self.dependency = self.repo / "vendor/library.js"
         self.dependency.write_text("dependency v1\n")
         (self.repo / "doc.txt").write_text("documentation before\n")
+        if "doc" in finding_names:
+            self.repo_scope = self.save("repo-scope-with-doc.json", ["a.txt", "b.txt", "doc.txt"])
+            state.baseline(self.repo, self.base, "doc.txt")
         for args in (["init", "-q"], ["add", "-A"],
                      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
         self.c["telemetry_policy"] = {"repair_phase_required": True}
+        if autonomous:
+            self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Execute the approved plan autonomously",
+                "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8, "slice_review_fix_limit": 5,
+                "gate_fix_limit": 3, "technical_retries": 3, "scope_reconciliation_retries": 2, "deadline_seconds": 86400}
         self.save("contract.json", self.c)
         self.dependency_scope = self.save("dependency-scope.json", ["vendor/library.js"])
         self.initial_repo = self.repo_capture()
@@ -714,19 +721,26 @@ class SliceLifecycleFixture:
         self.accept("a", "a.txt")
         self.bases["b"] = self.cap(["b.txt"])
         self.accept("b", "b.txt")
-        self.old_gate_path = self.repo_gate("original-gate.json")[0]
+        if "gate" in finding_names:
+            self.old_gate_path = str((self.run / "original-gate.json").resolve())
+            workflow.slice_gate(self.contract, "api", self.schedule, self.initial_repo, self.repo_capture(), self.old_gate_path)
+        else:
+            self.old_gate_path = self.repo_gate("original-gate.json")[0]
         self.repo_matrix = self.save("repo-matrix.json", self.artifact(criteria=[{
             "criterion_id": "fix.ac-1", "implementation": "both slices", "assertion": "whole criterion",
             "status": "unverified", "reason": "independent acceptance pending", "evidence_paths": []}]))
         self.repo_move("implemented", matrix_path=self.repo_matrix, slice_gate_path=self.old_gate_path,
                        slice_authors={"a": "author-a", "b": "author-b"}, original_agent_id="original-1")
         self.findings = [{
-            "id": f"api-{index}", "file": name + ".txt", "line": 1, "severity": "Warning",
+            "id": f"api-{index}", "file": "original-gate.json" if name == "gate" else name + ".txt", "line": 1, "severity": "Warning",
             "status": "new", "category": "Logic", "description": "output is incorrect",
             "recommendation": "repair the output", "failure_scenario": "wrong output returned",
             "verification_expectation": "inspect the corrected output", "criterion_ids": ["fix.ac-1"],
             "verification_kind": "static",
-        } for index, name in enumerate(("a", "b"), 1)]
+        } for index, name in enumerate(finding_names, 1)]
+        if suggestion_first:
+            self.findings[0]["severity"] = "Suggestion"
+            self.findings[0]["criterion_ids"] = []
         self.repo_findings(1)
         for index in range(used_passes):
             phase_id = fixtures.LifecycleFixture.repair_pair(self, f"prior-repair-{index}", action="review-fix")
@@ -759,6 +773,10 @@ class SliceLifecycleFixture:
             self.evidence("early.tests", source=self.repo_capture())])
         findings = [{**item, "status": "recurring"} for item in self.findings] if round_number > 1 else self.findings
         review_path = self.repo_review(round_number, findings=findings)
+        if any(item["file"] == "original-gate.json" for item in findings):
+            review = json.loads(Path(review_path).read_text())
+            review["finding_path_root"] = str(self.run.resolve())
+            Path(review_path).write_text(json.dumps(review))
         self.repo_move("needs-fix", review_path=review_path)
 
     def repo_review(self, round_number, findings=None, dispositions=None, scope=None):

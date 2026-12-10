@@ -42,3 +42,13 @@ REVIEW_FIX_BUDGET = 3
 GATE_FIX_BUDGET = 2
 
 SLICE_REVIEW_FIX_BUDGET = 3
+
+
+def authorized_limit(value, name, default):
+    """Use a contract's explicitly authorized limit or the historical default."""
+    policy = value.get("autonomy") if isinstance(value, dict) else None
+    if policy is None:
+        return default
+    if not isinstance(policy, dict) or type(policy.get(name)) is not int or policy[name] < 0:
+        raise ValueError(f"Invalid autonomy {name}")
+    return policy[name]

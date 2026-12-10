@@ -1,5 +1,257 @@
 # Changelog
 
+## v2.0.0 - 2026-12-10
+
+### Breaking Changes
+
+- New `/ship` and `/fix` runs use the autonomous controller. Its supported lifecycle is narrower than the
+  previous interactive workflow: parallel slice batches and sliced cross-repository handoffs are not automated,
+  and unsupported plans are rejected rather than silently narrowed. Existing runs retain their original history
+  and recovery instructions; explicit `--from-review` continues to use the historical workflow.
+- Blocker diagnosis and authorized corrections require an active supervising host agent. A detached controller
+  alone cannot resolve arbitrary failures, and external dependencies or unsupported operations may still require
+  intervention. Review, checks and independent assessment remain required for completion.
+
+### Improvements
+
+- Permit bounded, separately recorded preflight rechecks after an environment correction, preserving the
+  exhausted technical retry history and requiring a new passing check.
+- Allow matrix refresh to record an approved but unimplemented addition as unverified for independent assessment,
+  while preserving compatibility with previously dispatched refresh operations.
+- Preserve explicitly reported reviewer and repair-author blocker reasons in controller status, while retaining
+  the original operation evidence and leaving the phase blocked.
+- Have the supervising host agent investigate controller blockers and apply available authorized corrections
+  before resuming the same run, preserving its budgets, history and independent evidence checks.
+- Keep approved fix additions visible as unverified during slice integration and route their assessed gaps to the
+  original slice authors within their approved scopes, with independent rechecking and historical amendment replay.
+- Reobserve a slice integration checkpoint when an active repair adds pending edits during inspection, while
+  rejecting changes to the checkpoint itself.
+- Retry confirmed initial-author worker failures before intent within the technical budget, preserving source and
+  sealing the retired launch and diagnostics into the resulting implementation history.
+- Retry confirmed slice-author worker failures before intent while binding the approved schedule, accepted siblings,
+  source and prior attempts to the resulting slice history.
+- Retry confirmed review-repair worker failures before intent while retaining the reviewed state, original author
+  session or capsule, budget and diagnostics.
+- Retry confirmed unstarted slice review repairs with the original author and source, preserving any partial
+  repair history and recording the failed launch without consuming another review-fix pass.
+- Retry confirmed unstarted slice gate repairs within the technical budget, preserving the original gate
+  reservation, author, source and prior partial-repair or reconciliation history.
+- Retry confirmed unstarted sliced repository-review repairs with a bound full source observation, retaining
+  the original findings, author, reservation and retry history.
+- Retry confirmed unstarted sliced plan-gap authors while preserving the full source, original author and
+  checkpoint, assessment and any earlier partial or scope-reconciliation history.
+- Retry confirmed pre-intent gate-fix and plan-gap author failures without consuming another repair attempt,
+  preserving original failure evidence, source, author context and retry history.
+- Resume eligible unsubmitted gate-fix and plan-gap attempts from their scope-checked partial work within the
+  technical retry budget; keep the original repair budget and seal each attempt for historical audit.
+- Assess approved fix requirement additions using an independent checker, source-bound empirical check proposals,
+  journaled execution and sealed results. Preserve permitted pre-existing files before these checks, detect their
+  changes, and retain separate bounded technical retries without treating a failed check as verified.
+- Retry an amendment check worker that failed before recording intent after confirming its absence, preserving
+  its launch diagnostic and preventing the retired attempt from starting again.
+- Serialize pre-intent matrix-refresh retries with worker dispatch so a retired attempt cannot start later.
+- Retry confirmed pre-intent failures of independent checkers and amendment check-proposal workers, retaining
+  source-bound diagnostics and sealing earlier checker attempts in the resulting assessment.
+- Retry confirmed pre-intent failures of repository and slice reviewers and seal earlier attempts in the resulting review.
+- Retry confirmed pre-intent preflight worker failures within the technical budget and seal their diagnostics
+  when a later preflight succeeds.
+- Retry confirmed pre-intent repository pre-review worker failures, retaining the normal repair flow when the
+  subsequent check fails and sealing the prior attempts.
+- Retry confirmed pre-intent gate worker failures, preserving their diagnostics and routing genuine gate failures
+  through the normal author repair.
+- Retry confirmed pre-intent slice pre-review worker failures while preserving slice identity, source and the
+  existing author-repair path for real failed checks.
+- Reconcile detached bootstrap workers that failed before intent and retry within the original attempt and deadline
+  limits. Read-only bootstrap status reports such an interruption without starting a worker.
+- Allow authors to add approved fix requirement rows to an existing matrix while retaining its prior evidence.
+- Refresh missing approved fix requirement mappings before review using a source-bound read-only author operation,
+  preserving earlier matrix evidence and auditing the response and retry history.
+- Reopen a verified fix when a later approved mandatory addition is missing from its sealed assessment, retaining
+  source and repair counters and repeating review and assessment.
+
+- Resume contributing slice authors for supported checker-identified plan gaps, recheck affected dependents and
+  repeat independent reviews, gates and assessment while preserving the original scope and repair budget.
+
+- Retry a transient source snapshot mismatch, while still requiring two consecutive identical scans.
+- Enforce inherited read exclusions in Git source captures before the untracked walk enters protected paths.
+- Preserve a complete permitted Git worktree for new unsliced autonomous runs, recover recognized initial-author
+  scope changes and protect Git-invisible user work across author and repair phases with phase-bound copies and audit.
+- Reconcile supported unregistered edits in initial Git slice author attempts using sealed phase-start source,
+  preserved baselines and separately accounted scope retries.
+- Reconcile a uniquely owned unregistered deletion when the original file and its preserved baseline are verified;
+  retain the original author and fresh review requirements.
+- Resume the original slice author when a completed repository-review repair leaves a uniquely owned
+  unregistered edit, using the separate scope-reconciliation budget and fresh evidence.
+- Reuse supervisor code during repeated bootstrap status checks while reading live run state on every check.
+- Preserve readable existing files in approved Git slice scopes before author dispatch, and reconcile supported
+  unregistered Git repair edits through the original author, sealed initial source and fresh independent reviews.
+- Keep Git slice recovery on Git source observations even when the default contract enables non-Git inventory;
+  recheck dependent slices against their current integration checkpoint after a predecessor is repaired.
+- Reconcile uniquely owned new or modified unregistered files after an interrupted slice author during non-Git
+  repo-review recovery, preserving the initial inventory, rejecting intervening edits and requiring original-author
+  adoption and fresh reviews.
+- Refresh all original repo findings after the last of multiple slice authors repairs an additional review finding,
+  preserving each earlier handoff and replaying existing follow-up tasks with their recorded scope.
+- Verify original repo findings against the combined source after supported multi-author slice repairs, while
+  retaining each original author's independently audited handoff and a read-only final verification task.
+- Continue supported repo integration recovery when a fresh slice review finds another issue: resume the slice
+  author, charge its separate repair budget and refresh original repo finding evidence with a verification-only task.
+- Recover supported whole-repository review findings after sequential slice acceptance by reserving one repo
+  pass, resuming original authors, verifying their evidence, rechecking dependents and repeating whole-repo review.
+  Preserve registered partial edits and the original budget across bounded technical retries.
+- Bound stuck detached controllers and synchronous helpers with an independent deadline guard; stop and crash
+  cleanup preserve separately guarded operations, restart an unexpectedly exited controller within its existing
+  state-bound budget, and recover unexpected guard exits within a durable bounded budget.
+- Repair supported persistent slice pre-review failures with the original author and the shared repository
+  gate-fix budget, preserving partial work across technical retries and requiring fresh checks and independent review.
+  Validate slice author sessions independently of the repository repair policy.
+- Reconcile recognized unregistered slice gate-repair edits in new non-Git runs against the preserved initial
+  inventory, with separate technical and scope budgets and immutable adoption evidence.
+- Bound repository-lock waits during slice gate repair reservation by the run's autonomous deadline.
+- Retry recorded failed slice pre-review checks within the technical budget, retaining each attempt's evidence.
+- Preserve existing ignored user files in approved slice write scopes when initializing new autonomous Git runs.
+- Retry unexpected controller and bootstrap exceptions within durable bounded budgets, preserving diagnostics
+  across restarts without bypassing reported blockers or lifecycle evidence.
+- Run supported sequential slices autonomously, including independent slice review, bounded repair recovery,
+  whole-repository integration and final verification; preserve the original first-touch baselines.
+- Reconcile recognized unregistered slice edits in non-Git runs using the preserved initial inventory and a
+  separate bounded scope budget, while retaining unfamiliar work and independent review.
+- Let the setup planner request an independent slicer proposal and bind the selected schedule to the original
+  authorization and observed operation before publishing a new run, preserving explicit slicing requirements.
+- Keep Git metadata and reserved workflow-history directories out of slice scope enumeration while still
+  observing symlinks at reserved history paths.
+- Reduce repeated directory opens while resolving guarded paths under read exclusions, retaining identity
+  checks and a bounded-descriptor fallback for deep paths or file-descriptor pressure.
+- Retry a completed author's handoff with an invalid artifact path within the technical budget, preserving
+  partial work and auditing the recorded response and retry decision without reading the invalid path.
+- Verify supported shared criteria against the exact independently checked producer and consumer source
+  versions, holding shared locks across checker dispatch and retaining historical dependency evidence.
+- Start new `/ship` and `/fix` requests with the detached autonomous controller by default; retain the
+  historical interactive instructions for existing runs and explicit from-review recovery.
+- Preserve a permitted non-Git starting inventory for new autonomous contracts, detect unregistered source
+  changes, and reconcile supported in-scope edits against their original baselines.
+- Keep other runs' reserved history directories out of non-Git source observations, while retaining checks on
+  symlinks and explicitly scoped files.
+- Give scope reconciliation a separate bounded retry budget, retaining the source observation and independent
+  review requirements across interruption and resume.
+- Preserve exhausted reconciliation budget and unregistered-path diagnostics in controller status.
+- Reconcile changed archive index candidates through renewed independent review without accepting changes to
+  certified source or treating pending archive work as completed.
+- Observe FIFO and socket entries without opening them and stream large first-touch backups in bounded chunks.
+- Allow concurrent history readers to verify a sealed, completed agent operation without mistaking another
+  reader's lock for a running worker; keep unsealed or modified evidence subject to the existing checks.
+- Let operation observers share their read lock so simultaneous readers do not falsely report a running worker
+  while a phase result is being published.
+- Bind an identified host agent operation to a phase end, including a complete response recovered after worker loss.
+- Preserve detached-worker startup errors in a run-local diagnostic instead of silently losing them.
+- Avoid concurrent creation failures when opening shared operation and repository locks on macOS.
+- Accept a read-only reviewer's returned findings and static observations as source-bound review evidence,
+  with optional contract enforcement and historical audit.
+- Retry failed repository-review processes and undecodable responses within the authorized technical limit.
+- Preserve whole-repository gate execution when its detached worker is interrupted, and validate the reviewed
+  source again after obtaining the repository lock.
+- Run declared pre-review checks through the internal detached scheduler and require passing evidence for every check.
+- Repair supported unsliced pre-review failures within the gate-fix budget, binding actual check results,
+  author operation and capsule before rerunning checks and independent review.
+- Run supported declared preflight probes from initialized state and require their real evidence and all
+  declared prerequisites before advancing to ready.
+- Initialize a supported prepared autonomous contract from a frozen scope descriptor, retaining setup validation,
+  source capture and descriptor seals across interruption and resume.
+- Compile a setup proposal against caller-owned authorization, repository mapping, read policy and review
+  rubrics, binding the exact original input and autonomous defaults before publication.
+- Publish a compiled candidate idempotently into its exclusively initialized, bootstrap-bound run, preserving
+  the exact approved plan snapshot and refusing changed inputs or missing artifacts after work begins.
+- Add `ship_run.py prepare` to create a bound run and select project review rubrics from an explicitly supplied
+  setup proposal, authorization, repository mapping and read policy.
+- Add `ship_run.py launch` to prepare a supplied proposal and start or rejoin its detached controller in one
+  invocation, preserving the original controller configuration when continuing an existing run.
+- Preserve the original bootstrap authorization in run metadata so preparation can resume after `init-run`
+  even when the caller's later timestamp differs.
+- Reuse an exactly matching, audited autonomous run during preparation instead of creating a duplicate and
+  resetting its budget; reject ambiguous or mismatched related histories before creating a new run.
+- Add `ship_run.py` controls for starting, observing, stopping and resuming a detached controller on a prepared
+  autonomous contract, and reject a missing or non-executable host before starting it.
+- Check the installed model and role configuration before the first controller starts, while allowing resume
+  to reconcile operations already in flight.
+- Retry a failed preflight probe within the authorized technical limit without resetting attempts on resume.
+- Support state-bound autonomous checker dispatches and recheck source after obtaining the repository lock.
+- Validate returned checker assessments against existing acceptance evidence before publishing them.
+- Advance supported runs through an operation-bound independent checker and verified assessment, with bounded
+  retries for technical checker failures and a historical audit of its response.
+- Materialize source-bound static observations returned by the independent checker as acceptance evidence.
+- Preserve checker-identified unmet or unverified criteria as a source-bound gap assessment without certifying them.
+- Repair supported unsliced plan gaps within the review-fix budget, binding the checker assessment, author
+  operation and resulting capsule before repeating review, gates and acceptance.
+- Reject a rotated repair author who is the same agent as a recorded reviewer or checker, preserving independence.
+- Add internal detached controller primitives with a non-resetting deadline and graceful stop for supported stages.
+- Provide read-policy-guarded proposal input and skeleton generation without creating a run.
+- Add a read-only proposal mode to the existing plan-checker role and generate its input handoff.
+- Start and rejoin a journaled read-only proposal operation without creating a lifecycle run.
+- Retry technical proposal-agent failures within a bounded, separately journaled budget.
+- Validate proposed contracts and original plan bytes before creating a run, so an invalid proposal can be corrected.
+- Feed pre-creation contract validation failures back to the planner for bounded revisions under the original input.
+- Detect unsupported automatic checks before run creation and request an equivalent executable check when justified.
+- Process explicitly independent repositories sequentially while rechecking previously verified source.
+- Capture every repository's initial state before starting implementation in new multi-repository runs.
+- Bind local check inputs to new autonomous evidence and recheck them before completion.
+- Validate and inspect producer-to-consumer artifact handoff declarations.
+- Permit coupled consumer preflight after producer verification, with producer and consumer locks.
+- Seal producer artifact handoffs against the consumer ready state before future synchronization.
+- Audit captured handoffs against sealed producer history and optionally current artifacts.
+- Bind an explicitly invoked consumer implementer to its producer handoff and audit the sealed history.
+- Recheck consumer acceptance and the exact handed-off producer input before completion and completion reporting.
+- Require consumer verification to validate and seal its producer handoff and bound gate evidence.
+- Audit verified consumer handoffs against historical producer evidence without requiring today's producer source.
+- Bind autonomous consumer repair tasks to the original handoff and recheck it under repository locks.
+- Prepare and schedule eligible declared producer-to-consumer handoffs in autonomous runs.
+- Independently inventory whole-plan requirements after a verified ship completion.
+- Prepare an immutable archive preview for a fully covered plan before publication.
+- Inventory possible referring Markdown documents and stage link updates under inherited read exclusions.
+- Preserve BOM-marked UTF-16 and UTF-32 when preparing archive index updates.
+- Stream large Markdown indexes and retain earlier content-addressed archive evidence across renderer changes.
+- Preserve source snapshots for archive index candidates and validate complete, source-bound classifications.
+- Independently classify archive reference candidates and retain retry history across inventory changes.
+- Complete a verified selected ship scope when only out-of-scope plan requirements remain, without archiving.
+- Revalidate completed controller evidence when reporting direct status.
+- Preserve verified archive history when index documents change after publication.
+- Publish eligible completed ship plans and reviewed index updates through a recoverable, evidence-bound archive transaction that preserves concurrent edits and source backups.
+- Snapshot declared deliverables for supported unsliced autonomous pre-review checks.
+- Bind autonomous checker static evidence to the selected staged deliverable manifest.
+- Connect proposal observation to bound run preparation and controller start through the internal `auto-step` command.
+- Detach proposal-to-controller preparation and rejoin it after the initiating process exits.
+- Refresh controller status on repeated automatic bootstrap queries and revalidate reported completions.
+- Observe a saved bootstrap without rereading a changed plan or starting a worker.
+- Preserve bootstrap identity when the source plan changes and discover matching earlier bootstrap layouts.
+- Bound new bootstrap and planner operations to a non-resetting preparation deadline, including lock waits.
+- Carry the bootstrap deadline into the lifecycle contract so preparation and execution share one time limit.
+- Rejoin an already prepared run and tolerate concurrent removal of journal temporary files during inspection.
+- Enforce the bound run deadline on repository-locked process groups and record their deadline termination.
+- Refresh managed host role adapters on drift before a new autonomous reviewer dispatch, preserving model assignments.
+- Bind autonomous implementation to its preflight source and grant the implementer access to its assigned repository.
+- Retry technical failures and reported interruptions of the initial author within the authorized limit, preserving scope-checked partial
+  edits and sealing each source snapshot and attempt in the implementation history.
+- Bind a supported initial implementation transition to its observed author handoff, matrix and capsule.
+- Document that legacy non-Git scope checking cannot detect every unregistered new file.
+- Resume supported unsubmitted repository review repairs after technical failures with source-bound retry history
+  and fresh finding evidence, preserving review-fix accounting and prepared new files.
+- Run supported repository review repairs within the authorized budget and bind their author, evidence and capsule.
+- Run supported unsliced gate repairs within their separate budget, retaining failed gate evidence and the current
+  author's capsule for subsequent repairs.
+- Reserve detached operations before starting a worker so repeated scheduling rejoins the same operation.
+- Allow safe recovery of interrupted named capsule publications without rewriting existing artifacts.
+- Honor explicitly authorized repository, slice and gate repair limits while accounting for predecessor work.
+- Permit schedule selection under a user's prior autonomy authorization while preserving slicer evidence.
+
+### Bug Fixes
+
+- Keep check artifacts inside their output directory when a declared check ID contains path separators or is
+  too long for a filename, while retaining the original ID in evidence.
+- Allow implementers to record evidence against current review finding IDs, while preserving the finding's
+  verification kind and refusing foreign reviews or substituted declared commands.
+- Preserve failed implementer check evidence with its actual exit status and reason.
+- Keep historical review and check evidence tied to its source version in the digest after an authorized repair,
+  while marking checks that need rerunning as pending.
+
 ## v1.15.0 - 2026-12-03
 
 ### Improvements

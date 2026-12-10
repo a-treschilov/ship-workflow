@@ -43,7 +43,9 @@ def groups(suite):
         for cls, ids in classes.items():
             shared = any(getattr(cls, name).__func__ is not getattr(unittest.TestCase, name).__func__
                          for name in ("setUpClass", "tearDownClass"))
-            size = len(ids) if shared else 8
+            size = len(ids) if shared else getattr(cls, "ship_test_batch_size", 8)
+            if type(size) is not int or size < 1:
+                raise ValueError(f"Invalid test batch size for {cls.__name__}")
             batches.extend(ids[start:start + size] for start in range(0, len(ids), size))
     batches.sort(key=lambda batch: (not batch[0].startswith("test_first_run."), batch[0]))
     return batches

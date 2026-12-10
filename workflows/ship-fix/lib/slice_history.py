@@ -5,6 +5,9 @@ from typing import Any, Callable, NamedTuple
 
 class SliceHistoryAccess(NamedTuple):
     absolute_file: Callable[..., Any]
+    audit_agent_review: Callable[..., Any]
+    audit_slice_implementation: Callable[..., Any]
+    audit_slice_repair: Callable[..., Any]
     audit_review_deferral: Callable[..., Any]
     bound: Callable[..., Any]
     budget_continuity: Callable[..., Any]
@@ -21,6 +24,7 @@ class SliceHistoryAccess(NamedTuple):
     require: Callable[..., Any]
     reserve_predecessors: Callable[..., Any]
     timestamp: Callable[..., Any]
+    validate_autonomy: Callable[..., Any]
     with_read_policy: Callable[..., Any]
 
 
@@ -33,6 +37,7 @@ def audit_slice_history(
     visited_contracts=(),
     strict=False,
     cache=None,
+    upto_state=None,
     access,
     state,
     slicer,
@@ -65,10 +70,14 @@ def audit_slice_history(
     require(resolved not in visited, "Historical slice reference cycle/current run")
     visited.add(resolved)
     cache = {} if cache is None else cache
-    cache_key = (resolved, repo, slice_id, tuple(inherited_policy), strict)
+    cache_key = (resolved, repo, slice_id, tuple(inherited_policy), strict, upto_state)
     if cache_key in cache:
         return cache[cache_key]
     old = with_read_policy(guarded_load(source, {"_read_policy": inherited_policy}), inherited_policy)
+    legacy_review_limit = review_limit
+    access.validate_autonomy(old)
+    if old.get("autonomy") is not None:
+        review_limit = old["autonomy"]["slice_review_fix_limit"]
     guard_path(source, old)
     source_sha256 = guarded_sha(source, old)
     require(
@@ -88,10 +97,18 @@ def audit_slice_history(
     state.relative_path(repo)
     state.relative_path(slice_id)
     events = guarded_history(source.parent / repo / "slices" / slice_id, old)
+    if upto_state is not None:
+        require(isinstance(upto_state, str), "Invalid slice history boundary")
+        matches = [index for index, (_, path, _) in enumerate(events) if str(path) == upto_state]
+        require(len(matches) == 1, "Slice history boundary is missing")
+        events = events[:matches[0] + 1]
     require(events, "Continuity source history missing")
     inherited, prior_count, prior_status = {}, 0, None
     verified_seals = {}
     for index, (_, _, event) in enumerate(events):
+        if index == 0 and old.get("autonomy") is not None:
+            require(state.timestamp(old["autonomy"]["approved_at"]) <= state.timestamp(event["at"]),
+                    "Autonomy authorization postdates lifecycle work")
         bound(old, repo, event)
         require(
             event.get("artifact_hashes", {}).get(str(source)) == source_sha256,
@@ -111,6 +128,12 @@ def audit_slice_history(
                     or deferral
                     or status in {"blocked", "capped"}
                     or recorded_binding_recheck(old, repo, event, events[index - 1][2], slice=True)
+                    or (prior_status in {"implemented", "edited-unverified"} and status == "edited-unverified"
+                        and event.get("action") == "gate-fix")
+                    or (prior_status == "accepted" and status == "edited-unverified"
+                        and event.get("action") == "gate-fix" and event.get("integration_path"))
+                    or (prior_status == "accepted" and status == "pre-review-passed"
+                        and event.get("action") == "dependency-recheck" and event.get("integration_path"))
                     or (
                         prior_status == "capped"
                         and status == "needs-fix"
@@ -128,12 +151,19 @@ def audit_slice_history(
             "Continuity slice counter is inconsistent with events",
         )
         check_event_seals(old, repo, event, inherited, verified=verified_seals)
+        access.audit_slice_implementation(source, old, repo, slice_id, events, index, cache=cache)
+        access.audit_slice_repair(source, old, repo, slice_id, events, index, cache=cache)
+        access.audit_agent_review(source, old, repo, slice_id, events, index)
         inherited = event.get("artifact_hashes", {})
     prior = budget_continuity(
         old, repo, source, slice_id, visited_contracts=visited - {resolved}, slice_cache=cache
     )
     if strict:
-        limit = prior["effective_limit"] - prior["used_passes"] if prior else review_limit
+        if prior:
+            total_limit = review_limit if old.get("autonomy") is not None else prior["effective_limit"]
+            limit = max(0, total_limit - prior["used_passes"])
+        else:
+            limit = review_limit
         used_authorizations = set()
         for index, (_, path, event) in enumerate(events):
             if event.get("is_continuation"):
@@ -202,7 +232,7 @@ def audit_slice_history(
             slicer=slicer,
             version=version,
             transitions=transitions,
-            review_limit=review_limit,
+            review_limit=legacy_review_limit,
         )
         sources.append([str(guarded_resolve(prior["source_contract_path"], old)), previous["history_sha256"]])
     latest = events[-1][2]

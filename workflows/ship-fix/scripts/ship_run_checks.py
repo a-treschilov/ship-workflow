@@ -118,14 +118,19 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
     for check in checks:
         delivery = workflow.check_delivery(contract, repo, group, deliverable_manifest, slice_item=item)
         cid = check["id"]
-        marker = out_dir / f"{cid}.exit"
+        prefix = workflow.check_paths.prefix(out_dir, cid)
+        workflow.state.guard_excluded_paths(prefix.parent.absolute(), policies)
+        with workflow.state.open_directory(prefix.parent, create=True):
+            pass
+        marker = Path(str(prefix) + ".exit")
         if marker.exists():
             raise SystemExit(f"{cid}: output already exists in {out_dir}; use a new --out-dir (write-once)")
-        before, after = out_dir / f"{cid}-before.json", out_dir / f"{cid}-after.json"
-        log = out_dir / f"{cid}.log"
+        before, after = Path(str(prefix) + "-before.json"), Path(str(prefix) + "-after.json")
+        log = Path(str(prefix) + ".log")
         capture(workflow.state, repo_path, scope_paths, before, exclusions, read_excludes, policies)
-        inputs, observed = workflow.before_check_inputs(contract, repo, check, out_dir / f"{cid}-inputs",
-                                                        pinned_out_dir=out_dir / f"{cid}-inputs")
+        inputs_dir = Path(str(prefix) + "-inputs")
+        inputs, observed = workflow.before_check_inputs(contract, repo, check, inputs_dir,
+                                                        pinned_out_dir=inputs_dir)
         done = run(check["argv"], cwd=repo_path)
         if summary is not None:
             summary[cid].update(status="unverified", exit_code=done.returncode,
@@ -142,9 +147,14 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
                          "Deliverable version changed during execution")
         capture(workflow.state, repo_path, scope_paths, after, exclusions, read_excludes, policies)
         status = "passed" if done.returncode == 0 else "failed"
-        execution = out_dir / f"{cid}-execution.json"
+        execution = Path(str(prefix) + "-execution.json")
         artifacts = [str(log), str(marker), str(execution), *inputs]
-        references = workflow.execution_references(artifacts, bindings, delivery)
+        local_paths = [path for path in check.get("input_paths", []) if path not in check.get("external_input_stores", {})]
+        local_reference = None
+        if local_paths and contract.get("telemetry_policy", {}).get("local_input_binding_required"):
+            registry = inputs_dir / "manifest.json"
+            local_reference = {"path": str(registry), "sha256": workflow.guarded_sha(registry, contract)}
+        references = workflow.execution_references(artifacts, bindings, delivery, local_reference)
         workflow.state.write_once(execution, {"producer": "orchestrator", "command": shlex.join(check["argv"]),
                                                 "exit_code": done.returncode, "log": str(log),
                                                 **({"check_id": cid, **references} if references else {})}, pinned=True)
@@ -159,10 +169,10 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
         }
         if status == "failed":
             body["reason"] = f"Declared command exited {done.returncode}; see {log.name}."
-        inp = out_dir / f"{cid}-input.json"
+        inp = Path(str(prefix) + "-input.json")
         workflow.state.write_once(inp, body, pinned=True)
         rec = run([sys.executable, "-I", "-B", str(HELPER), "record-evidence", "--contract", contract_path,
-                   "--repo", repo, "--file", str(inp), "--out", str(out_dir / f"{cid}-record.json")])
+                   "--repo", repo, "--file", str(inp), "--out", str(Path(str(prefix) + "-record.json"))])
         note = (rec.stdout + rec.stderr).strip().splitlines()[-1:] or [""]
         results[cid] = (done.returncode, note[0])
         if progress is None:
@@ -172,7 +182,7 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
                 summary[cid]["reason"] = f"record-evidence refused: {note[0]}"
             raise SystemExit(f"{cid}: record-evidence refused: {note[0]}")
         if summary is not None:
-            record_path = out_dir / f"{cid}-record.json"
+            record_path = Path(str(prefix) + "-record.json")
             record_bytes = workflow.guarded_bytes(record_path, contract)
             record = json.loads(record_bytes)
             if record.get("artifact_hashes", {}).get(str(log)) != summary[cid]["log"]["sha256"]:

@@ -31,14 +31,22 @@ helper, including in resumes. The script prints short results and exits 2 on ref
   anything else.
 - `run NAME --check ID` runs a declared check; `run NAME -- argv...` runs an exploratory command. Logs are
   write-once: pick a new NAME for each run. Read only the tail it prints; do not re-read logs.
-- `record NAME --claim ID="what this run proves"` for each claim. Kind, environment, data scope and the command
-  come from the contract, so a substituted command is refused.
+- `record NAME --claim ID="what this run proves"` for each claim. IDs can name a contract criterion/check or a
+  finding in this task's current sealed review. Finding claims retain that finding's verification kind. Environment
+  and data scope come from unambiguous linked criteria of the same kind or explicit flags; declared commands cannot be substituted.
+  A static assertion still needs real inspection and independent review, not merely a successful command.
 - `matrix ROWS.json` for the completion matrix, with one row per mandatory criterion: `criterion_id`,
   implementation, assertion, status (verified|unverified), reason, `runs`.
+  For a repair, `matrix ROWS.json --base OLD_MATRIX` preserves unmentioned rows; name old
+  `replaces_evidence_paths` when replacing a row. You may append an approved fix amendment applicable to this
+  repository as a new row, without `replaces_evidence_paths`.
 - `applied RESULT.json` for review-fix only: `applied` (id, verified, runs), `failed` and `skipped` (id, reason).
   Record explicitly deferred findings in `skipped` with the user's reason while addressing the other findings.
   Every finding ID appears exactly once. A failed edit reason starts with `Edited but unverified: `.
 - `scope-check` before reporting: it confirms registered changes in touched and lists changes outside write_scope or touched.
+  If a non-Git task has a complete initial inventory and you recognize an in-scope change you already made,
+  use `adopt-edit PATH...` to preserve its run-start baseline and register it, then repeat `scope-check`.
+  Do not claim or modify an unfamiliar concurrent change; retain it and report the uncertainty.
 - `capsule-check DRAFT.json` as the last artifact step of every task (see below). The orchestrator seals the capsule; do not run `capsule` yourself.
 
 ## Editing rules

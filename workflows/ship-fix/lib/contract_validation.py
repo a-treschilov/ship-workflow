@@ -1,6 +1,7 @@
 """Load and validate workflow contracts and their recorded amendments."""
 
 import copy
+import hashlib
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -24,6 +25,7 @@ class ContractAccess(NamedTuple):
     history: Any
     legacy_repair_evidence: Any
     read_policy: Any
+    repo_handoffs: Any
     replacement_chain: Any
     require: Any
     require_local_mode: Any
@@ -36,10 +38,12 @@ class ContractAccess(NamedTuple):
     successor_review_base: Any
     unique_ids: Any
     validate_store_declarations: Any
+    validate_autonomous_slicer: Any
+    verify_archived_plan: Any
     with_read_policy: Any
 
 
-def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(), excluded_related_runs=(), related_inputs=None, lineage_cache=None, slicer_draft=False, access):
+def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(), excluded_related_runs=(), related_inputs=None, lineage_cache=None, slicer_draft=False, bootstrap_source=None, access):
     GateFixLineage = access.GateFixLineage
     VERSION = access.VERSION
     absolute_file = access.absolute_file
@@ -73,10 +77,13 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
     with_read_policy = access.with_read_policy
     path = absolute_file(path) if draft is None else Path(path).absolute()
     value = state.load(path) if draft is None else copy.deepcopy(draft)
+    archived_plan = False
     require(isinstance(value, dict), "Contract must be an object")
+    require(bootstrap_source is None or (draft is not None and value.get("workflow") == "ship"
+            and isinstance(bootstrap_source, bytes)), "Bootstrap source is only valid for a ship draft")
     require("slicer_draft" not in value or (slicer_draft and draft is not None and value["slicer_draft"] is True),
             "Slicer draft is not a lifecycle contract")
-    require(not {"_amendment", "_fix_amendments", "_contract_path", "_read_policy", "_setup_replacements", "_pending_replacement"} & value.keys(),
+    require(not {"_amendment", "_fix_amendments", "_contract_path", "_read_policy", "_setup_replacements", "_pending_replacement", "_archive"} & value.keys(),
             "Contract cannot define internal state")
     if inherited_policy:
         value = with_read_policy(value, inherited_policy)
@@ -87,6 +94,27 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
             "This setup run has been replaced")
     for repo in repos:
         require(guard_path(value["repo_paths"][repo], value).is_dir(), f"Missing absolute repo path: {repo}")
+    if "initialize_all_repos" in value:
+        require(type(value["initialize_all_repos"]) is bool, "initialize_all_repos must be boolean")
+        if value["initialize_all_repos"]:
+            require(len(repos) > 1 and isinstance(value.get("autonomy"), dict),
+                    "Early repository initialization requires multi-repo autonomy")
+            require(not value.get("from_review") and (not value.get("slice_schedules") or value.get("independent_repos")),
+                    "Early repository initialization requires original implementations and independent sliced repositories")
+    if "independent_repos" in value:
+        require(type(value["independent_repos"]) is bool, "independent_repos must be boolean")
+        if value["independent_repos"]:
+            require(len(repos) > 1, "Independent execution requires multiple repositories")
+            require(not value.get("cross_repo_contracts"), "Independent repositories cannot have cross-repo contracts")
+            require(not value.get("external_stores"), "Independent repositories cannot share external stores")
+            policies = read_policy(value)
+            roots = []
+            for repo in repos:
+                root = state.guard_excluded_paths(Path(value["repo_paths"][repo]), policies, pinned=bool(policies))
+                roots.append(root if policies else root.resolve())
+            require(not any(left.is_relative_to(right) or right.is_relative_to(left)
+                            for index, left in enumerate(roots) for right in roots[index + 1:]),
+                    "Independent repository roots cannot overlap")
     validate_store_declarations(value, path.parent)
     if "legacy_repair_recovery" in value:
         approvals = value["legacy_repair_recovery"]
@@ -138,16 +166,42 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
                         for item in criteria), "Unknown deliverable criterion")
         require(len(paths) == len(set(paths)), "Duplicate deliverable path")
     ids = contract_rules.validate_contract_criteria(value, repos, state=state, unique_ids=unique_ids)
+    if value.get("independent_repos"):
+        require(all(len(set(item["repos"])) == 1 for item in value["criteria"]),
+                "Independent repositories cannot have cross-repo criteria")
     contract_rules.validate_contract_checks(value, repos, ids, state=state, unique_ids=unique_ids,
                                             store_file=store_file, guard_path=guard_path,
                                             require_local_mode=require_local_mode, check_command=check_command)
+    access.repo_handoffs.validate(value, repos, state=state, read_policy=read_policy, require=require)
+    required_slices = value.get("autonomous_slicing_required", [])
+    require(isinstance(required_slices, list) and all(isinstance(item, str) for item in required_slices)
+            and len(set(required_slices)) == len(required_slices) and set(required_slices) <= set(repos),
+            "Invalid autonomous required slicing")
+    if required_slices and draft is None:
+        require(isinstance(value.get("autonomous_slicer_bindings"), dict),
+                "Explicitly required slicing lacks an autonomous slicer binding")
+    if value.get("autonomous_slicer_bindings") is not None:
+        access.validate_autonomous_slicer(path, value, draft=draft is not None)
     if value["workflow"] == "ship":
         if not slicer_draft and not slicer.validate_binding(state, path, value, read_policy(value)):
-            snapshot = absolute_file(value.get("approved_snapshot"), value)
-            require(snapshot.resolve().is_relative_to(path.parent.resolve()), "Approved snapshot must be frozen inside run directory")
-            require(guarded_sha(snapshot, value) == value.get("plan_sha256"), "Approved snapshot hash mismatch")
-            require(guarded_sha(absolute_file(value.get("plan_path"), value), value) == value["plan_sha256"],
-                    "Approved plan changed before completion")
+            if bootstrap_source is None:
+                snapshot = absolute_file(value.get("approved_snapshot"), value)
+                require(snapshot.resolve().is_relative_to(path.parent.resolve()), "Approved snapshot must be frozen inside run directory")
+                require(guarded_sha(snapshot, value) == value.get("plan_sha256"), "Approved snapshot hash mismatch")
+            else:
+                snapshot = value.get("approved_snapshot")
+                require(isinstance(snapshot, str) and Path(snapshot) == path.parent / "approved-plan.md",
+                        "Bootstrap snapshot must be the run-local approved plan")
+                guard_path(snapshot, value)
+                require(hashlib.sha256(bootstrap_source).hexdigest() == value.get("plan_sha256"),
+                        "Approved bootstrap source hash mismatch")
+            plan_path = value.get("plan_path")
+            if isinstance(plan_path, str) and Path(plan_path).is_absolute() and not guarded_exists(Path(plan_path), value):
+                require(draft is None and bootstrap_source is None, "Approved plan is missing")
+                archived_plan = True
+            else:
+                require(guarded_sha(absolute_file(plan_path, value), value) == value["plan_sha256"],
+                        "Approved plan changed before completion")
     else:
         require(not {"slicer_proposals", "slicer_telemetry"} & value.keys(), "Slicer requires a ship contract")
         brief = value.get("acceptance", {})
@@ -219,4 +273,6 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
         value["_fix_amendments"] = fix_amendment_records(path, value)
         for registration in value["_fix_amendments"]:
             value["criteria"].extend(copy.deepcopy(registration["criteria"]))
+    if archived_plan:
+        value["_archive"] = access.verify_archived_plan(path, value)
     return value

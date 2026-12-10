@@ -1,0 +1,389 @@
+"""Select the next supported step from durable lifecycle state.
+
+This module is an internal scheduler, not yet a complete run supervisor. It
+never treats an unsupported stage or a deadline as a successful run.
+"""
+
+from datetime import datetime, timedelta, timezone
+import fcntl
+import importlib.util
+import os
+from pathlib import Path
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("ship_schedule_" + name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+review = load("autonomous_review")
+gates = load("autonomous_gates")
+implementation = load("autonomous_implementation")
+repair = load("autonomous_repair")
+gate_repair = load("autonomous_gate_repair")
+assessment = load("autonomous_assessment")
+setup = load("autonomous_setup")
+archive_review = load("autonomous_archive_review")
+archive_publication = load("autonomous_archive_publication")
+workflow = review.workflow
+journal = review.journal
+runtime = review.phase.agent_operation.runtime_access
+_slice_modules = None
+
+
+def slice_components():
+    """Load slice orchestration only for a contract that actually uses slices."""
+    global _slice_modules
+    if _slice_modules is None:
+        _slice_modules = tuple(load(name) for name in (
+            "autonomous_slice", "autonomous_slice_implementation", "autonomous_slice_checks",
+            "autonomous_slice_review", "autonomous_slice_accept", "autonomous_slice_gate"))
+    return _slice_modules
+
+
+def require_review_policy(value):
+    policy = value.get("telemetry_policy")
+    if (not isinstance(policy, dict) or policy.get("repair_phase_required") is not True
+            or policy.get("agent_review_required") is not True):
+        raise ValueError("Autonomous scheduling requires repair telemetry and operation-bound independent review")
+
+
+def binding(contract, value, now):
+    """Freeze run metadata and calculate the deadline without resetting on resume."""
+    policy = value.get("autonomy")
+    if not isinstance(policy, dict):
+        raise ValueError("Autonomous scheduling requires the user's autonomy authorization")
+    run = contract.parent / "run.json"
+    control = contract.parent / "operations" / "scheduler-start.json"
+    runtime.guard(contract, [run, control])
+    metadata, run_sha256 = journal.read(run)
+    started = implementation.response.validate_run_metadata(metadata, value, require=workflow.require,
+                                                             timestamp=workflow.timestamp)
+    approved = workflow.timestamp(policy["approved_at"])
+    if started > now or approved > now:
+        raise ValueError("Scheduler run start or authorization is in the future")
+    deadline = started + timedelta(seconds=policy["deadline_seconds"])
+    if value.get("autonomy_deadline_at") is not None:
+        deadline = min(deadline, workflow.timestamp(value["autonomy_deadline_at"]))
+    record = {"schema_version": 1, "run_id": value["run_id"], "contract_path": str(contract),
+              "contract_sha256": workflow.guarded_sha(contract, value), "run_sha256": run_sha256,
+              "started_at": metadata["started_at"], "deadline_at": deadline.isoformat()}
+    try:
+        journal.publish(control, record, policy_contract=str(contract))
+    except FileExistsError:
+        existing, _ = journal.read(control)
+        if existing != record:
+            raise ValueError("Scheduler binding differs from the original run metadata or contract")
+    return deadline
+
+
+def step(project_root, contract_path, host, executable, *, now=None):
+    """Reconcile one eligible repository step; callers control the outer loop."""
+    project, contract = Path(project_root), Path(contract_path)
+    if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
+        raise ValueError("Scheduler needs absolute project and contract paths")
+    if host not in {"codex", "claude"} or not isinstance(executable, str) or not Path(executable).is_absolute():
+        raise ValueError("Scheduler requires an identified host and absolute executable")
+    current_time = now if now is not None else datetime.now(timezone.utc)
+    if not isinstance(current_time, datetime) or current_time.tzinfo is None:
+        raise ValueError("Scheduler time requires a timezone")
+    value = workflow.contract(str(contract))
+    if value.get("autonomy") is not None:
+        require_review_policy(value)
+    operations = contract.parent / "operations"
+    runtime.guard(contract, [project, Path(executable), operations, operations / "scheduler.lock"])
+    with workflow.state.open_directory(operations, create=True) as directory:
+        fd = journal.descriptor_paths.open_shared_file("scheduler.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                                       0o600, dir_fd=directory)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = binding(contract, value, current_time)
+            completion = contract.parent / "completion.json"
+            runtime.guard(contract, [completion])
+            if review.phase.artifact_exists(completion):
+                return completion_step(project, contract, value, host, executable)
+            if current_time >= deadline:
+                return {"status": "blocked", "reason": "Autonomous deadline reached",
+                        "deadline_at": deadline.isoformat()}
+            if value.get("initialize_all_repos"):
+                result = initialize_missing(project, contract, value, host, executable, deadline)
+                if result is not None:
+                    return result
+            return _step(project, contract, value, host, executable, deadline)
+        finally:
+            os.close(fd)
+
+
+def initialize_missing(project, contract, value, host, executable, deadline):
+    """Capture every initial repository state before any implementation begins."""
+    histories = {repo: workflow.history(contract.parent / repo, value) for repo in value["repos"]}
+    missing = [repo for repo, events in histories.items() if not events]
+    if not missing:
+        return None
+    if any(event[2].get("status") != "initialized" for events in histories.values() for event in events):
+        return {"status": "blocked", "repo": missing[0],
+                "reason": "Cannot initialize remaining repositories after lifecycle work started"}
+    for repo, events in histories.items():
+        if events:
+            workflow.validate_history(str(contract), repo)
+    result = setup.advance(project, contract, missing[0], host, executable)
+    return {**result, "repo": missing[0], "deadline_at": deadline.isoformat()}
+
+
+def supported_handoffs(value):
+    """Select the source-bound handoff lifecycle; other coupling remains unsupported."""
+    return workflow.repo_handoffs.supports_autonomous(value)
+
+
+def _step(project, contract, value, host, executable, deadline):
+    for index, repo in enumerate(value["repos"]):
+        summary = workflow.digest(str(contract), repo)
+        stale_assessment = (summary.get("status") == "failed" and value.get("workflow") == "fix"
+                            and bool(value.get("_fix_amendments")) and summary.get("current_status") == "verified"
+                            and summary.get("errors") == {"evidence": "Checker assessment is not current"})
+        if summary["status"] != "ok" and not stale_assessment:
+            return {"status": "blocked", "repo": repo, "reason": "Lifecycle digest failed", "digest": summary}
+        events = workflow.history(contract.parent / repo, value)
+        if events:
+            workflow.validate_history(str(contract), repo)
+        current = summary.get("current_status")
+        if current == "verified":
+            latest = events[-1][2]
+            scope = sorted(set(latest.get("scope", [])) | set(latest.get("source_scope", [])))
+            workflow.fresh(value, repo, latest["source_manifest"], scope, latest.get("excludes", []))
+            workflow.fresh_non_git_inventory(value, repo, latest,
+                allow_pending_archive=value.get("workflow") == "ship" and review.phase.artifact_exists(contract.parent / "completion.json"))
+            if value.get("workflow") == "fix" and value.get("_fix_amendments"):
+                gap = workflow.amendment_recheck_gap(str(contract), value, repo, latest, events)
+                if gap["criterion_ids"]:
+                    state_path = events[-1][1]
+                    key = workflow.state.digest({"state_sha256": workflow.guarded_sha(state_path, value),
+                                                 "amendment_sha256s": gap["amendment_sha256s"]})
+                    request_path = contract.parent / repo / "amendment-recheck" / (key + ".json")
+                    runtime.guard(contract, [request_path])
+                    with workflow.state.open_directory(request_path.parent, create=True):
+                        pass
+                    implementation.publish_once(contract, request_path, {"status": "edited-unverified",
+                        "action": "amendment-recheck", "source_manifest": latest["source_manifest"]})
+                    output = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")
+                    review.helper(project, "transition", "--contract", contract, "--repo", repo,
+                                  "--file", request_path, "--out", output)
+                    return {"status": "edited-unverified", "repo": repo, "state_path": str(output),
+                            "criterion_ids": gap["criterion_ids"], "deadline_at": deadline.isoformat()}
+            if stale_assessment:
+                return {"status": "blocked", "repo": repo, "reason": "Lifecycle digest failed", "digest": summary}
+            continue
+        if index and not value.get("independent_repos"):
+            if supported_handoffs(value):
+                workflow.repo_handoffs.observe_producers(value, repo, workflow=workflow)
+                if current == "ready":
+                    state_path, previous = events[-1][1:]
+                    capture = contract.parent / repo / "handoffs" / (workflow.guarded_sha(state_path, value) + ".json")
+                    runtime.guard(contract, [capture])
+                    if not review.phase.artifact_exists(capture):
+                        workflow.repo_handoffs.capture(value, repo, state_path, previous, workflow=workflow,
+                                                       journal=journal, deadline=deadline.isoformat())
+                    else:
+                        workflow.repo_handoffs.validate_capture(value, repo, state_path, previous, workflow=workflow,
+                                                                journal=journal, current=True)
+                elif current not in {"uninitialized", "initialized"}:
+                    workflow.repo_handoffs.repair_reference(value, repo, workflow=workflow, journal=journal)
+            else:
+                return {"status": "blocked", "repo": repo, "stage": current,
+                        "reason": "Cross-repository build and sync scheduling is not implemented"}
+        if current == "uninitialized":
+            result = setup.advance(project, contract, repo, host, executable)
+        elif current == "initialized":
+            result = gates.advance(project, contract, repo, kind="preflight")
+        elif current == "ready" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
+            slice_selection, slice_implementation, slice_checks, slice_review, slice_accept, slice_gate = slice_components()
+            selected = slice_selection.next_action(contract, value, repo, workflow=workflow)
+            if selected["status"] == "blocked":
+                result = selected
+            elif selected["action"] == "implement" and value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                result = slice_implementation.advance(project, contract, repo, selected["slice_id"], host, executable,
+                                                      verify_models=True)
+            elif selected["action"] == "pre-review":
+                slice_id = selected["slice_id"]
+                slice_events = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+                ref = events[-1][2].get("slice_gate_reservation") if events else None
+                reserved = (slice_events and isinstance(ref, dict) and ref.get("slice_id") == slice_id
+                            and ref.get("slice_state_path") == str(slice_events[-1][1])
+                            and ref.get("slice_state_sha256") == workflow.guarded_sha(slice_events[-1][1], value))
+                if reserved and value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                    result = load("autonomous_slice_gate_repair").advance(project, contract, repo, slice_id, host,
+                                                                         executable, verify_models=True)
+                else:
+                    result = slice_checks.advance(project, contract, repo, slice_id)
+                    if (result.get("status") == "blocked" and result.get("repairable_failures")
+                            and value.get("telemetry_policy", {}).get("agent_slice_implementation_required")):
+                        result = load("autonomous_slice_gate_repair").advance(project, contract, repo, slice_id, host,
+                                                                             executable, verify_models=True)
+            elif selected["action"] == "review":
+                result = slice_review.advance(project, contract, repo, selected["slice_id"], host, executable,
+                                              verify_models=True)
+            elif selected["action"] == "review-fix" and value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                result = load("autonomous_slice_repair").advance(project, contract, repo, selected["slice_id"], host,
+                                                                executable, verify_models=True)
+            elif selected["action"] == "accept":
+                result = slice_accept.advance(project, contract, repo, selected["slice_id"])
+            elif selected["action"] == "slice-gate":
+                if value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                    result = load("autonomous_slice_integration").advance(project, contract, repo)
+                else:
+                    gate = slice_gate.advance(project, contract, repo)
+                    result = {"status": "blocked", "stage": "slice-integration",
+                              "gate_path": gate["gate_path"],
+                              "reason": "Autonomous integration requires operation-bound slice authors"}
+            else:
+                result = {"status": "blocked", "stage": "slice-" + selected["action"],
+                          "slice_id": selected["slice_id"], "reason": "Autonomous handling for this slice stage is not implemented"}
+            if selected.get("slice_id") is not None:
+                result = {**result, "slice_id": selected["slice_id"]}
+        elif current == "ready" and not value.get("from_review") and not value.get("slice_schedules", {}).get(repo):
+            if not value.get("telemetry_policy", {}).get("agent_implementation_required"):
+                return {"status": "blocked", "repo": repo, "stage": current,
+                        "reason": "Autonomous author requires operation-bound implementation policy"}
+            result = implementation.advance(project, contract, repo, host, executable)
+        elif current in {"implemented", "edited-unverified"}:
+            matrix_refresh = None
+            if value.get("workflow") == "fix" and value.get("_fix_amendments"):
+                refreshed = load("autonomous_matrix_refresh").advance(project, contract, repo, host, executable)
+                if refreshed.get("status") != "ready":
+                    return {**refreshed, "repo": repo, "deadline_at": deadline.isoformat()}
+                if refreshed.get("phase_id") is not None:
+                    matrix_refresh = refreshed
+            if (value.get("telemetry_policy", {}).get("agent_gate_repair_required") and not value.get("from_review")
+                    and not value.get("slice_schedules", {}).get(repo)):
+                result = (gate_repair.advance(project, contract, repo, host, executable, matrix_refresh=matrix_refresh)
+                          if matrix_refresh else gate_repair.advance(project, contract, repo, host, executable))
+            else:
+                result = (gates.advance(project, contract, repo, kind="pre-review", matrix_refresh=matrix_refresh)
+                          if matrix_refresh else gates.advance(project, contract, repo, kind="pre-review"))
+        elif current == "pre-review-passed":
+            result = review.advance(project, contract, repo, host, executable, verify_models=True)
+        elif current == "needs-fix" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
+            if not value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+                return {"status": "blocked", "repo": repo, "stage": current,
+                        "reason": "Autonomous slice recovery requires operation-bound authors"}
+            result = load("autonomous_slice_repo_repair").advance(project, contract, repo, host, executable,
+                                                                  verify_models=True)
+        elif current == "needs-fix" and not value.get("from_review") and not value.get("slice_schedules", {}).get(repo):
+            if not value.get("telemetry_policy", {}).get("agent_repair_required"):
+                return {"status": "blocked", "repo": repo, "stage": current,
+                        "reason": "Autonomous repair requires operation-bound repair policy"}
+            result = repair.advance(project, contract, repo, host, executable)
+        elif current in {"reviewed", "reviewed-with-findings"}:
+            if (value.get("telemetry_policy", {}).get("agent_gate_repair_required") and not value.get("from_review")
+                    and not value.get("slice_schedules", {}).get(repo)):
+                result = gate_repair.advance(project, contract, repo, host, executable)
+            else:
+                result = gates.advance(project, contract, repo)
+        elif current == "gates-passed" and value.get("telemetry_policy", {}).get("agent_checker_required"):
+            if (value.get("telemetry_policy", {}).get("agent_plan_gap_required") and not value.get("from_review")
+                    and value.get("slice_schedules", {}).get(repo)):
+                result = load("autonomous_slice_plan_gap").advance(project, contract, repo, host, executable)
+            elif (value.get("telemetry_policy", {}).get("agent_plan_gap_required") and not value.get("from_review")
+                    and not value.get("slice_schedules", {}).get(repo)):
+                result = gate_repair.advance(project, contract, repo, host, executable, kind="plan-gap")
+            else:
+                result = assessment.advance(project, contract, repo, host, executable)
+        else:
+            return {"status": "blocked", "repo": repo, "stage": current,
+                    "reason": "Autonomous handling for this lifecycle stage is not implemented"}
+        return {**result, "repo": repo, "deadline_at": deadline.isoformat()}
+    completion = contract.parent / "completion.json"
+    runtime.guard(contract, [completion])
+    review.helper(project, "complete", "--contract", contract, "--out", completion)
+    return completion_step(project, contract, value, host, executable)
+
+
+def completion_step(project, contract, value, host, executable):
+    result = completion_status(contract, value)
+    active = contract.parent / "archive/active-transaction.json"
+    runtime.guard(contract, [active])
+    if result.get("status") != "completed" and review.phase.artifact_exists(active):
+        return archive_publication.advance(project, contract, value, verify_completion=completion_status)
+    if result.get("status") == "blocked" and result.get("stage") == "archive":
+        reviewed = archive_review.advance(project, contract, host, executable, verify_completion=completion_status)
+        if (reviewed.get("status") == "blocked" and reviewed.get("stage") == "archive"
+                and reviewed.get("selection_path") and not reviewed.get("unresolved_indexes")):
+            return archive_publication.advance(project, contract, value, verify_completion=completion_status,
+                preparation_path=reviewed["preparation_path"], inventory_path=reviewed["indexes_path"],
+                selection_path=reviewed["selection_path"])
+        return reviewed
+    return result
+
+
+def completion_status(contract, value):
+    """Reconcile a published certificate with current source and sealed history."""
+    path = contract.parent / "completion.json"
+    runtime.guard(contract, [path])
+    certificate = workflow.guarded_load(path, value)
+    if (not isinstance(certificate, dict) or certificate.get("schema_version") != 2
+            or certificate.get("run_id") != value["run_id"] or certificate.get("workflow") != value["workflow"]
+            or certificate.get("status") != "completed" or not isinstance(certificate.get("repos"), dict)
+            or set(certificate["repos"]) != set(value["repos"])
+            or not isinstance(certificate.get("artifact_hashes"), dict)):
+        raise ValueError("Invalid autonomous completion certificate")
+    seals = certificate["artifact_hashes"]
+    for name, digest in seals.items():
+        artifact = Path(name)
+        if not artifact.is_absolute() or not isinstance(digest, str):
+            raise ValueError("Invalid completion artifact seal")
+        runtime.guard(contract, [artifact])
+        if workflow.guarded_sha(artifact, value) != digest:
+            raise ValueError("Completion artifact changed after certification")
+    if seals.get(str(contract)) != workflow.guarded_sha(contract, value):
+        raise ValueError("Completion certificate does not bind the contract")
+    pending_archive_reconciliation = False
+    for repo in value["repos"]:
+        audit = workflow.validate_history(str(contract), repo)
+        events = workflow.history(contract.parent / repo, value)
+        if not events or events[-1][2].get("status") != "verified":
+            raise ValueError("Completion repository is not verified")
+        state_path, latest = events[-1][1:]
+        entry = certificate["repos"][repo]
+        if (not isinstance(entry, dict) or entry.get("state_path") != str(state_path)
+                or audit.get("state_sha256") != seals.get(str(state_path))
+                or any(seals.get(name) != digest for name, digest in latest.get("artifact_hashes", {}).items())):
+            raise ValueError("Completion certificate does not bind current repository history")
+        scope = sorted(set(latest.get("scope", [])) | set(latest.get("source_scope", [])))
+        final = workflow.fresh(value, repo, latest["source_manifest"], scope, latest.get("excludes", []))
+        pending_archive_reconciliation |= bool(workflow.fresh_non_git_inventory(
+            value, repo, latest, allow_pending_archive=value.get("workflow") == "ship"))
+        if entry.get("source_fingerprint") != final["fingerprint"]:
+            raise ValueError("Completion source changed after certification")
+        if value.get("deliverables", {}).get(repo):
+            deliveries = workflow.delivery_status(value, repo, latest)
+            if any(item.get("status") != "verified" for item in deliveries):
+                raise ValueError("Completion deliverables are no longer verified")
+        if value.get("external_stores") or value.get("telemetry_policy", {}).get("local_input_binding_required"):
+            inputs = workflow.check_input_status(value, repo, latest)
+            if any(item.get("status") != "verified" for item in inputs):
+                raise ValueError("Completion check inputs are no longer verified")
+        if any(item.get("consumer") == repo for item in value.get("repo_handoffs", [])):
+            handoff_paths = workflow.validate_repo_handoff_consumption(value, repo, latest)
+            if any(seals.get(name) != workflow.guarded_sha(name, value) for name in handoff_paths):
+                raise ValueError("Completion handoff is not sealed")
+    if value.get("external_stores"):
+        workflow.confirm_completion_versions(value, certificate["repos"])
+    if value["workflow"] == "ship":
+        if value.get("_archive"):
+            archived = workflow.verify_archived_plan(contract, value)
+            if archived.get("status") == "archived":
+                return {"status": "completed", "archive_status": "archived", "archive_path": archived["archive_path"],
+                        "publication_path": archived["publication_path"], "certificate_path": str(path)}
+            return {"status": "blocked", "stage": "archive-recovery", "reason": "Archive publication requires recovery",
+                    "certificate_path": str(path)}
+        if pending_archive_reconciliation:
+            return {"status": "blocked", "stage": "archive", "reason": "Archive metadata changed; independent review must reconcile it",
+                    "certificate_path": str(path)}
+        scoped = archive_review.scope_status(contract, value, workflow.guarded_sha(path, value))
+        if scoped is not None:
+            return scoped
+        return {"status": "blocked", "stage": "archive", "reason": "Autonomous plan archival is not implemented",
+                "certificate_path": str(path)}
+    return {"status": "completed", "certificate_path": str(path)}

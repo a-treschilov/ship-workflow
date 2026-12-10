@@ -20,14 +20,189 @@ Open the project in Claude Code or Codex with custom agent roles enabled. Give t
 
 After completion, inspect `git status` and `git diff`, then run `./ship-view` from the project root to see the run and its completion certificate. The workflow checks host capabilities, prepares a contract, independently reviews changes and runs the required checks.
 
+## Autonomous mode: current limits
+
+New `/ship` and `/fix` runs use the autonomous controller. Parallel slice batches and sliced cross-repository
+handoffs are not automated; unsupported plans are rejected during preparation rather than silently narrowed.
+Existing runs retain their original history and recovery instructions, and explicit `--from-review` uses the
+historical workflow. See the [protocol](workflows/ship-fix/PROTOCOL.md) for supported operations and recovery.
+
+An active supervising host agent diagnoses blockers and applies available authorized corrections. The detached
+controller alone cannot resolve arbitrary failures; external dependencies and unsupported operations may still
+require intervention. Completion continues to require review, checks and independent assessment.
+
 Related ship and fix runs preserve review-fix budgets through stable work-item identifiers and explicit,
 audited continuity. The protocol describes recovery when independent run histories omitted that continuity.
 The protocol also describes continuing a blocked repository review fix from recorded partial edits and
 continuing an unsuccessful reserved retry against the unchanged source with fresh finding evidence.
 Budget reports and the run digest show reserved retry passes and their observed phase status.
+Phase ends can also bind a recorded host agent operation and its actual response. A complete response recovered
+after a worker interruption retains an unknown process exit code and remains subject to ordinary review and gates.
+The run's operation records retain the task prompt, role snapshot, host stdout and stderr, and worker startup
+diagnostics for recovery.
+Capsules can use a named output so an interrupted publication can be retried without replacing existing evidence.
+Repair tasks can record source-bound evidence against finding IDs in their current sealed review.
+Read-only reviewers can return their review and static observations for validation and recording in the run.
+Contracts can require the source-bound reviewer operation with `telemetry_policy.agent_review_required`.
+For supported unsliced runs, `telemetry_policy.agent_implementation_required` binds the implemented state to
+the observed author operation, original run metadata, artifact task and capsule.
+An initial author's technical failure, reported interruption or handoff with an invalid artifact path can be retried
+within the authorized limit, including after partial edits. Invalid paths are not opened for classification.
+The controller scope-checks and snapshots the work, binds each retry to its predecessor and gives the next author
+the recorded context. A reported substantive blocker is retained for resolution.
+New autonomous contracts also preserve a complete permitted starting inventory for non-Git repositories. This
+lets the controller detect unregistered files and preserve original regular-file and symlink state while a later
+author reconciles recognized in-scope work. Scope reconciliation has a separate bounded retry budget and does not
+replace independent review or acceptance. Large non-Git repositories require time and disk space to preserve and
+verify the inventory; special filesystem objects are observed by type and identity, without reading their contents.
+Slice scope enumeration excludes Git metadata and real workflow-history directories, while retaining symlinks at
+reserved history paths as observable source entries.
+Controller status retains the scope-reconciliation budget and any unregistered paths when a retry limit is reached.
+When the setup planner requests slicing, the autonomous bootstrap consults an independent read-only slicer before
+creating the run. The controller validates a sequential schedule against every mandatory criterion, records the
+observed slicer operation and its exact inputs, and retries invalid recommendations within the proposal revision
+limit. A slicing requirement explicitly stated by the user remains binding during revisions. Supported sliced runs
+retain first-touch baselines and independently review each slice, integrate accepted
+slices, and repeat whole-repository checks, review and requirement assessment. Technical failures can resume an
+author or a review repair from a sealed partial checkpoint. New non-Git and Git runs can reconcile a recognized
+unregistered in-scope edit by an initial author against sealed source observations and preserved baselines;
+unfamiliar work remains protected.
+For new sliced Git runs, initialization records the source in approved slice write scopes and preserves existing
+files there before any author starts. This includes ignored files and may require additional disk space; read
+exclusions still apply.
+New unsliced Git runs preserve a complete permitted initial worktree, including ignored files. Git-invisible
+changes outside the certified source remain protected; before an unsliced author or repair starts, their current contents
+are copied into phase-bound storage. This can increase initialization time and disk usage.
+An explicitly failed slice pre-review check is retried within the technical budget. When complete recorded
+evidence confirms a persistent failure, the controller reserves a repository gate-fix attempt and resumes the
+slice author to repair it. Registered partial edits can be resumed after a technical interruption. In new non-Git
+runs the author can also reconcile recognized unregistered in-scope edits against the preserved initial inventory;
+unfamiliar work is preserved. The changed slice must pass fresh checks and independent review. Unsupported or
+incomplete checks, unresolved ownership, exhausted budgets and an unavailable original author still stop with their evidence.
+For supported whole-repository review findings after slice acceptance, the controller reserves one repository
+review-fix pass, routes findings to the original slice authors and rechecks affected dependent slices. It binds
+each repair and its evidence to the original authorization, then runs a fresh whole-repository review. Technical
+failures can resume registered partial edits without resetting the retry or review budget. An author launch that
+never recorded intent can be retried when its complete source observation remains unchanged. If a fresh review finds
+another issue in an owning slice, its original author can repair it and recheck the original repo finding against
+the new source. When several authors repair distinct slices, the last author separately rechecks all original
+findings on the combined source, and repeats that verification after its own additional slice repair. In new Git
+and non-Git runs, an interrupted or completed author can reconcile a new, modified or deleted unregistered file when its approved slice
+ownership is unique, its initial inventory and phase observations agree, and the same author recognizes it.
+The accepted slice and repo scope then include that file and require fresh checks and independent reviews.
+Deletions require an unchanged initial file and its preserved baseline. Unknown or shared ownership, unfamiliar work and stale finding evidence still require
+resolution. Parallel batches and sliced cross-repository handoffs are not yet automated.
+When the controller stops, the supervising host agent investigates the recorded blocker and applies an available
+authorized correction before resuming the same run. It preserves the run history, source ownership and evidence
+requirements; external dependencies and unsupported operations can still require intervention. This diagnosis
+requires the supervising host agent to be active; the detached controller does not itself perform these corrections.
+For completed reviewer and supported repair-author operations that explicitly report a blocker, status includes
+the reported reason; the operation remains blocked and its full recorded evidence remains available for diagnosis.
+Approved fix requirements added after a slice schedule remain unverified at integration. If the independent checker
+finds a gap, each original slice author examines their approved write scope in dependency order; fresh slice and
+repository checks, review and independent assessment still determine completion. Changes outside those scopes
+remain subject to the existing scope and ownership rules.
+`telemetry_policy.agent_repair_required` similarly binds a supported repository review repair to its
+precheck, author operation, applied findings and capsule. Eligible interrupted or technically failed review
+repairs can resume from their observed partial source within the technical retry budget; every finding still
+requires fresh proof and a subsequent independent review.
+`telemetry_policy.agent_gate_repair_required` binds supported unsliced pre-review and gate repairs to the failed checks,
+the separate gate budget, author operation and resulting capsule. Eligible unsubmitted gate and plan-gap author
+attempts can resume from their recorded partial work within the technical retry budget, followed by fresh checks and review.
+New `/ship` and `/fix` requests use the
+autonomous controller by default, but unsupported phases and genuine external blockers remain visible. Legacy non-Git runs without the complete inventory
+cannot discover an unregistered new file outside enumerated paths, so their review coverage can miss such a file.
+`telemetry_policy.agent_checker_required` requires an independent checker operation for verified assessments;
+the partial scheduler can dispatch that checker after gates and audit its recorded response, including supported
+returned static observations. Unmet or unverified criteria are retained as a gap assessment rather than certified.
+`telemetry_policy.agent_plan_gap_required` binds supported repairs of those gaps to the assessment,
+the review-fix budget and the actual author operation. For sliced work, the controller resumes the original
+contributing authors, rechecks affected dependent slices, then repeats repository review, gates and assessment.
+An explicitly authorized `autonomy` contract can set repository, slice and gate repair limits while carrying
+forward previously spent work. The internal repository-review step also applies its technical retry limit.
+The partial scheduler binds its deadline to the original run start and terminates repository-locked process groups
+at that deadline, retaining their locks until exit and leaving partial work for recovery.
+An independent supervisor guard also bounds a stuck controller or synchronous helper. A stop request or controller
+crash ends that controller's unguarded process group while separately guarded operations remain available for
+reconciliation. After an unexpected controller exit, the guard restarts it within the existing state-bound technical
+budget. Unexpected guard exits use a separate durable run-wide technical budget; exhaustion stops the controller
+without certifying the run.
+It can run supported declared preflight probes from an initialized state, while several lifecycle stages are
+not yet automated. New autonomous contracts also allow bounded preflight rechecks after an active supervising
+agent records an environment correction; the recheck must actually pass and earlier attempts remain auditable.
+Unexpected controller exceptions are recorded and retried up to `autonomy.technical_retries` for the same
+observed lifecycle state, including across controller restarts. A new durable state gets its own bounded allowance;
+source drift alone does not reset it. A reported blocker remains a blocker, and only the normal evidence checks
+can establish completion. Unexpected bootstrap exceptions receive a separate bounded retry per proposal revision,
+with the original input and authorization preserved.
+For a prepared contract, an explicitly supplied, contract-bound scope descriptor also permits the
+internal scheduler to validate setup and initialize source and baselines. `ship_run.py prepare` can create the
+run and contract from a structured proposal and the caller's explicit authorization and repository mapping;
+the plan-checker proposal mode can suggest that structure from the approved input.
+`ship_run.py proposal-context` returns the exact plan or fix request, its hash and an incomplete proposal
+skeleton under the caller's read policy; it does not create a run or perform the extraction.
+Its `--format prompt` form prepares a handoff for the read-only plan-checker proposal mode; it does not dispatch
+that role. `ship_run.py propose` starts or rejoins the role and returns an untrusted proposal. `auto-step`
+continues from that proposal through preparation and controller start, but the caller must repeat it while
+the proposal operation is running. `auto` runs that preparation loop in the background and can be called
+again with the same input to observe the bootstrap and retrieve the controller contract path.
+After controller start, repeated `auto` and direct `status` calls revalidate completed run evidence before
+reporting success.
+For ship, the controller also records an independent inventory of the entire approved plan against the
+completion evidence and reports any pending requirements. If only out-of-scope requirements remain, it reports
+the selected scope completed and leaves the plan active. For a fully covered plan under `plans/`, it prepares an
+immutable archive preview with rebased
+links and inventories possible referring Markdown documents without changing them. UTF-8 and BOM-marked UTF-16
+and UTF-32 indexes retain their encoding; large files are processed incrementally. Ambiguous mentions, unsupported
+encodings and exceptionally long lines are inspected by an independent checker, which selects actual indexes or
+reports unresolved cases. When all references are resolved and the changes do not invalidate certified inputs,
+the controller archives the plan and updates selected indexes through a recoverable transaction. Archived status
+revalidates the original certificate and checker evidence; the same `auto` request can rejoin the archived run.
+After publication, later index edits do not invalidate the historical archive proof.
+Publication requires filesystem support for exclusive renames and atomic index exchanges. A transaction-owned
+witness remains in run history, or beside the archived plan if run-local placement is unavailable.
+`auto-status` observes the saved bootstrap directory using its original repository mapping and read policy,
+without reopening the plan or starting a worker.
+The non-resetting 24-hour deadline starts with preparation and carries through the lifecycle run.
+An invalid proposed contract can be revised up to three times before a run is created; revisions retain the
+original input and share the technical retry budget.
+Automatic bootstrap also asks for revision when its executor cannot run a declared check. Static inspection
+and other unsupported checks still block if an equivalent executable check cannot be established.
+For new autonomous contracts, declared local check inputs are snapshotted and rechecked before a result is
+reported complete, including inputs outside the changed source scope.
+Supported unsliced pre-review also snapshots declared deliverables and binds them to the check evidence.
+Explicitly independent repositories can be processed sequentially. New multi-repository contracts capture all
+initial repository states before starting implementation. The scheduler can
+also process declared local producer-to-consumer handoffs when every required dependency is represented by a
+bound handoff and executable gates. Consumer verification and completion check the accepted criterion and gate
+input against the producer artifact; consumer repairs retain and recheck the same handoff under repository locks.
+Automatic bootstrap accepts these declared handoffs and a mandatory cross-repository criterion owned by the
+last participant when every earlier participant has a direct handoff to that owner. Its independent checker
+binds and rechecks every participating source version. Other coupled contracts, external stores and sliced
+handoffs are not yet scheduled automatically.
+When preparation finds one exactly matching autonomous run, it returns that existing contract so its history
+and budget can be continued. Ambiguous or different related work is reported without creating a duplicate run.
+
+For a prepared autonomy contract and scope descriptor, the partial detached controller can be operated from the
+project root with standalone commands:
+
+```bash
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py start --contract /absolute/path/contract.json --host codex --executable /absolute/path/to/codex
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py status --contract /absolute/path/contract.json
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py stop --contract /absolute/path/contract.json
+python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /absolute/path/contract.json
+```
+
+`stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
+on resume. These commands operate on an existing contract; the default `/ship` and `/fix` entry points use
+`auto` to start or rejoin the bootstrap and controller.
+`ship_run.py launch` accepts the same proposal inputs as `prepare` plus `--host` and `--executable`, then starts
+or rejoins the detached controller. See [Development](docs/DEVELOPMENT.md) for the proposal inputs.
+It also permits the executor to select a validated slice schedule using that prior authorization.
 The digest includes the latest state hash and pending or stale bindings. Check runners accept `--format json`
 for per-check results and references to their logs and evidence. The run analyzer reports Codex requests after
 wait timeouts and estimated orchestrator cost per closed agent phase when the relevant measurements are available.
+Check IDs that cannot safely be used as file names receive isolated artifact paths while remaining unchanged in evidence.
 
 Contracts can declare read exclusions, stage deliverables by slice or whole-repo review, and bind large
 deliverables and check inputs in an approved external STORE through streaming hashes. Source capture applies
@@ -71,8 +246,8 @@ The result is a reviewed, verified, uncommitted working tree for a human to insp
 
 - Python 3.11 or newer, standard library only.
 - `git` and a POSIX shell (`bash`).
-- Claude Code or Codex for interactive use. The protocol and helpers can be driven by another host that can
-  run shell commands, dispatch agents, and ask the user for decisions.
+- A configured Claude Code or Codex executable for the default autonomous controller. The protocol and
+  helpers can also be driven interactively by a compatible host when continuing historical work.
 - A project directory with an `.agents/` directory. Create it with `mkdir -p .agents` if the project does not
   have one yet.
 
@@ -128,12 +303,16 @@ completion certificates show inherited and local usage, their sum and the remain
 
 New runs are created with the workflow's `init-run` helper; `validate-run` records setup success or failure
 before preflight. An interrupted setup can remain open, and a failed setup does not count as a passed check.
-Large ship plans can record a slicer proposal and obtain human schedule approval before publishing the contract.
+Large plans can record a slicer proposal and obtain a schedule decision from the user or from an executor acting
+under the user's prior autonomy authorization before publishing the contract.
 When a frozen setup-only contract needs replacement, `replace-setup` preserves its artifacts and binds a new
 contract to it. The successor carries the audited budgets of all related lifecycle histories. See the
 [replacement procedure](workflows/ship-fix/PROTOCOL.md#replacing-a-setup-only-run).
 For a started multi-repository fix, approved omitted requirements can be recorded as a separate run-bound
-amendment. The added criteria need new evidence and independent acceptance. See
+amendment. For supported unsliced autonomous fixes, the controller refreshes missing requirement mappings,
+runs source-bound checks, and repeats independent review and assessment; it can reopen a verified repository
+when a later approved mandatory addition applies. A mapping can state that an addition is not implemented; it
+remains unverified until the independent assessment and any needed repair. The added criteria need new evidence and independent acceptance. See
 [adding requirements to a started multi-repository fix](workflows/ship-fix/PROTOCOL.md#adding-requirements-to-a-started-multi-repository-fix).
 Use `replace-setup --check` to inspect a proposed replacement before publication.
 Closed unsuccessful repair attempts can be reconciled when their recorded source observations and subsequent

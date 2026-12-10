@@ -127,7 +127,7 @@ def record(payload, host):
         role = args.get("subagent_type") if host == "claude" else args.get("agent_type")
         role = role if isinstance(role, str) and role in {"implementer", "reviewer", "plan-checker", "slicer"} else None
         if role is None:
-            role = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer",
+            role = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer", "matrix-refresh": "implementer",
                     "review": "reviewer", "checker": "plan-checker", "slicer": "slicer"}.get(start.get("phase"))
         configured_model = store.configured_model(root, scripts, state.guard_excluded_paths, state.capture_open,
                                                   policy, role, host)

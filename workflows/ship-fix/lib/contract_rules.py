@@ -159,19 +159,67 @@ def validate_contract_checks(
             state.text(item, "rubric pass")
 
 
+def validate_autonomy(value, *, state, require):
+    if "autonomy" not in value:
+        require("autonomy_deadline_at" not in value, "Autonomous deadline requires authorization")
+        return
+    policy = value["autonomy"]
+    fields = {"approved_by", "user_authorization", "approved_at", "review_fix_limit", "slice_review_fix_limit",
+              "gate_fix_limit", "technical_retries", "deadline_seconds"}
+    optional = {"scope_reconciliation_retries", "preflight_recovery_retries"}
+    require(isinstance(policy, dict) and fields <= set(policy) <= fields | optional,
+            "Invalid autonomy authorization")
+    require(policy.get("approved_by") == "user", "Autonomy requires user authorization")
+    state.text(policy.get("user_authorization"), "autonomy user authorization")
+    state.timestamp(policy.get("approved_at"))
+    for field in ("review_fix_limit", "slice_review_fix_limit", "gate_fix_limit", "technical_retries"):
+        require(type(policy.get(field)) is int and policy[field] >= 0, f"Invalid autonomy {field}")
+    if "scope_reconciliation_retries" in policy:
+        require(type(policy["scope_reconciliation_retries"]) is int and policy["scope_reconciliation_retries"] >= 0,
+                "Invalid autonomy scope_reconciliation_retries")
+    if "preflight_recovery_retries" in policy:
+        require(type(policy["preflight_recovery_retries"]) is int and policy["preflight_recovery_retries"] >= 0,
+                "Invalid autonomy preflight_recovery_retries")
+    require(type(policy.get("deadline_seconds")) is int and policy["deadline_seconds"] > 0,
+            "Invalid autonomy deadline_seconds")
+    if "autonomy_deadline_at" in value:
+        deadline = state.timestamp(value["autonomy_deadline_at"])
+        require(deadline >= state.timestamp(policy["approved_at"]),
+                "Autonomous deadline precedes authorization")
+
+
 def validate_contract_header(value, path, *, state, require, version):
     """Validate the contract identity, repositories and declared read exclusions."""
     require(value.get("schema_version") == version, "Expected workflow contract v2")
     require(value.get("workflow") in {"ship", "fix"}, "Invalid workflow")
     state.relative_path(value.get("run_id"))
     require(path.parent.name == value["run_id"], "Contract/run directory mismatch")
+    validate_autonomy(value, state=state, require=require)
     if "telemetry_policy" in value:
         policy = value["telemetry_policy"]
         require(isinstance(policy, dict), "telemetry_policy must be an object")
         require(type(policy.get("repair_phase_required")) is bool,
                 "telemetry_policy.repair_phase_required must be boolean")
-        for flag in ("end_reason_required", "run_local_seals"):
+        for flag in ("end_reason_required", "run_local_seals", "agent_review_required", "agent_implementation_required",
+                     "agent_repair_required", "agent_gate_repair_required", "agent_checker_required", "agent_plan_gap_required",
+                     "local_input_binding_required", "agent_deliverable_binding_required", "agent_handoff_binding_required",
+                     "non_git_inventory_required", "cross_repo_checker_binding_required", "agent_slice_implementation_required"):
             require(type(policy.get(flag, False)) is bool, f"telemetry_policy.{flag} must be boolean")
+        if policy.get("agent_plan_gap_required"):
+            require(policy.get("repair_phase_required") and policy.get("agent_checker_required") is True,
+                    "Bound plan-gap repair requires repair telemetry and an operation-bound checker")
+        if policy.get("agent_deliverable_binding_required"):
+            require(policy.get("agent_checker_required") is True,
+                    "Bound checker deliverables require an operation-bound checker")
+        if policy.get("cross_repo_checker_binding_required"):
+            require(policy.get("agent_checker_required") is True,
+                    "Cross-repository checker bindings require an operation-bound checker")
+        if policy.get("agent_handoff_binding_required"):
+            require(policy.get("agent_implementation_required") is True,
+                    "Bound repository handoffs require an operation-bound implementer")
+        if policy.get("agent_slice_implementation_required"):
+            require(policy.get("agent_implementation_required") is True and policy.get("agent_review_required") is True,
+                    "Bound slice implementation requires operation-bound implementer and reviewer policies")
     # Absent means resume (legacy behaviour): repairs go to the same author session.
     require(value.get("author_rotation", "resume") in {"capsule", "resume"}, "author_rotation must be capsule or resume")
     repos = value.get("repos")

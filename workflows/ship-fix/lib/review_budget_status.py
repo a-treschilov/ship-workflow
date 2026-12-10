@@ -18,6 +18,8 @@ class ReviewBudgetStatusAccess(NamedTuple):
     history: Any
     manifest: Any
     pending_repo_recovery: Any
+    pending_slice_repo_recovery: Any
+    pending_slice_plan_gap: Any
     pending_slice_recovery: Any
     prior_lifecycle_event: Any
     read_policy: Any
@@ -117,8 +119,20 @@ def review_budget_status(contract_path, repo, slice_id=None, *, access):
             "grants": grants, "status": "valid"}
     if slice_id is None:
         reservation = pending_repo_recovery(contract_file, value, repo, events)
+        slice_reservation = access.pending_slice_repo_recovery(contract_file, repo)
+        gap_reservation = access.pending_slice_plan_gap(contract_file, repo)
+        require(sum(bool(item) for item in (reservation, slice_reservation, gap_reservation)) <= 1,
+                "Competing repo repair reservations")
         if reservation:
             result.update(repo_recovery_reservation_status(contract_file, value, reservation))
+            result["remaining_passes"] = max(0, result["remaining_passes"] - 1)
+            result["exhausted"] = result["remaining_passes"] == 0
+        if slice_reservation:
+            result.update(reserved_passes=1, reserved_slice_recovery_path=slice_reservation["path"])
+            result["remaining_passes"] = max(0, result["remaining_passes"] - 1)
+            result["exhausted"] = result["remaining_passes"] == 0
+        if gap_reservation:
+            result.update(reserved_passes=1, reserved_slice_plan_gap_path=gap_reservation["path"])
             result["remaining_passes"] = max(0, result["remaining_passes"] - 1)
             result["exhausted"] = result["remaining_passes"] == 0
     if slice_id is not None:

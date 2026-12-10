@@ -19,11 +19,22 @@ class TransitionAuditAccess(NamedTuple):
 
 class RecoveryAuditAccess(NamedTuple):
     applied_findings: Callable[..., Any]
+    audit_agent_implementation: Callable[..., Any]
+    audit_agent_repair: Callable[..., Any]
+    audit_agent_gate_repair: Callable[..., Any]
+    audit_agent_review: Callable[..., Any]
+    audit_agent_assessment: Callable[..., Any]
+    audit_agent_matrix_refresh: Callable[..., Any]
+    audit_autonomy_scope: Callable[..., Any]
+    audit_non_git_inventory: Callable[..., Any]
+    audit_git_worktree_inventory: Callable[..., Any]
     bound: Callable[..., Any]
     check_event_seals: Callable[..., Any]
     event_manifest: Callable[..., Any]
+    guarded_load: Callable[..., Any]
     require: Callable[..., Any]
     slice_repair_recovery: Callable[..., Any]
+    slice_plan_gap_recovery: Callable[..., Any]
     validate_repo_finding_freshness: Callable[..., Any]
     validate_repo_partial_retry: Callable[..., Any]
 
@@ -54,6 +65,9 @@ def audit_transition_counters(
     expected_review_fixes, expected_gate_fixes, expected_round = 0, 0, 0
     prior_status = None
     for index, (_, event_path, event) in enumerate(events):
+        if index == 0 and value.get("autonomy") is not None:
+            require(state.timestamp(value["autonomy"]["approved_at"]) <= state.timestamp(event["at"]),
+                    "Autonomy authorization postdates lifecycle work")
         status = event.get("status")
         fix_registration = str(event_path) in registration_states
         require(
@@ -74,7 +88,11 @@ def audit_transition_counters(
         gate_correction = status == prior_status == "gates-passed" and bool(
             event.get("gate_correction_reason")
         )
-        binding_recheck = index and recorded_binding_recheck(value, repo, event, events[index - 1][2])
+        binding_recheck = index and recorded_binding_recheck(value, repo, event, events[index - 1][2],
+                                                             contract_path=contract_file, events=events[:index])
+        slice_gate_reservation = (index and status == prior_status and status in {"ready", "gates-passed"}
+                                  and event.get("slice_gate_reservation") is not None
+                                  and event.get("slice_gate_reservation") != events[index - 1][2].get("slice_gate_reservation"))
         requirement_registration = (
             status == prior_status == "ready"
             and event.get("amendment_applied") is True
@@ -96,6 +114,10 @@ def audit_transition_counters(
         if prior_status is not None:
             require(
                 status in transitions.get(prior_status, set())
+                or (prior_status in {"implemented", "edited-unverified"} and status == "edited-unverified"
+                    and event.get("action") == "gate-fix" and event.get("gate_repair_task_path") is not None
+                    and not value.get("slice_schedules", {}).get(repo) and not value.get("from_review")
+                    and value.get("telemetry_policy", {}).get("agent_gate_repair_required") is True)
                 or status in terminal
                 or (
                     prior_status == "capped"
@@ -108,6 +130,7 @@ def audit_transition_counters(
                 or gate_correction
                 or requirement_registration
                 or binding_recheck
+                or slice_gate_reservation
                 or fix_registration,
                 "Invalid historical lifecycle transition",
             )
@@ -136,6 +159,8 @@ def audit_transition_counters(
                 expected_review_fixes += 1
             else:
                 expected_gate_fixes += 1
+        if slice_gate_reservation:
+            expected_gate_fixes += 1
         if (
             status in {"needs-fix", "reviewed"}
             and not event.get("budget_grant_applied")
@@ -163,7 +188,7 @@ def audit_transition_counters(
     return expected_gate_fixes
 
 
-def audit_recovery_seals(contract_file, value, repo, events, *, access):
+def audit_recovery_seals(contract_file, value, repo, events, *, access, registration_states=()):
     """Verify historical recovery artifacts and return the audited seals."""
     applied_findings = access.applied_findings
     bound = access.bound
@@ -171,13 +196,29 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access):
     event_manifest = access.event_manifest
     require = access.require
     slice_repair_recovery = access.slice_repair_recovery
+    slice_plan_gap_recovery = access.slice_plan_gap_recovery
     validate_repo_finding_freshness = access.validate_repo_finding_freshness
     validate_repo_partial_retry = access.validate_repo_partial_retry
     inherited = {}
     verified_seals = {}
-    for index, (_, _, event) in enumerate(events):
+    inventory_cache = {}
+    for index, (_, event_path, event) in enumerate(events):
         bound(value, repo, event)
         check_event_seals(value, repo, event, inherited, verified=verified_seals)
+        # A validated amendment registration copies the preceding lifecycle
+        # state; it is not a second execution of that state's agent operation.
+        if str(event_path) in registration_states:
+            inherited = event.get("artifact_hashes", {})
+            continue
+        access.audit_agent_implementation(contract_file, value, repo, events, index)
+        access.audit_agent_repair(contract_file, value, repo, events, index)
+        access.audit_agent_gate_repair(contract_file, value, repo, events, index)
+        access.audit_agent_review(contract_file, value, repo, None, events, index)
+        access.audit_agent_assessment(contract_file, value, repo, events, index)
+        access.audit_agent_matrix_refresh(contract_file, value, repo, events, index)
+        access.audit_autonomy_scope(contract_file, value, repo, events, index)
+        access.audit_non_git_inventory(contract_file, value, repo, events, index, inventory_cache)
+        access.audit_git_worktree_inventory(contract_file, value, repo, events, index, inventory_cache)
         inherited = event.get("artifact_hashes", {})
         repo_recovery = event.get("repo_repair_recovery_path")
         if repo_recovery:
@@ -250,8 +291,6 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access):
             for key in (
                 "initial_manifest",
                 "baseline_dir",
-                "scope_path",
-                "scope",
                 "source_scope_path",
                 "source_scope",
                 "excludes",
@@ -274,12 +313,39 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access):
                 historical_seals=inherited,
                 verified=verified_seals,
             )
+            if "scope" in references:
+                require(event.get("scope_path") == references["scope"]
+                        and event.get("scope") == access.guarded_load(references["scope"], value),
+                        "Historical expanded recovery scope differs")
+            else:
+                require(event.get("scope_path") == previous.get("scope_path")
+                        and event.get("scope") == previous.get("scope"), "Historical recovery changed scope")
             require(
                 event.get("slice_gate_path") == references["slice_gate"]
                 and event.get("applied_path") == references["applied"]
                 and set(seals) <= inherited.keys(),
                 "Historical slice repair recovery proof is not sealed",
             )
+        gap_path = event.get("slice_plan_gap_recovery_path")
+        if gap_path:
+            require(index and event.get("status") == "edited-unverified" and event.get("action") == "plan-gap",
+                    "Invalid historical slice plan-gap recovery transition")
+            previous = events[index - 1][2]
+            for key in ("initial_manifest", "baseline_dir", "source_scope_path", "source_scope", "excludes",
+                        "original_agent_id", "current_author_agent_id", "slice_authors", "review_path",
+                        "review_fingerprint", "scope_amendment_path"):
+                require(event.get(key) == previous.get(key), f"Historical plan-gap recovery changed {key}")
+            references, seals = slice_plan_gap_recovery(contract_file, value, repo, events[:index], gap_path,
+                event["source_manifest"], event_manifest(value, repo, event), historical_seals=inherited, verified=verified_seals)
+            if "scope" in references:
+                require(event.get("scope_path") == references["scope"]
+                        and event.get("scope") == access.guarded_load(references["scope"], value),
+                        "Historical expanded plan-gap scope differs")
+            else:
+                require(event.get("scope_path") == previous.get("scope_path") and event.get("scope") == previous.get("scope"),
+                        "Historical plan-gap recovery changed scope")
+            require(event.get("slice_gate_path") == references["slice_gate"] and set(seals) <= inherited.keys(),
+                    "Historical slice plan-gap recovery proof is not sealed")
     return verified_seals
 
 

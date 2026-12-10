@@ -37,9 +37,11 @@ class DigestAccess(NamedTuple):
     manifest: Any
     matrix: Any
     pending_repo_recovery: Any
+    pending_slice_repo_recovery: Any
     prior_lifecycle_event: Any
     read_policy: Any
     replacement_chain: Any
+    repo_read_excludes: Any
     repo_recovery_reservation_status: Any
     require: Any
     review_budget: Any
@@ -182,8 +184,11 @@ def digest(contract_path, repo, verbose=False, *, access):
             summary["status"] = "failed"
             errors["deliverables"] = "A published deliverable differs from its bound version"
     try:
-        if latest and value.get("external_stores"):
+        if latest and (value.get("external_stores") or value.get("telemetry_policy", {}).get("local_input_binding_required")):
             summary["check_inputs"] = check_input_status(value, repo, latest)
+            if any(row["status"] == "stale" for row in summary["check_inputs"]):
+                summary["status"] = "failed"
+                errors["check_inputs"] = "A check input differs from its bound version"
         declaration = value.get("slice_schedules", {}).get(repo)
         if declaration and has_bound_pre_review(value, repo):
             schedule, _ = checked_slice_schedule(value, repo, declaration["path"])
@@ -214,8 +219,13 @@ def digest(contract_path, repo, verbose=False, *, access):
         budget_summary = {"limit": limit, "used": used,
                           "remaining": max(0, limit - used), "grants": len(grants)}
         reservation = pending_repo_recovery(contract_path, value, repo, events)
+        slice_reservation = access.pending_slice_repo_recovery(contract_path, repo)
+        require(not (reservation and slice_reservation), "Competing repo repair reservations")
         if reservation:
             budget_summary.update(repo_recovery_reservation_status(contract_path, value, reservation))
+            budget_summary["remaining"] = max(0, budget_summary["remaining"] - 1)
+        if slice_reservation:
+            budget_summary.update(reserved_passes=1, reserved_slice_recovery_path=slice_reservation["path"])
             budget_summary["remaining"] = max(0, budget_summary["remaining"] - 1)
         if carried_over:
             budget_summary.update({"historical_used": carried_over,
@@ -246,7 +256,13 @@ def digest(contract_path, repo, verbose=False, *, access):
     if review_path:
         try:
             review_record = guarded_load(absolute_file(review_path, value), value)
-            review_manifest = manifest(value, repo, context["source_manifest"])
+            review_state = next((event for _, _, event in reversed(events)
+                                 if event.get("review_path") == review_path
+                                 and event.get("status") in {"needs-fix", "reviewed"}
+                                 and not event.get("budget_grant_applied") and not event.get("deferral_applied")
+                                 and not event.get("fix_requirement_amendment_applied") and not event.get("is_continuation")), None)
+            require(review_state is not None, "Review has no recorded source state")
+            review_manifest = manifest(value, repo, review_state["source_manifest"])
             prior = [guarded_load(absolute_file(e[2]["review_path"], value), value) for e in events
                      if e[2].get("status") in {"needs-fix", "reviewed"}
                      and not e[2].get("budget_grant_applied")
@@ -269,22 +285,42 @@ def digest(contract_path, repo, verbose=False, *, access):
             final = manifest(value, repo, latest["source_manifest"])
             initial = manifest(value, repo, latest["initial_manifest"])
             additions = value.get("_fix_amendments", [])
+            def artifact_state(field):
+                certified = {"matrix_path": {"implemented", "pre-review-passed"},
+                             "pre_review_evidence_paths": {"pre-review-passed"}}
+                if field in certified:
+                    match = next((event for _, _, event in reversed(events)
+                                  if event.get(field) == latest.get(field)
+                                  and event.get("status") in certified[field]), None)
+                    if match is not None:
+                        return match
+                return next((event for _, _, event in events if event.get(field) == latest.get(field)), latest)
             def artifact_contract(field):
-                source = next((event for _, _, event in events if event.get(field) == latest.get(field)), latest)
+                source = artifact_state(field)
                 applicable = [item for item in additions if timestamp(item["at"]) <= timestamp(source["at"])]
                 excluded = {criterion["id"] for item in additions if item not in applicable
                             for criterion in item["criteria"]}
                 return {**value, "criteria": [item for item in value["criteria"] if item["id"] not in excluded],
                         "_fix_amendments": applicable}
             if latest.get("matrix_path"):
-                matrix(artifact_contract("matrix_path"), repo, latest["matrix_path"], final)
-                evidence["matrix"] = "passed"
+                matrix_state = artifact_state("matrix_path")
+                matrix_manifest = manifest(value, repo, matrix_state["source_manifest"])
+                matrix(artifact_contract("matrix_path"), repo, latest["matrix_path"], matrix_manifest)
+                evidence["matrix"] = ("passed" if state.same_source(matrix_manifest, final, access.repo_read_excludes(value, repo))
+                                      else "pending")
             delivery = None
             if latest.get("deliverable_manifest_path") and staged_deliverables(value, repo):
                 delivery = artifact_reference(latest["deliverable_manifest_path"], value)
             if latest.get("pre_review_evidence_paths"):
-                check_set(value, repo, "pre_review_checks", latest["pre_review_evidence_paths"], final, delivery=delivery)
-                evidence["pre_review_checks"] = "passed"
+                check_state = artifact_state("pre_review_evidence_paths")
+                check_manifest = manifest(value, repo, check_state["source_manifest"])
+                check_delivery = (artifact_reference(check_state["deliverable_manifest_path"], value)
+                                  if check_state.get("deliverable_manifest_path") and staged_deliverables(value, repo)
+                                  else None)
+                check_set(value, repo, "pre_review_checks", latest["pre_review_evidence_paths"], check_manifest,
+                          delivery=check_delivery)
+                evidence["pre_review_checks"] = ("passed" if state.same_source(check_manifest, final, access.repo_read_excludes(value, repo))
+                                                 else "pending")
             if latest.get("gate_evidence_paths"):
                 check_set(value, repo, "required_gates", latest["gate_evidence_paths"], final, delivery=delivery)
                 evidence["required_gates"] = "passed"
@@ -295,7 +331,10 @@ def digest(contract_path, repo, verbose=False, *, access):
             if latest.get("scope_amendment_path"):
                 scope_amendment(contract_path, value, repo, latest["scope_amendment_path"], events, initial)
                 evidence["scope_amendment"] = "passed"
-            summary["checks"]["evidence"] = "passed" if evidence else "empty"
+            if status in {"implemented", "edited-unverified"}:
+                evidence["pre_review_checks"] = "pending"
+            summary["checks"]["evidence"] = ("pending" if "pending" in evidence.values()
+                                                else "passed" if evidence else "empty")
             assessed = artifact_contract("assessment_path") if latest.get("assessment_path") else {"criteria": []}
             assessed_ids = {item["id"] for item in assessed["criteria"]}
             added_ids = {criterion["id"] for item in additions for criterion in item["criteria"]}

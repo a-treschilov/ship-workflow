@@ -1,0 +1,94 @@
+"""Retire check workers that failed before publishing an operation intent."""
+
+import importlib.util
+from pathlib import Path
+
+
+spec = importlib.util.spec_from_file_location("ship_preintent_retirement", Path(__file__).with_name("preintent_retirement.py"))
+retirement = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(retirement)
+
+
+def paths(contract, identifier):
+    root = Path(contract).parent
+    operations = root / "operations"
+    return (operations / (identifier + "-gate-retry.json"), operations / (identifier + "-worker-stderr"),
+            operations / (identifier + "-gate-task.json"), operations / (identifier + "-worker-request.json"),
+            root / "telemetry" / (identifier + "-start.json"))
+
+
+def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, slice_id=None):
+    phase = "pre-review" if identifier.startswith(("auto-pre-review-", "auto-slice-pre-review-")) else "preflight"
+    return decision_for(contract, value, repo, identifier, state_hash, paths(contract, identifier), phase,
+                        workflow=workflow, journal=journal, slice_id=slice_id)
+
+
+def decision_for(contract, value, repo, identifier, state_hash, artifact_paths, phase, *, workflow, journal, slice_id=None):
+    marker, diagnostic, task_path, launch_path, *start_paths = artifact_paths
+    for path in artifact_paths:
+        workflow.guard_path(path, value)
+    task, _ = journal.read(task_path)
+    launch, _ = journal.read(launch_path)
+    if (not isinstance(task, dict) or task.get("id") != identifier or task.get("contract_path") != str(contract)
+            or task.get("state_sha256") != state_hash or task.get("contract_sha256") != workflow.guarded_sha(contract, value)
+            or not isinstance(task.get("state_path"), str)):
+        raise ValueError("Check retry does not bind its source state")
+    if phase is not None:
+        if len(start_paths) != 1:
+            raise ValueError("Check retry has no phase start")
+        start, _ = journal.read(start_paths[0])
+        if (not isinstance(start, dict) or start.get("phase_id") != identifier or start.get("phase") != phase
+                or start.get("event") != "phase-start" or start.get("repo") != repo
+                or start.get("slice_id") != slice_id
+                or start.get("run_id") != value["run_id"] or start.get("workflow") != value["workflow"]):
+            raise ValueError("Check retry does not bind its phase")
+    elif start_paths:
+        raise ValueError("Unexpected check retry phase start")
+    state_path = Path(task["state_path"])
+    expected_dir = Path(contract).parent / repo
+    if slice_id is not None:
+        expected_dir = expected_dir / "slices" / slice_id
+        if task.get("repo") != repo or task.get("slice_id") != slice_id:
+            raise ValueError("Slice check retry task identifies a different slice")
+    if not state_path.is_absolute() or state_path.parent != expected_dir:
+        raise ValueError("Check retry state is outside its repository history")
+    workflow.guard_path(state_path, value)
+    if workflow.guarded_sha(state_path, value) != state_hash:
+        raise ValueError("Check retry state changed")
+    expected = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
+                "stdin_sha256": None, "locks": task["locks"], "policy_contract": str(contract)}
+    if launch != expected:
+        raise ValueError("Check worker launch differs from its task")
+    with journal.open_regular(diagnostic) as handle:
+        if not handle.read():
+            raise ValueError("Check worker has no failure diagnostic")
+    result = {"schema_version": 1, "phase_id": identifier, "state_sha256": state_hash,
+            "task_sha256": journal.file_sha256(task_path), "launch_sha256": journal.file_sha256(launch_path),
+            "diagnostic_sha256": journal.file_sha256(diagnostic)}
+    if start_paths:
+        result["start_sha256"] = journal.file_sha256(start_paths[0])
+    return result
+
+
+def record(contract, value, repo, identifier, state_hash, *, workflow, journal, slice_id=None):
+    marker, *_ = paths(contract, identifier)
+    return retirement.record(contract, value, identifier, marker,
+        lambda: decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal,
+                         slice_id=slice_id),
+        workflow=workflow, journal=journal)
+
+
+def validate(contract, value, repo, identifier, state_hash, *, workflow, journal, live=True, slice_id=None):
+    marker, *_ = paths(contract, identifier)
+    workflow.guard_path(marker, value)
+    stored, _ = journal.read(marker)
+    if stored != decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal,
+                          slice_id=slice_id):
+        raise ValueError("Preflight worker retry evidence changed")
+    if live:
+        status = journal.inspect(Path(contract).parent / "operations", identifier).get("status")
+        if status == "running":
+            raise BlockingIOError("Preflight worker lock is busy")
+        if status != "absent":
+            raise ValueError("Preflight worker is not confirmed absent")
+    return list(map(str, paths(contract, identifier)))
