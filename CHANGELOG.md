@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Delete the source branch after merging a release pull request, and verify its removal.
+
 ## v2.0.0 - 2026-12-11
 
 ### Breaking Changes

@@ -677,7 +677,8 @@ The skill is part of the source checkout. Publishing uses the checkout's GitHub 
 Git and GitHub CLI access.
 
 1. Prepare the dated changelog section on a release branch and open a pull request targeting `main`.
-2. Wait for both required CI checks, merge the pull request, and check out the resulting `main` commit.
+2. Wait for both required CI checks, merge the pull request with source branch deletion, verify the remote branch
+   was deleted, and check out the resulting `main` commit.
 3. The publisher verifies the commit is on the first-parent history of GitHub `main`, runs `make test`,
    creates an annotated tag, installs that tag in a scratch project, and runs `agent_models.py check`.
 4. The publisher pushes the tag and creates and verifies the GitHub Release with `vX.Y.Z` as its title and

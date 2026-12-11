@@ -10,8 +10,9 @@ Read [Development](../../../docs/DEVELOPMENT.md#release) for version selection a
 
 Fetch `origin/main` and prepare a release branch from its current history. Move the requested version's
 `Unreleased` entries into a dated section using the user's current date. Commit the release contents and
-open a pull request targeting `main`. Wait for the required CI checks and merge the pull request. Check out
-the resulting commit on the first-parent history of `origin/main` before invoking the publisher. If resuming
+open a pull request targeting `main`. Wait for the required CI checks and merge the pull request with source
+branch deletion (for GitHub CLI, use `gh pr merge --delete-branch`). Verify the remote branch was deleted; if
+deletion fails, report it and clean it up when safe. Check out the resulting commit on the first-parent history of `origin/main` before invoking the publisher. If resuming
 an existing release, use the same merged commit and preserve published tags and releases.
 
 From the source repository root, run the publisher with the supplied version:
