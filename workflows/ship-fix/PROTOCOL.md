@@ -1296,6 +1296,8 @@ the operation; a changed checkpoint identity or authorization is rejected.
 Every changed or dependent slice needs fresh checks and independent review, after which the scheduler reconstructs
 the repo recovery from real applied evidence and the current gate. The transition consumes the reserved pass once.
 `review-budget` and the digest report the reservation; competing repairs and successor budget carryover cannot use it.
+Concurrent reservation requests rejoin an already published reservation only after validating it against the current
+reviewed state and sealed authorization. A changed review without a valid matching reservation still fails.
 If the independent slice review finds another issue, the scheduler may resume its original author under the slice
 review-fix budget. When that slice owns original repo findings, the author uses a verification-only task to recheck
 those findings against the resulting source; the refreshed evidence is sealed to the same reserved integration.

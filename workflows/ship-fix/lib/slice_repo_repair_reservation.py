@@ -91,8 +91,20 @@ def reserve(contract_path, repo, *, workflow, journal):
     existing = pending(contract, repo, workflow=workflow)
     if existing:
         return {"status": "reserved", **existing}
-    published = authorization.publish(contract, repo, workflow=workflow, journal=journal)
+    try:
+        published = authorization.publish(contract, repo, workflow=workflow, journal=journal)
+    except ValueError as error:
+        if str(error) != "Repo review changed before autonomous authorization":
+            raise
+        existing = pending(contract, repo, workflow=workflow)
+        if existing:
+            return {"status": "reserved", **existing}
+        raise
     if published["status"] != "ready":
+        if published.get("reason") == "Existing repository repair reservation needs recovery":
+            existing = pending(contract, repo, workflow=workflow)
+            if existing:
+                return {"status": "reserved", **existing}
         return published
     value = workflow.contract(str(contract))
     locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
