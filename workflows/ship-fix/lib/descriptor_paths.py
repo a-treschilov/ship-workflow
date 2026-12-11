@@ -129,10 +129,12 @@ def resolve_guarded_pinned(path, names, unknown_roots=(), *, scope=False,
             if stat.S_ISLNK(info.st_mode):
                 links += 1
                 require(links <= 40, "Too many symlinks")
-                target = Path(os.readlink(part, dir_fd=parent_fd))
+                target_text = os.readlink(part, dir_fd=parent_fd)
                 after = os.stat(part, dir_fd=parent_fd, follow_symlinks=False)
-                require(stat.S_ISLNK(after.st_mode) and os.path.samestat(info, after),
+                require(stat.S_ISLNK(after.st_mode) and os.path.samestat(info, after)
+                        and os.readlink(part, dir_fd=parent_fd) == target_text,
                         "Symlink changed while resolving a guarded path")
+                target = Path(target_text)
                 if target.is_absolute():
                     while len(stack) > 1:
                         _, descriptor, _ = stack.pop()

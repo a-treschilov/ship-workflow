@@ -91,6 +91,23 @@ class GuardedResolutionFastTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Symlink changed"):
                 state.guard_excluded_paths(alias / "deep/file", self.policy, pinned=True)
 
+    def test_retargeted_symlink_is_rejected_when_inode_is_reused(self):
+        alias = self.root / "alias"
+        original = os.readlink
+        changed = False
+        def swap(name, *args, **kwargs):
+            nonlocal changed
+            target = original(name, *args, **kwargs)
+            if name == "alias" and kwargs.get("dir_fd") is not None and not changed:
+                changed = True
+                alias.unlink()
+                alias.symlink_to("private", target_is_directory=True)
+            return target
+        with patch.object(os, "readlink", side_effect=swap), patch.object(os.path, "samestat", return_value=True):
+            with self.assertRaisesRegex(ValueError, "Symlink changed"):
+                state.guard_excluded_paths(alias / "deep/file", self.policy, pinned=True)
+        self.assertTrue(changed)
+
     def test_replaced_parent_directory_is_rejected_before_return(self):
         original = os.stat
         changed = False

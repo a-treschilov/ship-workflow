@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.0.0 - 2026-12-10
+## v2.0.0 - 2026-12-11
 
 ### Breaking Changes
 
@@ -15,6 +15,7 @@
 
 ### Improvements
 
+- Detect symlink target changes during guarded path resolution even if the filesystem reuses the inode.
 - Distribute the complete CI test suite across isolated shards on both supported platforms, allocating more
   shards to larger discovery buckets while retaining shared fixtures and requiring every shard to pass. Local
   and CI test commands precompile modules to speed up repeated loading.

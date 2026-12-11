@@ -79,7 +79,8 @@ Guarded artifact access and STORE declaration checks are in `workflows/ship-fix/
 `workflows/ship-fix/lib/store_bindings.py`.
 Descriptor-pinned path and file operations are in `workflows/ship-fix/lib/descriptor_paths.py`.
 Guarded path resolution retains a bounded chain of directory descriptors, rechecks their identities and falls
-back to reopening parent directories for deep paths or descriptor exhaustion. Test excluded-path access,
+back to reopening parent directories for deep paths or descriptor exhaustion. Symlink checks compare both
+identity and link text, since a filesystem can reuse an inode after a replacement. Test excluded-path access,
 symlink and directory swaps, fallback and descriptor cleanup when changing this traversal.
 Slice scope enumeration prunes Git metadata and real reserved workflow-history directories; it still observes
 symlinks at reserved history paths and rejects an explicitly targeted history directory.
