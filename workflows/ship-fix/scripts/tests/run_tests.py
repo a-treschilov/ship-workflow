@@ -1,6 +1,7 @@
 """Run the repository test suite in isolated, dynamically scheduled groups."""
 
 import argparse
+import ast
 import concurrent.futures
 import json
 import os
@@ -57,11 +58,31 @@ def shard_groups(batches, index, count):
     return [batch for number, batch in enumerate(batches) if number % count == index]
 
 
-def discovery_selection(names, index, count, buckets):
-    """Assign each module to one bucket and split that bucket over its shards."""
-    bucket = index % buckets
-    return ([name for number, name in enumerate(sorted(names)) if number % buckets == bucket],
-            index // buckets, count // buckets)
+def discovery_selection(names, index, count, buckets, weights=None):
+    """Allocate more shards to discovery buckets with more estimated tests."""
+    modules = [[] for _ in range(buckets)]
+    for number, name in enumerate(sorted(names)):
+        modules[number % buckets].append(name)
+    weights = weights or {}
+    sizes = [sum(weights.get(name, 1) for name in group) for group in modules]
+    allocation = list(range(buckets))
+    assigned = [1] * buckets
+    for _ in range(count - buckets):
+        bucket = max(range(buckets), key=lambda item: (sizes[item] / assigned[item], -item))
+        allocation.append(bucket)
+        assigned[bucket] += 1
+    bucket = allocation[index]
+    return modules[bucket], allocation[:index].count(bucket), assigned[bucket]
+
+
+def estimated_test_counts(names):
+    """Estimate module sizes without importing test modules or changing discovery."""
+    counts = {}
+    for name in names:
+        tree = ast.parse((HERE / name).read_bytes(), filename=name)
+        counts[name] = max(1, sum(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                  and node.name.startswith("test_") for node in ast.walk(tree)))
+    return counts
 
 
 class PartitionedLoader(unittest.TestLoader):
@@ -118,7 +139,7 @@ def main():
                 raise ValueError("Partitioned discovery requires test modules directly in the test directory")
             names = [p.name for p in HERE.glob("test_*.py") if p.stem.isidentifier()]
             names, shard_index, shard_count = discovery_selection(
-                names, args.shard_index, args.shard_count, args.discovery_buckets)
+                names, args.shard_index, args.shard_count, args.discovery_buckets, estimated_test_counts(names))
             loader = PartitionedLoader(names)
             suite = loader.discover(str(HERE), "test_*.py")
         else:

@@ -52,6 +52,20 @@ class TestGroupingTests(unittest.TestCase):
         expected = [batch for name in names for batch in groups_by_name[name]]
         self.assertEqual(Counter(map(tuple, expected)), Counter(map(tuple, selected)))
 
+    def test_larger_discovery_bucket_receives_more_shards_without_losing_tests(self):
+        names = ["test_a.py", "test_b.py"]
+        weights = {"test_a.py": 40, "test_b.py": 4}
+        batches = {name: [[f"{name}:{i}"] for i in range(weights[name])] for name in names}
+        selected = []
+        allocations = Counter()
+        for index in range(8):
+            modules, shard, count = runner.discovery_selection(names, index, 8, 2, weights)
+            allocations[modules[0]] += 1
+            selected.extend(runner.shard_groups(batches[modules[0]], shard, count))
+        self.assertGreater(allocations["test_a.py"], allocations["test_b.py"])
+        self.assertEqual(Counter(map(tuple, batches["test_a.py"] + batches["test_b.py"])),
+                         Counter(map(tuple, selected)))
+
     def test_override_splits_isolated_tests_but_preserves_shared_class(self):
         class Isolated(unittest.TestCase):
             def test_work(self):

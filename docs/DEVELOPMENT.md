@@ -28,7 +28,9 @@ For distributed execution, `make test JOBS=2 TEST_ARGS="--batch-size 1 --shard-i
 runs one zero-based shard. Run every index from 0 through 127 to cover the complete suite; a single shard is
 not a full test run. `--batch-size` splits tests only when module and class fixtures allow it. Keep shard count,
 discovery bucket count, suite and revision identical across all shards. Partitioned discovery requires test modules
-directly under the test directory and fails if nested test modules are present.
+directly under the test directory and fails if nested test modules are present. It estimates bucket sizes from
+test method declarations and assigns more shards to larger buckets. This estimate does not measure runtime or
+dynamically generated tests, so individual shard durations can still vary.
 The full `make test` remains required before completion and release. The package targets Python 3.11+ and has no third-party runtime
 dependencies. Tests must not require network access or a real model gateway.
 
