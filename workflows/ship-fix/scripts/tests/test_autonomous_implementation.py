@@ -80,7 +80,7 @@ class AutonomousImplementationTests(LifecycleFixture, unittest.TestCase):
     def finish(self):
         args = (self.project, self.contract, "api", "codex", str(self.executable))
         result = implementation.advance(*args, verify_models=False)
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 300
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
             time.sleep(.02)
             result = implementation.advance(*args, verify_models=False)

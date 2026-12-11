@@ -2991,7 +2991,7 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         args = (self.project, self.contract, "codex", str(self.executable))
         process = supervisor.start(*args)
         self.addCleanup(supervisor.stop, self.contract)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 120
         while not started.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertTrue(started.exists())

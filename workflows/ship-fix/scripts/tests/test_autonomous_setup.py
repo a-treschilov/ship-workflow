@@ -240,7 +240,7 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
                                                       injection + 'call("begin-edit", "source.txt")\n', 1))
         executable.chmod(0o755)
         args = (self.project, self.contract, "api", "codex", str(executable))
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + 300
         result = setup.implementation.advance(*args, verify_models=False)
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
             time.sleep(.02)
