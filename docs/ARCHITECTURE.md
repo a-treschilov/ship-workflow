@@ -64,6 +64,66 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 records confirmed changes in the cumulative touched scope. Its adjacent journal permits retry after an
 interrupted update and retains confirmed paths after later restoration.
 | `ship_run_checks.py` | Orchestrator-side execution of declared `argv` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
+| `lib/check_paths.py` | Map check IDs to deterministic runner artifact paths, isolating IDs unsuitable as file names | Change the ID bound to check evidence |
+| `lib/operation_journal.py` | Record an external operation's intent and actual process result, and detect incomplete or modified output | Infer the result of an interrupted operation or certify its meaning |
+| `lib/agent_result.py` | Extract identified final results from Codex JSONL and Claude Code JSON output | Infer a final result from incomplete output |
+| `lib/agent_assessment_result.py` | Decode a checker's returned assessment and bind its identity and phase | Validate acceptance evidence or certify a repository |
+| `lib/agent_assessment.py`, `lib/agent_assessment_proof.py` | Validate a state-bound checker's assessment and audit its operation binding | Infer missing requirement proof or repair a plan gap |
+| `lib/agent_command.py` | Build non-interactive commands from installed role configuration | Run agents or decide lifecycle transitions |
+| `lib/agent_operation.py` | Connect an installed host role to a journaled worker and read its identified result | Interpret the result as a completed lifecycle transition |
+| `lib/cross_repo_observation.py` | Bind a checker's shared criteria to verified producer histories and exact source manifests | Infer a cross-repository claim from hashes or authorize missing handoffs |
+| `lib/non_git_inventory.py` | Preserve a stable, policy-limited initial non-Git inventory and validate later observations | Attribute an unfamiliar change to an agent or replace independent review |
+| `lib/worktree_inventory.py`, `lib/inventory_baselines.py`, `lib/git_worktree_inventory.py` | Capture permitted Git worktrees and preserve and audit initial baselines with shared inventory primitives | Read excluded paths or certify unregistered work |
+| `lib/git_initial_author.py`, `lib/git_protected_baselines.py`, `lib/git_writer_proof.py` | Bind unsliced Git author and repair phases and preserve Git-invisible work before dispatch | Attribute unfamiliar work to an author or accept unreviewed changes |
+| `lib/agent_phase.py` | Connect recorded lifecycle phase boundaries to journaled agent operations and bind autonomous implementation to its ready state | Turn a delivered agent result into acceptance evidence |
+| `lib/repository_locks.py` | Name local repository locks shared across agent operations | Decide lifecycle transitions or infer that outside processes obey the locks |
+| `lib/process_guard.py` | Keep repository locks while a dispatched process group exists, including after its operation worker exits | Infer the process's result or stop external services |
+| `lib/agent_operation_evidence.py` | Revalidate phase-bound operation artifacts before sealing repair transitions | Decide whether an agent's code or review is correct |
+| `lib/runtime_access.py` | Apply the contract's read exclusions to autonomous runtime paths | Alter a contract or bypass the state helper's guarded access |
+| `lib/agent_review.py`, `lib/agent_review_response.py` | Record and normalize a read-only reviewer's returned result and observations | Certify an unvalidated review or execute empirical checks |
+| `lib/agent_review_proof.py` | Bind a materialized review to the independent reviewer's sealed response and audit historical bindings | Recapture historical source or replace finding-evidence validation |
+| `lib/autonomous_review.py` | Prepare and advance one journaled repository review with bounded technical retries through the existing lifecycle transition | Supervise a whole run, retry substantive blockers, or conduct slice review |
+| `lib/autonomous_gates.py` | Run and recover whole-repository preflight, pre-review checks and gates against a locked source version | Resolve failed or unsupported checks, inspect static checks, or supervise a whole run |
+| `lib/autonomous_implementation.py`, `lib/agent_implementation_retry.py`, `lib/author_preintent_retry.py`, `lib/agent_implementation_proof.py` | Run an initial whole-repository author, reconcile confirmed unstarted launches, preserve scope-checked partial edits across eligible technical retries and bind each source snapshot, handoff and capsule to the implemented state | Retry substantive blockers, implement slices, or certify requirements |
+| `lib/slice_author_preintent.py`, `lib/slice_author_retry.py` | Retire confirmed unstarted slice authors and audit their source-bound attempt chain | Treat uncertain workers as absent or bypass slice acceptance |
+| `lib/autonomous_repair.py`, `lib/repair_preintent_retry.py`, `lib/agent_repair_proof.py` | Run and audit a budgeted whole-repository review repair, reconcile unstarted launches and preserve eligible unsubmitted partial work across technical retries | Retry substantive blockers, repair gates or plan gaps, or accept findings |
+| `lib/gate_author_preintent.py`, `lib/gate_author_retry.py` | Retire confirmed unstarted gate or plan-gap authors and select eligible partial repairs, binding source, scope, budget and failure evidence | Retry a possibly active worker or accept an author-reported blocker |
+| `lib/autonomous_gate_repair.py`, `lib/agent_gate_repair_proof.py` | Run and audit a budgeted unsliced pre-review, gate or plan-gap repair, including eligible partial technical retries and the author's capsule | Repair unsupported checks or certify the changed source |
+| `lib/autonomous_assessment.py` | Run an independent checker with bounded technical retries and submit a validated assessment or retain a gap, including effective fix additions | Repair unmet requirements itself or invent evidence |
+| `lib/autonomous_matrix_refresh.py`, `lib/agent_matrix_refresh_proof.py` | Obtain source-bound mappings for missing approved fix additions and audit the returned matrix and retry history | Certify a new requirement or replace prior matrix evidence |
+| `lib/autonomous_amendment_probe.py`, `lib/autonomous_amendment_execution.py`, `lib/autonomous_amendment_evidence.py`, `lib/amendment_check_retry.py` | Select, execute and bind empirical checks for approved fix additions; retire confirmed pre-intent worker failures before retrying | Treat failed checks as passed or accept an unbound command |
+| `lib/autonomous_check_protection.py` | Preserve permitted pre-existing repository files before an autonomous amendment check and detect their changes | Replace user files automatically or read excluded paths |
+| `lib/preintent_retirement.py`, `lib/agent_preintent_retry.py` | Retire confirmed pre-intent worker failures under the dispatch lock for amendment checks, matrix refresh, repository and slice review, and checker operations | Decide whether a failure is retryable or certify work |
+| `lib/bootstrap_preintent_retry.py` | Bind a failed bootstrap launch to the original configuration, deadline and diagnostic before bounded retry | Restart an uncertain bootstrap worker or create a replacement run |
+| `lib/preflight_preintent_retry.py` | Bind retired preflight, repository and slice pre-review launches to their state, phase and diagnostic before bounded retry | Treat the failed launch as passing check evidence |
+| `lib/preflight_recovery.py` | Bind separately authorized preflight rechecks to the initialized state and earlier failed operations or retired launches | Assert that a reported correction or failed check passed |
+| `lib/gate_preintent_retry.py` | Bind a retired gate launch to its state, task and diagnostic before bounded retry | Treat the failed launch as passing gate evidence |
+| `lib/autonomous_slice_plan_gap.py`, `lib/slice_plan_gap_*.py` | Route assessed gaps to approved contributors or, for later fix additions, original scoped authors; bind checkpoints, recheck slices and audit the assembled recovery | Certify an unmet criterion or treat an unreviewed slice as accepted |
+| `lib/autonomous_setup.py`, `lib/autonomy_scope.py` | Initialize a prepared contract from a frozen scope descriptor and audit its binding | Extract requirements or scope from an input plan, or create a run and contract |
+| `lib/autonomous_context.py` | Capture the exact approved input and build an incomplete proposal skeleton under the caller's read policy | Extract requirements, authorize execution or create a run |
+| `lib/autonomous_planner.py` | Start or rejoin a journaled read-only proposal role, retry technical failures and bind its response to the approved input | Validate semantic completeness or create a run |
+| `lib/autonomous_slicer.py`, `lib/autonomous_slicer_selection.py`, `lib/autonomous_slicer_candidate.py` | Observe an independent slicer, verify its proposal and bind a validated sequential schedule into the bootstrap | Invent approval, widen the approved requirements or certify implementation |
+| `lib/autonomous_slice*.py`, `lib/slice_author_binding.py`, `lib/slice_author_retry.py`, `lib/slice_repair_retry.py` | Implement, check, review and integrate supported sequential slices, preserving source and retry evidence | Run parallel batches or waive whole-repository review and acceptance |
+| `slice_source_scope_record` in `scripts/ship_workflow.py` | Bind existing ignored files in approved Git slice scopes to the initial source and schedule | Rebase source after initialization or change write permissions |
+| `lib/agent_slice_implementation_proof.py`, `lib/agent_slice_repair_proof.py`, `lib/slice_adoption_proof.py`, `lib/slice_integration_matrix.py` | Audit slice authors, repairs, adopted baselines and accepted contributions before repository integration | Turn a slice contribution into verified whole-criterion evidence |
+| `lib/slice_gate_failure.py`, `lib/slice_gate_reservation.py`, `lib/slice_gate_retry.py`, `lib/agent_slice_gate_proof.py` | Bind failed slice checks, reserve shared gate-fix budget and audit the original author's repair, retry chain and recognized non-Git adoptions | Treat incomplete checks or unfamiliar work as verified |
+| `lib/autonomous_slice_repo_repair.py`, `lib/slice_repo_repair_*.py`, `lib/agent_slice_repo_repair_proof.py` | Route whole-repo findings to slice owners, reserve one repo pass, bind original authors and evidence, recheck dependents and reconstruct the recovery | Invent authorizations or accept unowned or unverified work |
+| `lib/autonomous_bootstrap.py` | Detach proposal-to-controller setup and rejoin a recorded bootstrap | Automate unsupported lifecycle stages or certify acceptance |
+| `lib/autonomous_proposal.py` | Compile an untrusted setup proposal using caller-owned authorization, repository mapping, read policy and rubrics | Extract a plan, publish a run, or certify semantic completeness |
+| `lib/autonomous_publication.py` | Publish and validate a compiled candidate in its bootstrap-bound initialized run | Create that run, extract a plan or start execution |
+| `lib/autonomous_prepare.py` | Select project rubrics, invoke the caller's slicer resolver when requested and prepare a bound run | Extract a plan or certify semantic completeness |
+| `lib/autonomous_existing.py` | Detect and validate an exactly matching autonomous predecessor before creating a run | Merge ambiguous histories, reinterpret a legacy run or reset budgets |
+| `lib/autonomous_schedule.py` | Choose supported lifecycle steps, preserve the original run deadline and reconcile verified completion and eligible plan archival | Complete every lifecycle stage |
+| `lib/autonomous_archive_review.py`, `lib/archive_coverage.py` | Bind an independent whole-plan and selected-scope inventory to a revalidated certificate and accepted criteria | Infer the inventory is exhaustive or move a plan |
+| `lib/archive_preparation.py`, `lib/plan_links.py` | Prepare an immutable, link-rebased archive candidate for a fully covered plan | Move the live plan or update indexes |
+| `lib/archive_indexes.py` | Inventory permitted Markdown references and stage link-update previews | Decide whether ambiguous mentions are indexes or alter live files |
+| `lib/archive_index_selection.py`, `lib/autonomous_index_review.py` | Independently classify every source-bound archive reference candidate | Publish index changes |
+| `lib/archive_transaction.py`, `lib/archive_index_swap.py`, `lib/autonomous_archive_publication.py` | Publish reviewed archive and index changes under locks with restartable checkpoints | Waive stale or conflicting evidence |
+| `lib/archive_evidence.py`, `lib/archive_history.py`, `lib/archive_certificate_guard.py` | Replay archived evidence and prevent metadata writes that invalidate certification | Trust a missing plan without a verified archive transaction |
+| `lib/autonomous_supervisor.py` | Run the partial scheduler in a detached controller, report its status, and request a graceful stop | Kill in-flight guarded work or claim that unsupported stages completed |
+| `lib/supervisor_guard.py`, `lib/supervisor_anchor.py`, `lib/supervisor_emergency_guard.py`, `lib/supervisor_guard_recovery.py` | Bound and restart the controller process group, retain its identity and guard lock through cleanup, and recover unexpected guard exits | Kill separately guarded operations or fabricate lifecycle progress |
+| `lib/controller_recovery.py`, `lib/bootstrap_recovery.py` | Record unexpected controller or bootstrap exceptions and bound retries to durable state or proposal revision | Retry reported blockers or alter lifecycle evidence |
+| `ship_run.py` | Bootstrap the default autonomous `/ship` and `/fix` flow, control the detached controller and record bounded preflight recovery requests | Certify unsupported phases or bypass lifecycle evidence |
 | `ship_checks.py` | Opt-in single declared check execution with an explicit execution spec and digest | Become the default `/ship` executor |
 | `ship_workflow.py`, `ship_store.py` | Versioned lifecycle validation, transition rules and descriptor-based STORE observations | Launch agents or execute project code |
 | `lib/guarded_artifacts.py` | Apply inherited read policies to artifact and path access | Execute project checks or publish state |
@@ -111,6 +171,12 @@ interrupted update and retains confirmed paths after later restoration.
 | `ocx_models.py` | Refresh the optional OCX model catalog and Claude aliases | Change role assignments |
 | `trusted_policy.py` | Conservative auto-approval for a simple helper or repository-bound test/lint command | Approve shell composition, expansion, redirection or unknown commands |
 
+While the host agent is active, the skill's blocker procedure investigates stopped controller results and attempts
+available authorized corrections before resuming the same run. This host-level reasoning is separate from the
+detached supervisor and cannot operate after the supervising host has stopped. Operation status preserves explicit
+blocker reasons from observed completed reviewer and supported repair responses; the stored status does not
+substitute for the original operation evidence.
+
 Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
 metrics use identified Codex wait results and real root requests within the session observation window.
 
@@ -156,6 +222,38 @@ When approved integration repairs reach slice acceptance before the repo repair 
 append an `edited-unverified` state using the original review, sealed slice checkpoint chains and a current
 slice gate. The transition spends one repository repair pass and starts the usual whole-repo review cycle.
 Historical validation uses the accepted state versions recorded by the gates.
+For supported autonomous recoveries, a source-bound reservation precedes edits and survives controller restarts.
+The original user authorization covers the routed work, and the historical audit replays the exact review,
+operation, retry boundaries, evidence and slice versions. The reservation is consumed only when the repo
+records its repair; it cannot be carried into a successor as an unused budget.
+If an owning slice's independent re-review finds another issue, its original author can use the normal slice
+repair budget and a separate verification-only task to refresh the original repo finding against the new source.
+The audit binds this task to the reserved integration, author phase and evidence; it cannot authorize source edits.
+When multiple authors edit slices, a separate read-only task for the last authorized author verifies the original
+findings against the combined source; earlier authors' actual handoffs are still independently audited.
+If the last writer later repairs a new slice finding, its verification-only follow-up refreshes all original
+findings again. Previously recorded follow-up tasks retain their original assignment during historical replay.
+In supported non-Git repo-review repairs, a complete inventory and registered-path snapshot bind each author
+attempt. A failed attempt can record uniquely owned new or modified files; only the observed original author
+can adopt recognized work. Its sealed adoption and retry chain permit an expanded slice acceptance and a
+recovery-bound repo scope, followed by fresh slice and repository checks and independent reviews.
+Each retry rechecks the last recorded versions of reconciled paths before dispatch and at phase start; adoption
+rechecks them again so an intervening external edit cannot be silently attributed to the author.
+The contract may enable non-Git inventory for all repositories; an integration phase captures that inventory
+only when the initialized repository actually bound one. Dependent-slice checks use their current integration
+checkpoint, including in Git repositories whose tracked source includes predecessor changes.
+For new sliced Git runs, the initialized slice-source proof is recorded even with no ignored-file additions.
+`git_slice_baselines.py` preserves existing permitted files within approved slice scopes in an immutable candidate;
+before author dispatch the relevant baselines are rechecked. `git_slice_inventory.py` and `git_slice_pending.py`
+bind observed partial work to this proof and the actual operation. Git adoption validates the original file state,
+the preserved baseline and the independent review chain; an unobserved operation never authorizes adoption.
+`git_initial_slice_author.py` also binds an initial slice author's complete approved-slice Git source at phase
+start and locked preflight. A retry may reconcile a recognized unregistered path only against its sealed initial
+state or an already validated retry boundary; historical phases without this observation remain readable.
+Completed integration handoffs that leave eligible unregistered changes are replayed as scope-reconciliation
+attempts; their budget is distinct from technical failures and their observed handoff and source remain auditable.
+Recognized deletion requires the phase-start file to match the initial inventory and the preserved regular-file
+baseline to remain intact during adoption and history validation.
 
 ## State and evidence
 
@@ -171,10 +269,14 @@ For new runs, `init-run` exclusively creates the directory and atomically publis
 records a run-wide setup phase around contract and slice-schedule validation, including failures; it does not
 assert that preflight or any project check passed. `validate-contract` remains read-only for historical runs.
 For large ship plans, slicer proposal boundaries bind the draft, plan snapshot and run metadata before the
-human-approved schedule and proposal evidence are sealed into the final contract. Runs with slicer telemetry
+schedule decision and proposal evidence are sealed into the final contract. A user can authorize an executor to
+select the schedule in advance. Runs with slicer telemetry
 cannot participate as either side of setup-only replacement.
 Setup-only runs can be closed with a sealed replacement binding. The successor retains the original setup
 artifacts and independently accounts for all lifecycle predecessor budgets. The closure does not certify work.
+Readers retry transient publication races a bounded number of times and still require a complete stable history
+matching the sealed artifacts. Guarded directory listings tolerate an internal publication temporary disappearing
+after enumeration; a missing ordinary artifact remains an error.
 The read-only replacement check audits the proposed successor without publishing it. A successful check returns
 a hash that publication can verify after locking. Replacement freezes the supplied bootstrap read policy in
 the successor, and predecessor-based review binds the original first-touch base to the current review packet.
@@ -195,6 +297,15 @@ Contracts declare the criteria, non-goals, required gates, preflight checks, pre
 prerequisites and cross-repo bindings. Evidence records name a producer, kind, status, command or assertion,
 environment, data scope, before/after manifests and bounded artifact paths. Hash freshness is not semantic
 proof; a matching manifest only shows that the evidence was captured against the current source.
+For new autonomous contracts, local files explicitly named as check inputs are bound to their captured
+snapshots as well. Their current content is rechecked before review, completion and later completion status;
+historical audit verifies the original seals without rewriting old evidence.
+Optional user-authorized autonomy settings bind repair limits to a contract. Repository and slice continuity
+subtracts audited predecessor usage, and gate budgets count across the work-item lineage. Retry and deadline
+values are retained for the autonomous executor. A guardian applies the bound deadline to repository-locked
+process groups, recording termination and holding locks until the group exits. Detached process groups and
+partial writer recovery remain separate concerns. Slicer decisions may identify the orchestrator as the selector
+when they bind the user's prior autonomy authorization and a recorded proposal.
 
 An explicitly approved requirement addition for a started multi-repository fix is a separate write-once
 run artifact bound to the frozen contract and each repository's audited state. Effective criteria include the
@@ -204,7 +315,8 @@ cross-repository proof. Existing history, reviews, gates, grants and repair budg
 Optional contract read exclusions prune the untracked walk and filter tracked names in Git before it emits
 them. Restricted capture isolates the index, HEAD and ignore configuration, expands only allowed sparse
 trees and uses directory descriptors to prevent symlink swaps during reads. Nested policies apply to
-parent captures and historical audits. See the
+parent captures and historical audits. Source capture retries transient scan mismatches a bounded number of
+times and accepts only consecutive matching scans. See the
 [source capture rules](../workflows/ship-fix/PROTOCOL.md#submission-validation) for the Git and filesystem
 boundaries.
 Successor budget continuity records bind the latest predecessor state, the SHA-256 of its audited history and
@@ -212,11 +324,26 @@ the explicit user decision. Historical schedule validation uses the already load
 Repair telemetry can bind source observations at each boundary. Replacement audits use these observations,
 sealed retry records and, for partial slice repairs, the recorded unfinished-finding checkpoint and recovery
 evidence to reconcile actual repair work with lifecycle counters. Ambiguous histories remain blocked.
+For a slice review repair that fails before intent, locked retirement binds the original author, source and
+diagnostic to the replacement and any earlier partial-repair chain. This consumes a technical retry while the
+completed repair retains its single review-fix pass.
+Slice gate repair uses the same retirement boundary while preserving the failed-check reservation, separate
+technical and scope budgets, and any prior partial-repair or reconciliation chain.
+An absent sliced repository-review author is retired only against an unchanged full source observation and
+retains the original reviewer findings, author and reservation in the subsequent historical audit.
+Sliced plan-gap authors additionally bind the complete repository inventory at an unstarted launch to the
+replacement, so source drift blocks dispatch without attributing user changes to an absent worker.
 Repo partial review-fix recovery binds the original review and blocked attempt to one reserved retry pass,
 then seals both attempts and their finding evidence in the charged lifecycle state.
 Budget and digest reports subtract the reservation and show the retry's observed phase status. A failed
 reserved retry can continue against the unchanged source through a sealed chain, retaining one pass until
 the successful transition. New finding observations bind the active retry and participating repo states.
+For supported sliced pre-review failures, an immutable ready-state reservation consumes one repository gate-fix
+attempt before the slice author starts. History audit binds that reservation to the failed operation and the
+slice history at the time, so successor runs inherit the spent attempt. Registered partial author edits and
+technical retries remain within the same reservation; successful repair returns the slice to pre-review. In new
+non-Git runs, an inventory-bound reconciliation record permits the author to adopt recognized unregistered edits;
+the run audits each adoption and independently accounts technical and scope retries.
 Related-run discovery belongs to active contract validation. The repo gate-fix budget follows the historical links and counts each predecessor's local
 repair events once. The combined allowance is two attempts. A contract can assign a deliverable to slice
 pre-review or whole-repo pre-review. Whole-repo certification includes every deliverable. Small files use
@@ -231,7 +358,7 @@ versions. Historical audits verify the recorded seals. Semantic acceptance still
 | `implementer` | Edits one assigned repository or slice; runs targeted checks; writes matrix and capsule | Fresh context for each repair; never certifies independent review |
 | `reviewer` | Reads the scoped diff and consumers; writes immutable findings and dispositions | Fresh context; no source edits |
 | `plan-checker` | Judges the approved requirement against final source and version-bound evidence | Read-only; no general code re-review |
-| `slicer` | Proposes dependency-ordered slices and write scopes | Read-only; a human approves the schedule |
+| `slicer` | Proposes dependency-ordered slices and write scopes | Read-only; a user or authorized executor selects the schedule |
 
 Native role files are generated from `roles/`, `platforms/` and `.agents/agent-models.yaml`. The shared role text
 is the behavior source; host files only carry native syntax, tools, permissions and model selection.

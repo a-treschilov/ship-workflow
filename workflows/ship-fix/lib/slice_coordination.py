@@ -11,6 +11,7 @@ class SliceCoordinationAccess(NamedTuple):
     absolute_file: Any
     applied_findings: Any
     audit_review_deferral: Any
+    audit_slice_history: Any
     bound: Any
     carried_repo_scope: Any
     check_accepted_delivery: Any
@@ -47,6 +48,11 @@ class SliceCoordinationAccess(NamedTuple):
     state: Any
     timestamp: Any
     with_read_policy: Any
+    verify_autonomous_integration_authorization: Any
+    verify_autonomous_reconciliation: Any
+    verify_autonomous_plan_gap_authorization: Any
+    verify_slice_plan_gap_checkpoint: Any
+    verify_slice_plan_gap_edits: Any
 
 
 def integration_resume(value, repo, run, authorization, start, events, slice_id, *, access):
@@ -168,12 +174,36 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
             "Integration anchor is not descended from the authorized slice")
     mode = checkpoint.get("mode")
     require(mode in {"repair", "dependency-recheck"}, "Invalid integration mode")
+    plan_gap = authorization.get("kind") == "autonomous-slice-plan-gap-v1"
+    plan_seals = []
     allowed = authorization.get("edit_paths", {}).get(slice_id, [])
+    if plan_gap:
+        verified = access.verify_autonomous_plan_gap_authorization(contract_path, repo, authorization_path,
+                                                                    checkpoint["authorization_sha256"])
+        require(verified == authorization and checkpoint["user_authorization"] == authorization["user_authorization"],
+                "Autonomous plan-gap authorization differs")
+        verified_checkpoint = access.verify_slice_plan_gap_checkpoint(contract_path, repo, slice_id, path, sha(path))
+        require(verified_checkpoint == checkpoint, "Autonomous plan-gap checkpoint differs")
+        if mode == "repair":
+            entering_gap = previous.get("integration_path") != str(path) or previous.get("status") == "accepted"
+            if entering_gap:
+                gap_previous_path, gap_previous, gap_request, gap_final = events[-1][1], events[-1][2], request, final
+            else:
+                matches = [index for index, (_, _, event) in enumerate(events)
+                           if event.get("integration_path") == str(path) and event.get("status") == "edited-unverified"
+                           and event.get("action") == "integration-fix"]
+                require(len(matches) == 1 and matches[0] > 0, "Plan-gap repair event is missing")
+                index = matches[0]
+                gap_previous_path, gap_previous = events[index - 1][1:]
+                gap_request = events[index][2]
+                gap_final = manifest(value, repo, gap_request["source_manifest"])
+            allowed, plan_seals = access.verify_slice_plan_gap_edits(contract_path, value, repo, slice_id,
+                gap_previous_path, gap_previous, gap_request, gap_final)
     write_scope = items[slice_id]["write_scope"]
     require(isinstance(allowed, list) and all(in_scope(name, write_scope, names) for name in allowed),
             "Invalid authorized integration paths")
     if mode == "repair":
-        require(allowed, "Slice has no authorized integration edits")
+        require(plan_gap or allowed, "Slice has no authorized integration edits")
     else:
         require(slice_id in authorization.get("recertify_slices", []), "Dependency recheck is not authorized")
     require(checkpoint.get("author_agent_id") == anchored.get("author_agent_id")
@@ -183,7 +213,16 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
     require(guarded_resolve(start_path, value).is_relative_to(run), "Integration manifest must be run-local")
     require(checkpoint.get("start_manifest_sha256") == sha(start_path), "Integration start manifest changed")
     start = manifest(value, repo, str(start_path))
-    approved = timestamp(authorization.get("approved_at"))
+    if authorization.get("kind") == "autonomous-slice-repo-review-v1":
+        verified_auth = access.verify_autonomous_integration_authorization(contract_path, repo, authorization_path,
+                                                                            checkpoint["authorization_sha256"])
+        require(verified_auth == authorization and checkpoint["user_authorization"] == authorization["user_authorization"],
+                "Autonomous integration authorization differs")
+        approved = timestamp(authorization.get("at"))
+    elif plan_gap:
+        approved = timestamp(authorization.get("at"))
+    else:
+        approved = timestamp(authorization.get("approved_at"))
     require(timestamp(anchored["at"]) <= approved <= timestamp(checkpoint.get("at")) <= datetime.now(timezone.utc),
             "Invalid integration authorization time")
     auth_start_path = absolute_file(authorization.get("start_manifest_path"), value)
@@ -211,6 +250,10 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
                     ("previous_state_path", "previous_state_sha256", "author_agent_id", "slice_id", "mode")),
                 "Resume cannot replace the original integration anchor")
     entering = previous.get("integration_path") != str(path) or previous.get("status") == "accepted"
+    dependency_gate = (plan_gap and mode == "dependency-recheck" and
+        ((entering and request.get("status") == "edited-unverified" and request.get("action") == "gate-fix")
+         or any(event.get("integration_path") == str(path) and event.get("status") == "edited-unverified"
+                and event.get("action") == "gate-fix" for _, _, event in events)))
     if entering:
         require((resumed is not None and resumed[0] == str(events[-1][1])) or str(anchor) == str(events[-1][1]),
                 "Integration checkpoint must bind the immediately preceding state")
@@ -221,7 +264,9 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
                 (resumed is None and mode == "repair" and request.get("status") == "edited-unverified"
                  and request.get("action") == "integration-fix") or
                 (resumed is None and mode == "dependency-recheck" and request.get("status") == "pre-review-passed"
-                 and request.get("action") == "dependency-recheck"),
+                 and request.get("action") == "dependency-recheck") or
+                (resumed is None and dependency_gate and request.get("status") == "edited-unverified"
+                 and request.get("action") == "gate-fix"),
                 "Integration starts with its authorized repair or dependency recheck")
         origin = resumed[1] if resumed is not None else anchored
         origin_files = names.files(manifest(value, repo, origin["source_manifest"])["files"])
@@ -233,12 +278,38 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
                         "Integration resume cannot add target source edits")
     require(request.get("base_manifest", previous["base_manifest"]) == previous["base_manifest"],
             "Integration cannot replace the original slice base")
-    require(set(request.get("touched", previous["touched"])) == set(previous["touched"]),
+    supplemental_seals = list(plan_seals)
+    desired = set(request.get("touched", previous["touched"]))
+    if names.keys(desired) - names.keys(anchored["touched"]):
+        require((authorization.get("kind") == "autonomous-slice-repo-review-v1" or plan_gap) and mode == "repair",
+                "Only an autonomous repair may reconcile additional paths")
+        if plan_gap:
+            require(names.keys(desired) - names.keys(anchored["touched"]) <= names.keys(allowed),
+                    "Plan-gap touched scope includes unverified paths")
+        elif entering:
+            origin_path, origin_event, repair, repair_source = events[-1][1], events[-1][2], request, final
+        else:
+            matches = [index for index, (_, _, event) in enumerate(events)
+                       if event.get("integration_path") == str(path) and event.get("status") == "edited-unverified"
+                       and event.get("action") == "integration-fix"]
+            require(len(matches) == 1 and matches[0] > 0, "Integration reconciliation has no original repair")
+            index = matches[0]
+            origin_path, origin_event, repair = events[index - 1][1], events[index - 1][2], events[index][2]
+            repair_source = manifest(value, repo, repair["source_manifest"])
+        if not plan_gap:
+            extra, supplemental_seals = access.verify_autonomous_reconciliation(
+                contract_path, value, repo, slice_id, path, checkpoint, origin_path, origin_event, repair, repair_source)
+            require(names.keys(desired) - names.keys(anchored["touched"]) <= names.keys(extra),
+                    "Integration touched scope includes unverified reconciliation")
+            allowed = list(allowed) + extra
+    require(names.keys(previous["touched"]) <= names.keys(desired) <= names.keys(previous["touched"]) | names.keys(allowed),
             "Integration checkpoint cannot expand the slice touched scope")
-    require(own_changes <= names.keys(allowed) if mode == "repair" else not own_changes,
+    require(own_changes <= names.keys(allowed) if mode == "repair" else
+            own_changes <= names.keys(anchored["touched"]) if dependency_gate else not own_changes,
             "Source changed outside the authorized integration edits")
     foreign = set()
-    sealed = [str(path), str(authorization_path), str(anchor), str(start_path), str(auth_start_path), *resume_seals]
+    sealed = [str(path), str(authorization_path), str(anchor), str(start_path), str(auth_start_path), *resume_seals,
+              *supplemental_seals]
     bindings = checkpoint.get("slice_states")
     require(isinstance(bindings, dict) and slice_id not in bindings, "Invalid integration sibling bindings")
     require(set(bindings) == set(authorization.get("starting_slices", {})) - {slice_id},
@@ -292,6 +363,15 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
             foreign.add(key)
         sealed.append(authorization["start_manifest_path"])
     base = manifest(value, repo, anchored["base_manifest"])
+    if authorization.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+        reviewed = guarded_load(absolute_file(authorization["previous_state_path"], value), value)
+        for key in names.keys(reviewed.get("source_scope", [])):
+            if target_path(key) or key in foreign:
+                continue
+            recorded = authorized_files.get(key, state.MISSING)
+            require(start_files.get(key, state.MISSING) == recorded == final_files.get(key, state.MISSING),
+                    "Integration dependency source changed")
+            foreign.add(key)
     foreign_at_start = {name for name in names.changed(base, start) if not target_path(name)}
     require(foreign_at_start <= foreign, "Integration checkpoint omits foreign source provenance")
     return foreign, sealed, verified_bindings if entering else {}
@@ -385,9 +465,12 @@ def prepare_slice_gate(contract_path, repo, schedule_path, initial_path, source_
     sealed += carried_seals
     for applied in value.get("_amendments", []):
         sealed.append(applied["path"])
+    slice_cache = {}
     for item in schedule["slices"]:
         events = history(root / item["id"], value)
         require(events and events[-1][2]["status"] == "accepted", f"Slice not accepted: {item['id']}")
+        if value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
+            access.audit_slice_history(contract_path, repo, item["id"], strict=True, cache=slice_cache)
         inherited_seals = {}
         immutable_paths = []
         for _, _, event in events:
@@ -528,6 +611,16 @@ def slice_repair_recovery(contract_path, value, repo, events, recovery_path, sou
     bound(value, repo, recovery)
     references = {key: recovery_reference(run, recovery.get(key), key, value)
                   for key in ("previous_state", "review", "slice_gate", "applied")}
+    expanded_scope = None
+    if recovery.get("scope") is not None:
+        require(value.get("telemetry_policy", {}).get("agent_repair_required") is True
+                and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
+                "Expanded recovery scope requires autonomous slice authors")
+        references["scope"] = recovery_reference(run, recovery["scope"], "scope", value)
+        expanded_scope = guarded_load(references["scope"], value)
+        require(isinstance(expanded_scope, list) and all(isinstance(item, str) and state.relative_path(item) == item
+                                                        for item in expanded_scope)
+                and expanded_scope == sorted(set(expanded_scope)), "Invalid expanded recovery scope")
     require(references["previous_state"] == str(previous_path) and references["review"] == previous["review_path"],
             "Slice repair recovery must bind the current needs-fix state and repo review")
     schedule_path = absolute_file(declaration["path"], value)
@@ -561,7 +654,7 @@ def slice_repair_recovery(contract_path, value, repo, events, recovery_path, sou
     require(before["head"] == final["head"], "Slice repair recovery cannot adopt a changed HEAD")
     changed = names.changed(before, final, missing=state.MISSING)
     require(changed, "Slice repair recovery needs a source change since the repo review")
-    require(changed <= names.keys(previous["scope"]),
+    require(changed <= names.keys(expanded_scope if expanded_scope is not None else previous["scope"]),
             "Slice repair recovery found changed frozen dependencies or source outside repo scope")
     if live:
         expected_gate = prepare_slice_gate(contract_path, repo, str(schedule_path),
@@ -575,6 +668,12 @@ def slice_repair_recovery(contract_path, value, repo, events, recovery_path, sou
     if live:
         require(all(len(current[identifier]) == len(events) for identifier, events in histories.items()),
                 "Slice gate is stale for current slice states. Run slice-gate again")
+    if expanded_scope is not None:
+        expected_scope = set(previous["scope"])
+        for prefix in current.values():
+            expected_scope.update(prefix[-1][2]["touched"])
+        require(set(expanded_scope) == expected_scope and set(expanded_scope) != set(previous["scope"]),
+                "Expanded recovery scope differs from accepted slice paths")
     plan = {"schedule_sha256": declaration["sha256"]}
     old_files, final_files = names.files(before["files"]), names.files(final["files"])
     reopened = {identifier for identifier in items if gate["slices"][identifier] != original_gate["slices"][identifier]}
@@ -615,17 +714,35 @@ def slice_repair_recovery(contract_path, value, repo, events, recovery_path, sou
                 f"Slice {identifier} checkpoint is stale for the original acceptance")
         authorization_path = absolute_file(checkpoint.get("authorization_path"), value)
         authorization = guarded_load(authorization_path, value)
-        require(timestamp(authorization.get("approved_at")) >= review_at,
+        if authorization.get("kind") == "autonomous-slice-repo-review-v1":
+            verified_auth = access.verify_autonomous_integration_authorization(contract_path, repo, authorization_path,
+                                                                                checkpoint["authorization_sha256"])
+            require(verified_auth == authorization, "Autonomous integration authorization differs")
+            approved = timestamp(authorization.get("at"))
+        else:
+            approved = timestamp(authorization.get("approved_at"))
+        require(approved >= review_at,
                 f"Slice {identifier} checkpoint authorization predates the repo review")
-        target_delta = changed & names.keys(old["touched"])
+        target_scope = accepted["touched"] if authorization.get("kind") == "autonomous-slice-repo-review-v1" else old["touched"]
+        target_delta = changed & names.keys(target_scope)
         if target_delta:
             require(not owned & target_delta, "Slice repair recovery has overlapping changed file ownership")
+            if value.get("telemetry_policy", {}).get("agent_repair_required"):
+                require(value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True
+                        and authorization.get("kind") == "autonomous-slice-repo-review-v1",
+                        "Slice repo recovery requires operation-bound integration authors")
+                access.audit_slice_history(contract_path, repo, identifier, strict=True, upto_state=str(accepted_path))
             owned |= target_delta
             edited_slices.add(identifier)
         for sequence, _, event in suffix:
             prior_path, prior = prefix[sequence - 2][1:]
-            require(all(event[field] == old[field] for field in ("touched", "author_agent_id", "base_manifest")),
-                    f"Slice {identifier} changed scope, author or base during integration repair")
+            require(all(event[field] == old[field] for field in ("author_agent_id", "base_manifest")),
+                    f"Slice {identifier} changed author or base during integration repair")
+            if authorization.get("kind") == "autonomous-slice-repo-review-v1":
+                require(names.keys(prior["touched"]) <= names.keys(event["touched"]) <= names.keys(accepted["touched"]),
+                        f"Slice {identifier} changed its integration scope inconsistently")
+            else:
+                require(event["touched"] == old["touched"], f"Slice {identifier} changed its integration scope")
             require(event.get("integration_path") == checkpoint_path and
                     all(event["artifact_hashes"].get(str(path)) == sha(guard_path(path, value))
                         for path in (prior_path, checkpoint_path, event["source_manifest"])),

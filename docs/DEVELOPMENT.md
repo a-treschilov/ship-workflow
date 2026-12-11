@@ -1,5 +1,9 @@
 # Development
 
+New `/ship` and `/fix` requests enter through their skill and `ship_run.py auto`. The skills' `references/legacy.md`
+files retain the historical interactive procedure for existing runs and explicitly requested from-review recovery.
+Keep the default entry instructions, installed references and bootstrap/controller behavior aligned.
+
 This repository is the source for the installed workflow snapshot. Changes here affect every project that
 installs the next tag, so keep behavior, tests, templates and documentation aligned in the same change.
 Follow the [code principles](CODE-PRINCIPLES.md) when designing and reviewing changes.
@@ -18,6 +22,17 @@ make test
 for a sequential run or choose another positive worker count with `make test JOBS=2`. Each worker group uses
 a separate temporary `SHIP_TEST_TMPDIR`. Run `make test-fast` for the fast configuration, reporting and
 instruction checks while iterating. Select a module or scenario for changes outside that subset.
+Both make targets precompile workflow and test modules into ignored `__pycache__` directories before running;
+the isolated Python test processes use these caches without writing additional bytecode.
+Long isolated test classes may set `ship_test_batch_size` to a positive group size; classes with shared class
+fixtures stay together regardless of that setting.
+For distributed execution, `make test JOBS=2 TEST_ARGS="--batch-size 1 --shard-index 0 --shard-count 128 --discovery-buckets 32"`
+runs one zero-based shard. Run every index from 0 through 127 to cover the complete suite; a single shard is
+not a full test run. `--batch-size` splits tests only when module and class fixtures allow it. Keep shard count,
+discovery bucket count, suite and revision identical across all shards. Partitioned discovery requires test modules
+directly under the test directory and fails if nested test modules are present. It estimates bucket sizes from
+test method declarations and assigns more shards to larger buckets. This estimate does not measure runtime or
+dynamically generated tests, so individual shard durations can still vary.
 The full `make test` remains required before completion and release. The package targets Python 3.11+ and has no third-party runtime
 dependencies. Tests must not require network access or a real model gateway.
 
@@ -36,8 +51,12 @@ adapters.
 
 ## Continuous integration
 
-GitHub Actions runs `make test` on Ubuntu with Python 3.11 and macOS with Python 3.14 for pull requests
-targeting `main`, pushes to `main`, and manual dispatch. Both checks are required for merging into `main`.
+GitHub Actions divides `make test` into 128 shards on each of Ubuntu with Python 3.11 and macOS with Python 3.14
+for pull requests targeting `main`, pushes to `main`, and manual dispatch. The two aggregate checks fail unless
+every shard on both platforms succeeds; both checks are required for merging into `main`. Each shard has a
+15-minute timeout: a timeout fails the check rather than skipping remaining tests. Queue time depends on available
+GitHub runners and is separate from a shard's execution time.
+Each CI shard runs the same precompilation in its checkout; its caches are local to the job.
 The checkout includes history and tags used by installer tests. Local full tests remain required.
 
 ## Change map
@@ -59,6 +78,12 @@ Path scope matching is in `workflows/ship-fix/lib/scope.py`, outside the trusted
 Guarded artifact access and STORE declaration checks are in `workflows/ship-fix/lib/guarded_artifacts.py` and
 `workflows/ship-fix/lib/store_bindings.py`.
 Descriptor-pinned path and file operations are in `workflows/ship-fix/lib/descriptor_paths.py`.
+Guarded path resolution retains a bounded chain of directory descriptors, rechecks their identities and falls
+back to reopening parent directories for deep paths or descriptor exhaustion. Symlink checks compare both
+identity and link text, since a filesystem can reuse an inode after a replacement. Test excluded-path access,
+symlink and directory swaps, fallback and descriptor cleanup when changing this traversal.
+Slice scope enumeration prunes Git metadata and real reserved workflow-history directories; it still observes
+symlinks at reserved history paths and rejects an explicitly targeted history directory.
 The check executors share input snapshots and external input observations through
 `workflows/ship-fix/lib/check_inputs.py`.
 Deliverable selection, snapshots and validation are in `workflows/ship-fix/lib/deliverables.py`.
@@ -81,6 +106,15 @@ Repository retry inspection is in `workflows/ship-fix/lib/repo_recovery.py`, and
 Slice integration and gates are in `workflows/ship-fix/lib/slice_coordination.py`. Schedule and batch operations
 are in `workflows/ship-fix/lib/slice_scheduling.py`. Shared lifecycle test fixtures are in
 `workflows/ship-fix/scripts/tests/lifecycle_fixtures.py`.
+Autonomous sequential slice execution is in `autonomous_slice*.py`; its author and repair evidence is audited by
+`slice_author_binding.py`, `slice_author_retry.py`, `slice_repair_retry.py` and the `agent_slice_*_proof.py` modules.
+`autonomous_slicer.py` journals an independent proposal, `autonomous_slicer_selection.py` selects a sequential
+candidate, and `autonomous_slicer_candidate.py` binds the proposal and schedule to contract publication. Exercise
+re-entry, recorded partial edits, first-touch baselines, source drift, historical audit and real independent review
+when changing these paths. Parallel batches and cross-repository sliced handoffs remain separate lifecycle paths.
+`slice_adoption_proof.py` binds non-Git slice adoptions to the task and preserved inventory. Slice author retry
+chains account for technical and scope-reconciliation budgets separately and verify that the full inventory
+matches the recorded observation before redispatch.
 The state helper's argument parser is in `workflows/ship-fix/lib/state_cli.py`; capture and artifact validation
 commands are dispatched by `workflows/ship-fix/lib/state_operations.py`.
 Its finding, disposition and evidence record validators are in `workflows/ship-fix/lib/artifact_validation.py`.
@@ -104,6 +138,406 @@ access and recursive auditing for each operation. Setup replacement phase-envelo
 `workflows/ship-fix/lib/predecessor_phases.py`. Slice history auditing is in
 `workflows/ship-fix/lib/slice_history.py` and receives the guarded operations and continuity validator from its caller.
 Phase boundary validation and recording are in `workflows/ship-fix/lib/phase_events.py`.
+When changing autonomous repair limits, exercise current and predecessor accounting, historical audit,
+exhaustion and completion certificates for repositories, slices and gates.
+For delegated slicer selection, validate the original authorization time, chosen proposal, schedule seals and
+the corresponding refusal paths.
+The agent operation journal and process-group guard are in `operation_journal.py` and `process_guard.py`.
+Detached workers append their own startup failures to the run-local `*-worker-stderr` diagnostic; it is not
+an operation result or evidence of source changes. The worker diagnostic obeys inherited read exclusions.
+Shared operation and repository lock files use exclusive creation followed by opening the existing file; this
+avoids concurrent `O_CREAT` failures on macOS while retaining no-symlink checks.
+`agent_operation.py` binds host output to a prepared task, and `agent_phase.py` records its lifecycle boundaries.
+When a reader encounters a busy operation lock, historical proof can read a completed operation only if its
+recorded phase end and every consumed artifact match the sealed hashes. Ordinary inspection still reports the
+operation as running while an exclusive lock is held. Exercise simultaneous readers and modified sealed artifacts together.
+Operation observers take shared read locks, allowing concurrent readers while an exclusive worker lock still
+reports the operation as running.
+Test worker interruption, process-group exit, concurrent repository locks and response provenance together.
+Read-only reviewer responses are normalized by `agent_review_response.py`, published by `agent_review.py` and
+bound to lifecycle history by `agent_review_proof.py`. Exercise repository and slice reviews and stale source.
+State-bound autonomous checker phases bind their dispatch to the gates-passed state and recheck its source after acquiring
+the repository lock. `agent_assessment_result.py` parses and normalizes checker responses;
+`agent_assessment.py` validates returned assessment evidence before publication. `agent_assessment_proof.py`
+binds the assessment to the actual independent checker response for transitions and history audit.
+`autonomous_assessment.py` dispatches that checker after gates and retries technical failures within the
+authorized limit. For effective fix additions, the operation-bound checker receives the approved amendments and
+sealed evidence; empirical additions use a separate checker proposal and a journaled command with bounded
+technical retries. Pre-existing permitted files are preserved before execution, and changes to those files stop
+the check with a baseline reference. It preserves a complete, source-bound
+assessment of unmet or unverified criteria as a gap artifact; that artifact is not a verified assessment.
+`amendment_check_retry.py` retires a failed pre-intent check worker under its operation lock and records hashes of
+its task, launch request and diagnostic before a bounded retry. Exercise live-worker contention, diagnostic tampering and
+attempt relaunch alongside the successful retry.
+The shared `preintent_retirement.py` also serializes retirement of failed matrix-refresh and checker workers
+against dispatch; verify that retired attempts cannot be relaunched. `agent_preintent_retry.py` binds the actual
+read-only reviewer or checker task, phase, source and diagnostic; the final review or assessment seals retired attempts.
+`preflight_preintent_retry.py` records a preflight worker failure before intent under the same lock; the passing
+preflight seals prior retired attempts. Test exhausted budgets, altered diagnostics and actual passing evidence.
+`preflight_recovery.py` binds separately authorized post-correction rechecks to failed operations or confirmed
+retired worker launches and the initialized
+state. Test exhausted technical and recovery budgets, unchanged earlier attempts, tampered recovery records, no
+second dispatch while the prior attempt is live, worker loss after a confirmed process exit, and the actual passing
+check and its sealed history.
+Repository pre-review uses the same retirement and seals its attempts; a failed retried check must still flow
+through the bound author repair and retain the failed-check evidence.
+Slice pre-review also binds the slice identity and integration checkpoint. Test a real failed check after a
+retired launch, its original-author repair, and historical audit of both forms of attempt.
+`gate_preintent_retry.py` handles the equivalent failure before the gate runner records its phase; its successful
+transition or author repair seals the prior launches. Verify retry exhaustion and actual failed-gate routing.
+If additions postdate the current implementation matrix, `autonomous_matrix_refresh.py` obtains read-only
+author mappings and `agent_matrix_refresh_proof.py` audits the source, actual response and bounded retry chain.
+The author may report that an addition is not implemented; the row remains unverified for independent assessment.
+Test changed source, forged rows, retries, earlier prompt versions and later amendment history.
+`fix_amendment_recheck.py` identifies approved additions made after a verified assessment; the scheduler reopens
+the unchanged source for a fresh review and assessment without spending a repair pass. Test earlier approvals,
+unsealed assessments, later history and changes to the recorded source.
+Supported plan-gap repairs validate that artifact and the review-fix budget before dispatch, and audit the
+checker, author and resulting capsule. Sliced recovery binds each contributing original author and affected
+dependent recheck to the immutable assessment and schedule. Test exhausted budgets, partial work preservation,
+independent slice reviews and fresh repository review and assessment after repair.
+The checker may return static observations for captured source paths; their inspection and evidence records
+are checked against the actual response and sealed for history. Test forged references and attempts to replace
+empirical evidence. Operation-bound static additions bind the inspection to the actual checker response;
+external deliverable bindings retain their existing rules. Test approved-command substitution, tampered
+protection records, failed empirical checks, interruption and source changes alongside successful acceptance.
+`autonomous_review.py` composes those pieces for one repository review: it validates submission, prepares a
+packet, resumes the state-bound dispatch and records a validated review transition. For an autonomy contract it
+reconciles observed technical failures against the pre-review state and applies that state's retry limit, without
+retrying a reported substantive blocker. It is an internal step, not a run supervisor; interruption recovery,
+retry accounting and finding outcomes need integration tests when its caller changes.
+`autonomous_gates.py` journals whole-repository gate execution, rechecks the reviewed state after acquiring the
+repository lock and advances only with validated gate evidence. A lost worker does not imply a failed check;
+the guarded process group can finish and its phase result and evidence remain subject to normal validation.
+Static and other unsupported gates still need an independent inspection mechanism in the supervisor.
+For a supported unsliced pre-review, the scheduler snapshots declared deliverables and binds the selected
+manifest to the predecessor state and the pre-review evidence. A changed deliverable is not reused as the
+same snapshot. For the new checker policy, materialized static assessment evidence is bound to the sealed
+predecessor deliverable manifest; later review and assessment still require their normal independent proof.
+It also runs declared preflight probes from initialized state, verifies their evidence and prerequisites, and
+advances to ready only when all pass. Failed probes use bounded technical retries with immutable attempts;
+unsupported probes or exhausted failures stay blocked without starting an author.
+The same module runs declared pre-review checks from implemented or edited-unverified state and records a
+pre-review phase; a successful process exit does not pass unsupported or missing checks.
+It also reports failed pre-review checks whose recorded exit codes and source-bound evidence agree. Exercise
+multiple failures, unsupported checks and changed evidence.
+`check_paths.py` keeps conventional check artifact names compatible and isolates path-like or overlong IDs in
+hashed subdirectories. Exercise both runner evidence and autonomous gate repair with the original ID.
+`autonomous_setup.py` accepts a prepared contract and a run-local descriptor named
+`inputs/autonomy-scope-<state.digest(repo)>.json` with exactly `schema_version: 1`, `run_id`, `repo`,
+`contract_sha256`, `scope`, `source_scope` and `excludes`. It validates setup, captures the initial source,
+and seals the descriptor in the initialized state. Re-entry preserves the original capture. Test interrupted
+setup, changed source or descriptor and mutation of scope before preflight. Proposal-mode plan-checker can
+suggest the contract and descriptor; it cannot certify semantic completeness.
+`autonomous_proposal.py` compiles a proposed contract and scopes using the caller's exact input bytes,
+authorization, repository mapping, read policy and independently selected rubrics. It assigns the autonomous
+defaults and returns canonical contract bytes and a bootstrap digest; it does not perform semantic plan
+extraction. `autonomous_publication.py` publishes a compiled candidate only into an exclusively initialized
+run carrying that digest, preserving exact plan bytes and validating the contract before publication. Test
+changed input, omitted repositories, path exclusions, interrupted publication and protected fields.
+`ship_run.py proposal-context --workflow ship|fix --request REQUEST --repositories JSON --read-policy JSON`
+also accepts `--plan-path` for ship. It returns the exact UTF-8 input, its byte hash, authorized repository
+mapping and an incomplete proposal skeleton without creating a run. It applies the caller's read exclusions
+before opening the plan and does not infer requirements or establish authorization. `--format prompt` returns
+the corresponding read-only `plan-checker` proposal-mode handoff in a JSON `prompt` field. `ship_run.py propose`
+starts or observes that role as a journaled operation in `plans/.proposal-operations/`; pass the same inputs
+plus `--host` and `--executable` to rejoin it. The returned proposal is untrusted: the caller still needs to
+compile and validate the saved `proposal_path`, prepare the bound run and launch the controller. Technical planner
+failures and confirmed exits without a result can consume up to three separately journaled retries. An explicit
+planner blocker or an unconfirmed live process is not automatically repeated.
+`ship_run.py auto-step` accepts the same inputs as `launch` without `--proposal`. It starts or observes the
+planner and, after a proposed result, calls normal preparation and controller start. It currently requires the
+caller to repeat the step while planning; it is not itself a detached bootstrap supervisor.
+`ship_run.py auto` starts a detached journaled bootstrap that repeats `auto-step` until it starts the controller
+or encounters a real blocker. Repeating the same authorized input observes or rejoins the original bootstrap,
+preserving its first authorization and run identity. A changed plan for the same request is rejected rather
+than creating another bootstrap; earlier bootstrap directory layouts are still discovered. A failed process or a confirmed exited process with no result may be retried
+up to three times without replacing its recorded operation. The bootstrap result supplies the controller
+contract path; subsequent `auto` calls refresh controller status and revalidate a completed fix against its
+certificate and source. Not all lifecycle stages are automated.
+`ship_run.py auto-status` takes the returned `--bootstrap-dir` and original `--repositories` / `--read-policy`
+JSON. It is read-only and can observe the existing bootstrap when the plan has changed or is unavailable;
+it never starts a replacement worker.
+`bootstrap_preintent_retry.py` retires a confirmed launch failure under the operation lock and binds the frozen
+configuration, launch, deadline and diagnostic before `auto` retries. Check contention, exhausted attempts,
+tampered diagnostics and status-only observation without resetting bootstrap identity or its deadline.
+Rejoining a running worker validates its recorded launch rather than assuming the current Python executable
+matches the one that started it.
+New bootstraps bind a non-resetting 24-hour preparation deadline, shared by the bootstrap and its planner
+process groups. The compiled contract carries the same absolute deadline into lifecycle scheduling, so
+preparation time is deducted. Earlier bootstrap records and contracts without the field retain their original
+behavior without rewriting their history.
+Before run creation, rejected proposal validation is recorded and fed back for at most three revisions.
+The original input is rechecked on every bootstrap iteration and technical retry usage is carried across
+revisions. The ordinary post-publication validation and independent acceptance remain required.
+Automatic bootstrap also rejects check declarations that its executor cannot run before creating a run; the
+planner may suggest an equivalent empirical argv check, but cannot silently waive an obligation.
+It also rejects multi-repository proposals unless they declare independently executable repositories or a
+supported handoff. An independence declaration requires disjoint roots, no cross-repository criteria or
+contracts and no shared external stores;
+the scheduler processes each sequentially and rechecks earlier verified source. General coupled build and sync
+remain unsupported by the autonomous scheduler.
+`repo_handoffs.py` validates producer/consumer declarations and can inspect a verified producer's
+sealed deliverable and required gate. Consumer paths must be captured in the initial scope and both sides of
+the handoff must be inputs of the consumer's independently executed required gate. Autonomous preparation and
+scheduling support the bound consumer lifecycle when it uses no unsupported cross-repository contracts,
+external stores, slices or from-review mode. The preflight holds shared producer locks and an exclusive
+consumer lock.
+At the ready state, `repo_handoffs.capture` rechecks both sides under those locks and records the exact producer
+states, deliverable versions and gate evidence. Re-entry refuses to replace that record with a different version.
+`validate_capture` checks the recorded state, manifest, snapshots and gate against sealed producer history;
+its current mode also rejects changes after capture. The operation-bound implementer can consume this handoff
+with producer read locks and consumer write locks, and its transition seals the producer history. Autonomous
+review, gate and plan-gap repair prompts retain that original binding; implementer preflight rechecks it after
+locking, including the producer's current state. The scheduler checks the original producer binding at each
+consumer stage and dispatches eligible consumer edits sequentially.
+The consumer's `verified` transition checks the captured producer history, the accepted consumer criterion and
+the required gate's local input binding to the handed-off artifact, and requires their evidence to be sealed in
+the event. History audit checks the historical binding, while completion and autonomous completion status
+also require current inputs. A shared mandatory criterion is supported when every earlier participant has a
+direct handoff to its final assessment owner. `cross_repo_observation.py` binds the verified producer histories
+and source manifests at both checker boundaries; the checker holds shared locks and its evidence seals the exact
+dependency manifests. Its prompt binds each producer's effective read exclusions. Test stale producers, producer
+changes during checking, excluded producer paths and historical replay. General cross-repository synchronization
+remains unsupported.
+`plan_links.py` rebases a plan's Markdown destinations and can retarget links in a referring index. It preserves
+relative targets across a move, handles quoted HTML URL attributes, ignores fenced and inline code, and refuses
+ambiguous URL syntax. The plan rebaser is used for preview preparation; index retargeting is not yet connected
+to publication.
+`autonomous_implementation.py` captures scope-checked partial author edits after an eligible technical failure or reported interruption.
+New unsliced Git initialization uses a sealed full-worktree candidate and shared baseline primitives. Test ignored
+and existing user files, protected generated output, phase-bound backup tampering, direct adoption, partial retries,
+read exclusions, special files, reserved history inside the repository, tracked history files, legacy history and
+locked preflight drift. Exercise protected paths before repair, including a technical retry and a tampered backup.
+A Git-invisible protected path must never be treated as author-owned solely because it exists.
+For new autonomous sliced Git runs, `slice_source_scope_record` captures ignored files already present in approved
+slice write scopes before initialization. Its run-local record binds the initial source to the contract, descriptor
+and schedule; source drift before initialization and altered historical records must fail. Exercise these checks
+with an ignored user file and ensure read exclusions are never crossed. Initial Git slice author attempts bind
+their full approved-slice source at phase start and at locked preflight; test unregistered new, ignored, existing
+and deleted files, unfamiliar work, tampered evidence and distinct retry budgets.
+`autonomous_slice_checks.py` retries recorded failed check attempts within the technical budget, using distinct
+phase and operation IDs and revalidating the prior failure and slice state. Test transient success, exhaustion,
+rewritten failure output and interrupted retries; unknown results must not initiate a retry.
+`autonomous_slice_gate_repair.py` resumes the original author after `slice_gate_failure.py` binds complete failed
+checks and `slice_gate_reservation.py` records a shared repository gate-fix attempt. `slice_gate_retry.py` audits
+technical retries and registered partial checkpoints; `agent_slice_gate_proof.py` audits the final handoff.
+Test repeated reservation, concurrent callers, inherited budgets, changed source, partial work, new in-scope
+files, tampered evidence and fresh independent review. For new non-Git runs test unregistered added, existing and
+deleted files against the initial inventory, unfamiliar work, report and adoption tampering, scope drift before and
+after phase start, and separate technical and scope-reconciliation budgets.
+For new non-Git inventory contracts, `non_git_inventory.py` captures the permitted tree and preserves original
+regular-file and symlink baselines before dispatch. Special filesystem entries are recorded by type and identity
+without opening their contents; they are not certified as source files. The inventory skips real reserved
+workflow-history directories under the project's `plans/`, while observing a symlink at such a path and rejecting
+an explicitly scoped file excluded from the inventory. `scope-check --reconcile` reports unregistered paths and a
+complete source observation; `adopt-edit` binds recognized in-scope edits to the initial
+baseline and records their adoption for audit. The next author decides whether to include a change, and independent
+review and acceptance remain required. Technical and scope-reconciliation attempts have separate budgets. A
+completed author response whose output paths do not match its assigned evidence directory is a technical failure,
+classified from the response without opening those paths. Existing scope-reconciliation decisions retain their
+category during replay. Test interrupted retries, tampered adoption records, source drift after a decision and
+unowned baseline collisions.
+Supervisor status preserves the reconciliation budget and unregistered-path diagnostics when attempts are exhausted.
+Snapshot capture and verification stream files but can still be expensive for large repositories.
+Each retry binds the preceding decision and locked source snapshot to its phase; `agent_implementation_proof.py`
+replays the chain and the final handoff. New first-touch files retain their prepared baselines. Explicit author
+blockers do not consume technical retries and partial edits remain in place when the retry budget is exhausted.
+
+`archive_coverage.py` revalidates the certificate's repository histories, current source and sealed acceptance
+evidence, then validates a proposed whole-plan inventory against the exact approved plan, certificate hash and
+the resulting accepted criterion IDs. A checker must attest to inspecting
+the whole plan; the validator cannot infer that the inventory is exhaustive. The internal
+`autonomous_archive_review.py` obtains and seals this independent inventory after a completion certificate;
+the scheduler invokes it for ship runs. A version 2 whole-plan report may distinguish the original request's selected
+scope; if every selected requirement is verified and only out-of-scope items remain, a sealed pointer permits
+revalidated scoped completion without archiving. `auto` and direct `status` both replay the checker operation and
+completion evidence before reporting that success. A pending version 1 report is retried for scope-aware coverage
+within the original technical budget; it cannot establish scoped completion by itself. When whole-plan
+coverage is complete, `archive_preparation.py` stages a write-once rebased plan and preparation record, refusing
+stale evidence and destination conflicts.
+`archive_indexes.py` scans allowed project and repository Markdown files without entering excluded or internal
+run directories, records ambiguous mentions, and stages immutable baselines and previews for candidates.
+Its content-addressed inventory is recomputed on re-entry and does not edit the live referring documents.
+UTF-8 and BOM-marked UTF-16/UTF-32 indexes preserve their encoding and byte order in the preview. Markdown files
+larger than 32 MiB are scanned and transformed incrementally; unsupported encodings and individual lines longer
+than 4 Mi characters are recorded as unresolved. Transient directory and file replacement races are retried up to
+three times. Plan and index previews are content-addressed so a changed renderer can prepare new artifacts without
+rewriting an earlier run's evidence. Whole-plan coverage records use the same principle; existing unversioned
+preparation records remain readable.
+`archive_index_selection.py` validates a complete classification of an inventory and rejects stale candidates,
+unresolved updates and decisions without their bound baseline. `autonomous_index_review.py` binds the independent
+checker to the inventory and snapshots, revalidates the completion and re-scans before sealing its decisions. Attempts
+across changed inventories share the same bounded technical retry budget. `archive_transaction.py` journals the
+selected writes, publishes the archive and indexes under repository locks, and records readiness before removing
+the live plan. `archive_index_swap.py` atomically exchanges selected indexes and preserves their previous versions;
+the original plan is moved with an exclusive rename to a recorded backup. These operations require filesystem
+support for exclusive renames and atomic exchanges. A transaction-owned plan witness is retained in run history,
+or beside the destination when run-local placement is unavailable, so cleanup never deletes a concurrently replaced file.
+`archive_certificate_guard.py` rejects writes that would invalidate certified source, checks,
+deliverables or recorded dependencies. `archive_evidence.py` independently replays both checker operations and
+the frozen `plan_links_v1.py` renderer; `archive_history.py` permits a missing live plan only when those checks
+and the recoverable transaction validate. Before final publication, selected indexes must still match their reviewed
+previews. After final publication, status checks the sealed transaction, snapshots and preserved originals without
+requiring the live indexes to remain unchanged; subsequent index edits are normal project work.
+Do not change published v1 renderer bytes: add a new version instead.
+Unresolved references, unsupported sliced dependencies and writes that would stale certification remain blocked.
+New multi-repo proposals receive the caller-owned `initialize_all_repos` policy: the scheduler initializes and
+captures every repository before starting implementation in any of them. Missing initial state discovered after
+work started is a blocker, not a new baseline. Historical contracts keep their previous scheduling behavior.
+`init-run --autonomy-bootstrap-sha256` can record that digest in immutable run metadata without changing legacy
+initialization; recording it alone does not publish or validate a contract.
+`prepare` also records the original authorization and timestamp in that metadata, so a retry after run creation
+but before candidate publication can reconstruct the same binding without rewriting history.
+`ship_run.py prepare` accepts `--workflow`, `--run-dir`, `--proposal`, the exact `--request`, explicit
+`--authorization` and `--approved-at`, caller-owned `--repositories` JSON (`[{"id":"...","path":"/..."}]`),
+caller-owned `--read-policy` JSON (`{"read_excludes":{},"inherited_read_policy":null}`), and for ship
+`--plan-path`. It independently resolves review rubrics, creates or rejoins the bound run and publishes the
+candidate. It validates the draft and original plan bytes before creating a new run, then repeats validation
+against the published snapshot. It does not itself derive the proposal or replace the existing skills. Test idempotence,
+concurrent preparation, excluded inputs, existing unbound directories and changed plan bytes.
+`ship_run.py launch` accepts the same inputs plus `--host` and `--executable`, and starts or rejoins the
+controller. A new run checks the executable before creation; an existing controller retains its saved host
+configuration. Repeating the same request with a later authorization timestamp preserves the original binding.
+Before creating a new run, preparation checks related work-item identities. It returns an existing autonomous
+contract only if the user input, semantic contract, policy and sealed original scope match unambiguously;
+multiple, legacy or differing histories require the existing continuity procedure. Test tampered pre-start
+scope, mismatched requests and the absence of a duplicate directory. Exact matching legacy run descriptions
+without work-item IDs are treated as ambiguous; this cannot discover missing or semantically related histories
+whose descriptions and identifiers differ.
+The proposal JSON contains `schema_version: 1`, `source_sha256`, `contract` and `scopes`, with an optional
+`slicing` array naming repositories for independent slicer proposals. It can also include `slicing_required` as a
+subset when the user explicitly requires those repositories to
+be sliced; planner revisions cannot remove it and the slicer cannot select an unsliced execution for them. The source
+hash is over the exact approved plan bytes for ship or UTF-8 bytes of the original request for fix. `contract`
+contains the normal domain criteria, checks, prerequisites and stable `budget_work_items`; caller-owned
+identity, autonomy, policy, repo mapping, rubrics, plan paths and read exclusions must be omitted. `scopes`
+maps every authorized repo to `scope`, `source_scope` and `excludes` path arrays. A changed candidate cannot
+replace the original run.
+`autonomous_schedule.py` selects supported initial implementation, pre-review, review, repository review-repair and gate steps from audited state and binds a
+non-resetting deadline to the original run metadata. `autonomous_supervisor.py` runs that partial scheduler in a
+detached process with status and graceful-stop primitives; a stopped controller leaves guarded work running for
+reconciliation on resume. At the run deadline a guardian terminates repository-locked process groups, records
+whether force was required and holds locks until they exit. The detached supervisor's independent guard also
+terminates a stuck controller and its synchronous helpers.
+It retains a process-group anchor and an inode-bound guard lock through cleanup, preserves separately guarded operations and
+records a truthful stopped or blocked status. An unexpected controller exit is recorded and restarted through
+the existing state-bound controller recovery budget. Unexpected guard exits use a chained run-wide technical retry budget;
+an emergency guard retains the lock and stops the controller if rearming fails. Test hung helpers, descendants
+ignoring termination, unrelated processes, start/stop races, guard crashes, budget exhaustion and legacy configs.
+The active host agent follows the protocol's blocker diagnosis procedure before escalating a stopped controller:
+it inspects evidence, makes an available authorized correction, and resumes the same run only when the blocking
+condition changed and the worker status permits it. This procedure does not run in the detached supervisor.
+`agent_operation.reported_blocker_reason` extracts a reason only from a completed, observed incomplete response;
+review and supported repair steps carry it into status without changing their retry or evidence decisions. Exercise
+malformed and interrupted observations as well as real blocked reviewer and author operations when changing it.
+Detached process groups and partial edits
+still require separate recovery. Verified fixes and eligible whole-plan ship runs can publish and reconcile their
+completion evidence; other lifecycle stages remain to be implemented.
+`autonomous_slice_repo_repair.py` coordinates supported post-integration repo findings: routing and authorization
+are bound to the reviewed state; `slice_repo_repair_reservation.py` reserves one repo pass before edits; checkpoint,
+author, retry and finding modules preserve source and evidence; dependent slices repeat their checks and review;
+and `slice_repo_repair_recovery.py` reconstructs the repo transition from accepted histories. Test real author
+operations, restart and retry boundaries, registered partial edits, stale evidence, reservation races and tampering.
+For new review findings in an owning slice, `slice_followup_refresh.py` binds a verification-only task to the
+original author and reservation; audit the refreshed finding evidence and separate slice and repo budgets.
+`slice_repo_final_refresh.py` binds the last author's verification-only task for multi-author repairs to the
+combined source while preserving each earlier author's audited handoff. `slice_repo_scope_reconciliation.py`
+binds supported non-Git partial edits to a full pre-dispatch inventory, original registered paths, the observed
+author, sealed retry history and unique slice ownership. The original author must adopt recognized work; audit
+the adoption, expanded slice acceptance and recovery-bound repo scope, including tamper and restart cases.
+Test a file that existed before the run and an external modification between attempts; retain the initial
+baseline and reject the changed retry source without overwriting it.
+Test the default inventory policy in both Git and non-Git projects: the policy alone must not trigger a non-Git
+scan for Git, and dependent checks must use the current authorized integration source.
+For Git, test the sealed initialization record with empty and nonempty ignored additions, preserved existing user
+files, ignored new files, tampered baselines, unobserved operations, restart and independent review. Baseline
+storage and validation are limited to readable approved slice scopes; old runs without the proof do not acquire one.
+Exercise both a technical failure and a completed handoff with unregistered edits, including independent retry
+budgets, replay of the actual author result and fresh validation for Git and non-Git sources.
+Test recognized unregistered deletion with the original preserved content, stale originals and tampered backups.
+Unknown or shared owners, unfamiliar work and stale evidence remain blockers. A later
+review-fix by the last writer refreshes all original findings again; historical follow-ups retain their recorded scope.
+Unexpected controller exceptions use `controller_recovery.py`: append-only, chained diagnostics and the
+authorized technical retry limit are keyed to a double-observed lifecycle-state anchor. Reported blockers are
+not retried, and source changes without a new lifecycle state do not reset this allowance. The detached bootstrap
+uses `bootstrap_recovery.py` for bounded retries of unexpected preparation exceptions, preserving its original
+input, authorization, proposal revision and deadline. Test re-entry, exhaustion, state changes, orphaned temporary
+files, exclusions and symlink refusal.
+Autonomous contracts require local check-input bindings. Both check runners seal the input registry, snapshots
+and execution reference; current proof and completion reject changed inputs while historical audit checks the
+original sealed snapshots. Older contracts without this policy retain their original validation behavior.
+`ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
+identified host and executable; resume reuses the saved configuration. Test control from separate processes,
+including an in-flight operation and an invalid host executable. The first start also checks and, when needed,
+syncs managed model adapters before the controller starts; resume can first reconcile already-running work.
+`ship_run.py recover-preflight` records a separately budgeted recovery request after an environment correction;
+resume then starts or rejoins the bound recheck under the protocol's ordinary evidence rules.
+Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
+then checked again; model configuration errors remain visible and do not trigger a fallback model.
+`autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix
+and named capsule through the normal transition; `agent_implementation_proof.py` validates and audits that
+binding. Test both recovery and refusal of a forged or incomplete handoff. Technical author failures can be
+retried within the authorized limit after a locked scope check, including reported interruptions and partial edits. Every retry binds the
+prior decision and source snapshot; the implemented state seals the entire lineage. Test resuming an active retry,
+newly prepared files, multiple partial attempts, exhausted budgets and changed retry evidence. A reported
+substantive blocker remains visible rather than being classified as a technical failure.
+`author_preintent_retry.py` records an absent initial author launch only after a locked source recheck, prevents
+the retired operation from dispatching later, and binds its diagnostic and original task into the retry lineage.
+Exercise retry exhaustion, source drift, mixed failures and historical evidence tampering.
+`slice_author_preintent.py` applies the same locked retirement to initial slice authors; `slice_author_retry.py`
+checks the retired launch alongside ordinary partial retries and binds the schedule and accepted sibling state.
+Test mixed attempt order, source drift, Git and non-Git source, retry exhaustion and history tampering.
+`slice_repair_preintent.py` retires an absent slice review-repair launch under the operation and repository locks;
+`slice_repair_retry.py` binds that launch and diagnostic into the existing author and partial-repair lineage without
+inventing a phase end. Exercise repeated unstarted launches, both orders of partial and unstarted attempts, source
+drift, Git and non-Git source, budget exhaustion and historical evidence tampering.
+`slice_gate_preintent.py` applies the same locked retirement to slice gate repairs, retaining the original gate
+reservation. `slice_gate_retry.py` validates unstarted launches alongside partial edits and scope reconciliation,
+with separate retry budgets; test source drift, tampering, both retry orders, exhaustion and independent rechecks.
+`slice_plan_gap_preintent.py` retires an unstarted contributor only under the operation and repository locks after
+checking both scoped and full source. `slice_plan_gap_retry.py` binds its diagnostic, author, checkpoint and prior
+partial or reconciliation history to the replacement; test Git and non-Git drift, budget exhaustion, tampering,
+mixed failure order and independent review and assessment.
+For approved fix additions absent from a frozen schedule, slice integration creates only an unverified matrix row;
+routing sends the assessed gap through the original authorized write scopes without inventing schedule contributions.
+Integration artifacts distinguish amendment chains, and historical integration and routing reconstruct the criteria
+effective at their original boundaries. Exercise added requirements, later additions, source scope and fresh independent
+assessment before changing this behavior.
+`slice_repo_preintent.py` retires absent sliced repository-review authors with a bound full source observation;
+`slice_repo_repair_retry.py` seals their launch evidence into the author and reserved-pass chain. Test Git and
+non-Git source drift, retry exhaustion, partial work, tampering and the subsequent independent review.
+`autonomous_repair.py` runs a repository review fix only after the budget precheck, preserving resume versus
+capsule rotation. Its bounded technical retries preserve scope-checked partial work when the author and end source
+are observed and no completed or blocked handoff was submitted. `agent_repair_retry.py` checks failed host output;
+`agent_repair_proof.py` replays every attempt and binds the prior decisions before accepting fresh finding proof.
+`repair_preintent_retry.py` additionally retires an unstarted worker under the operation and repository locks,
+binding the original session or capsule and source without inventing an observed author or a phase end.
+Changed source after the recorded phase, unknown authors and unconfirmed scope remain blocked. Prepared new files
+are included in the partial source observation only after verifying their first-touch and scope-journal records. `agent_repair_proof.py` binds the returned applied evidence and new capsule to the observed
+phase. Same-session continuation binds the original author role snapshot, including inherited read exclusions.
+Exercise repeated fixes, budget exhaustion, fresh review, worker loss and stale or forged artifacts.
+`autonomous_gate_repair.py` handles supported unsliced empirical pre-review and gate failures using the separate
+gate-fix budget and plan gaps using the review-fix budget; `agent_gate_repair_proof.py` binds the relevant
+failure or assessment, observed author and resulting capsule. Pre-review repair also seals the runner operation
+and output. Exercise multiple failures,
+exhausted budgets, repeated repairs, worker loss, resumed authors and a subsequent independent review.
+Workers confirmed absent before intent use the technical retry budget. `gate_author_preintent.py` binds each
+retired launch, source, original plan and author context; historical proof checks the whole chain. Exercise plan-gap
+and gate-fix budgets, resumed sessions, Git protection, source drift, tampering and repeated unstarted launches.
+`gate_author_retry.py` also selects eligible unsubmitted partial attempts after checking their observed author,
+scope and ending source. The retry decision and any preceding unstarted launch are audited with the final handoff;
+reported blockers and completed handoffs are not treated as technical failures. Test mixed attempt chains and
+preservation of protected Git content as well as later source drift. Historical unstarted gate authors created
+before retry-source bindings remain auditable through their verified marker and prompt; newer attempts bind both.
+The journal reserves an operation before starting its detached worker: repeated calls with the same request
+rejoin it, while a changed request is refused. Test concurrent dispatch and inherited-lock validation.
+The capsule helper's optional named output supports recovery after a partial publication; test that changed
+source, changed author, and paths outside the task's capsule directory are refused.
+`capsule_rules.py` is the shared source for draft fields and size validation used by both publication and
+historical implementation-proof validation.
+Repair evidence may claim a finding ID only from the task's current sealed review. Exercise repository and
+slice histories, stale or foreign reviews, failed evidence and command binding when changing this path.
 Repository transition counter and recovery-seal audits are in `workflows/ship-fix/lib/repo_history.py`.
 The same module checks completion certificate bindings during a historical budget audit.
 Ordered lifecycle event reads are in `workflows/ship-fix/lib/history_reader.py`.

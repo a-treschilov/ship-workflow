@@ -254,14 +254,15 @@ class ReplacementFixture:
             end = self.run / f"telemetry/{identifier}-end.json"
             workflow.phase_from_flags(predecessor, str(start), event="phase-start", **binding)
             if status == "passed":
+                if extra_success:
+                    extra = {**binding, "phase_id": "extra-success"}
+                    workflow.phase_from_flags(predecessor, str(self.run / "telemetry/extra-success-start.json"),
+                                              event="phase-start", **extra)
                 self.source.write_text("gate repair\n")
             workflow.phase_from_flags(predecessor, str(end), event="phase-end", status=status,
                                       end_reason={"failed": "api-error", "blocked": "unknown",
                                                   "passed": "done"}[status], **binding)
         if extra_success:
-            extra = {**binding, "phase_id": "extra-success"}
-            workflow.phase_from_flags(predecessor, str(self.run / "telemetry/extra-success-start.json"),
-                                      event="phase-start", **extra)
             workflow.phase_from_flags(predecessor, str(self.run / "telemetry/extra-success-end.json"),
                                       event="phase-end", status="passed", **extra)
         self.move("edited-unverified", action="gate-fix", repair_phase_id=identifier, gate_failure_path=failure)

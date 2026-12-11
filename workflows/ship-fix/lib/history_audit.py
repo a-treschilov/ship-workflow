@@ -12,6 +12,15 @@ class HistoryAuditAccess(NamedTuple):
     absolute_file: Any
     accept_review_findings: Any
     applied_findings: Any
+    audit_agent_implementation: Any
+    audit_agent_repair: Any
+    audit_agent_gate_repair: Any
+    audit_agent_review: Any
+    audit_agent_assessment: Any
+    audit_agent_matrix_refresh: Any
+    audit_autonomy_scope: Any
+    audit_non_git_inventory: Any
+    audit_git_worktree_inventory: Any
     audit_review_deferral: Any
     bound: Any
     budget_continuity: Any
@@ -38,10 +47,13 @@ class HistoryAuditAccess(NamedTuple):
     review_budget: Any
     scope_amendment: Any
     slice_repair_recovery: Any
+    slice_plan_gap_recovery: Any
     slicer: Any
     state: Any
     validate_repo_finding_freshness: Any
+    validate_repo_handoff_consumption: Any
     validate_repo_partial_retry: Any
+    validate_autonomy: Any
     with_read_policy: Any
 
 
@@ -82,6 +94,7 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
     scope_amendment = access.scope_amendment
     sha = lambda path: guarded_sha(path, value)
     slice_repair_recovery = access.slice_repair_recovery
+    slice_plan_gap_recovery = access.slice_plan_gap_recovery
     slicer = access.slicer
     state = access.state
     validate_repo_finding_freshness = access.validate_repo_finding_freshness
@@ -100,6 +113,7 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
             and value.get("workflow") in {"ship", "fix"}, "Invalid historical workflow contract")
     require(contract_file.parent.name == value.get("run_id"), "Contract/run directory mismatch")
     require(repo in value.get("repos", []), "Unknown historical repo")
+    access.validate_autonomy(value)
     if read_excludes:
         inherited_policy = (*inherited_policy, (value["repo_paths"][repo], read_excludes))
     value = with_read_policy(value, inherited_policy)
@@ -146,15 +160,40 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         transitions=TRANSITIONS, terminal=TERMINAL, review_limit=REVIEW_FIX_BUDGET)
     recovery_audit = repo_history.RecoveryAuditAccess(
         applied_findings=applied_findings,
+        audit_agent_implementation=access.audit_agent_implementation,
+        audit_agent_repair=access.audit_agent_repair,
+        audit_agent_gate_repair=access.audit_agent_gate_repair,
+        audit_agent_review=access.audit_agent_review,
+        audit_agent_assessment=access.audit_agent_assessment,
+        audit_agent_matrix_refresh=access.audit_agent_matrix_refresh,
+        audit_autonomy_scope=access.audit_autonomy_scope,
+        audit_non_git_inventory=access.audit_non_git_inventory,
+        audit_git_worktree_inventory=access.audit_git_worktree_inventory,
         bound=bound,
         check_event_seals=check_event_seals,
         event_manifest=event_manifest,
+        guarded_load=guarded_load,
         require=require,
         slice_repair_recovery=slice_repair_recovery,
+        slice_plan_gap_recovery=slice_plan_gap_recovery,
         validate_repo_finding_freshness=validate_repo_finding_freshness,
         validate_repo_partial_retry=validate_repo_partial_retry)
-    verified_seals = repo_history.audit_recovery_seals(contract_file, value, repo, events, access=recovery_audit)
-    certificate = gate_budget_certificate(contract_file, value, repo, events, lineage_cache=lineage_cache)
+    verified_seals = repo_history.audit_recovery_seals(contract_file, value, repo, events, access=recovery_audit,
+                                                        registration_states=registration_states)
+    if any(item.get("consumer") == repo for item in value.get("repo_handoffs", [])):
+        handoff_value = {**value, "_contract_path": str(contract_file)}
+        for _, _, event in events:
+            if event.get("status") == "verified":
+                paths = access.validate_repo_handoff_consumption(handoff_value, repo, event, current=False)
+                seals = event.get("artifact_hashes", {})
+                require(all(seals.get(path) == guarded_sha(path, handoff_value) for path in paths),
+                        "Historical consumer state does not seal its handoff evidence")
+    # A private historical snapshot can predate the run's completion
+    # certificate. The later certificate is not evidence available at that
+    # boundary; applying it to the prefix would require its verified state to
+    # appear before it existed. Full-history audits still validate it.
+    certificate = (None if _snapshot is not None and events[-1][2].get("status") != "verified" else
+                   gate_budget_certificate(contract_file, value, repo, events, lineage_cache=lineage_cache))
     lineage = GateFixLineage(value, repo, lineage_cache)
     limit, grants = review_budget(events, contract_file, value, repo, visited,
                                   gate_lineage=lineage, certificate=certificate)

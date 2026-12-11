@@ -25,6 +25,7 @@ class CompletionAccess(NamedTuple):
     deliverable_binding: Any
     delivery_status: Any
     fresh: Any
+    fresh_non_git_inventory: Any
     guarded_entries: Any
     guarded_history: Any
     guarded_load: Any
@@ -44,6 +45,7 @@ class CompletionAccess(NamedTuple):
     seal_files: Any
     state: Any
     validate_history: Any
+    validate_repo_handoff_consumption: Any
 
 
 def complete(contract_path, out, *, access):
@@ -84,7 +86,9 @@ def complete(contract_path, out, *, access):
     seal_files = access.seal_files
     state = access.state
     validate_history = access.validate_history
+    validate_repo_handoff_consumption = access.validate_repo_handoff_consumption
     value = contract(contract_path)
+    REVIEW_FIX_BUDGET = value.get("autonomy", {}).get("review_fix_limit", REVIEW_FIX_BUDGET)
     require_unreserved(value, contract_path)
     root = Path(contract_path).parent
     output = guarded_resolve(Path(out).absolute(), value)
@@ -118,6 +122,7 @@ def complete(contract_path, out, *, access):
                             manifest(value, repo, latest["initial_manifest"]))
         final = fresh(value, repo, latest["source_manifest"],
                       sorted(set(latest["scope"]) | set(latest["source_scope"])), latest["excludes"])
+        access.fresh_non_git_inventory(value, repo, latest)
         # Revalidate prior repos after all consumers and checker activity.
         delivery, delivery_paths = deliverable_binding(value, repo, latest.get("deliverable_manifest_path"))
         paths += delivery_paths + recheck_pre_review(value, repo, latest, final, delivery)
@@ -127,6 +132,8 @@ def complete(contract_path, out, *, access):
         paths += check_set(value, repo, "required_gates", latest["gate_evidence_paths"], final, delivery=delivery)
         paths += assessment(value, repo, latest["assessment_path"], final,
                             manifest(value, repo, latest["initial_manifest"]), delivery=delivery)
+        if any(item.get("consumer") == repo for item in value.get("repo_handoffs", [])):
+            paths += validate_repo_handoff_consumption(value, repo, latest)
         used = latest.get("review_fix_count", 0)
         grants_total = sum(item["additional_passes"] for item in grants)
         continuity = budget_continuity(value, repo, contract_path)
@@ -191,7 +198,7 @@ def complete(contract_path, out, *, access):
             deliveries = delivery_status(value, repo, latest, recheck=False)
             require(all(item["status"] == "verified" for item in deliveries), "Completion deliverable is stale")
             repos[repo]["deliverables"] = deliveries
-        if value.get("external_stores"):
+        if value.get("external_stores") or value.get("telemetry_policy", {}).get("local_input_binding_required"):
             inputs = check_input_status(value, repo, latest)
             require(all(item["status"] == "verified" for item in inputs), "Completion check input is stale")
             repos[repo]["check_inputs"] = inputs
@@ -204,6 +211,7 @@ def complete(contract_path, out, *, access):
     for replacement in replacements:
         paths.extend([replacement["closure_path"], *replacement["files"]])
     for repo, entry in repos.items():
+        access.fresh_non_git_inventory(value, repo, snapshots[repo][-1][2])
         current = history_snapshot(guarded_resolve(root, value) / repo, value)
         require(current == snapshots[repo] and current[-1][3] == certified_state_hashes[repo],
                 "Completion state changed during checks")
@@ -216,6 +224,18 @@ def complete(contract_path, out, *, access):
     for repo in repos:
         require(history_snapshot(guarded_resolve(root, value) / repo, value) == snapshots[repo],
                 "Completion state changed during sealing")
+    if value.get("telemetry_policy", {}).get("local_input_binding_required"):
+        for repo, summary in repos.items():
+            latest = guarded_load(absolute_file(summary["state_path"], value), value)
+            inputs = check_input_status(value, repo, latest)
+            require(all(item["status"] == "verified" for item in inputs) and inputs == summary.get("check_inputs", []),
+                    "Completion check inputs changed during sealing")
+    for repo, summary in repos.items():
+        if any(item.get("consumer") == repo for item in value.get("repo_handoffs", [])):
+            latest = guarded_load(absolute_file(summary["state_path"], value), value)
+            handoff_paths = validate_repo_handoff_consumption(value, repo, latest)
+            require(all(seals.get(path) == guarded_sha(path, value) for path in handoff_paths),
+                    "Completion handoff changed during sealing")
     if value.get("external_stores"):
         confirm_completion_versions(value, repos)
     state.write_once(output, {"schema_version": VERSION, "run_id": value["run_id"],

@@ -25,6 +25,8 @@ def apply_budget_grant(contract_path, value, repo, request, events, previous, da
                        gate_lineage=None, access):
     """Validate a user's one-time run-local grant and return its sealed summary."""
     REVIEW_FIX_BUDGET = access.REVIEW_FIX_BUDGET
+    if value.get("autonomy") is not None:
+        REVIEW_FIX_BUDGET = value["autonomy"]["review_fix_limit"]
     absolute_file = access.absolute_file
     bound = access.bound
     budget_continuity = access.budget_continuity

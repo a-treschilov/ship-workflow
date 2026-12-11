@@ -51,6 +51,40 @@ class RunSetupTests(unittest.TestCase):
             end = json.loads((run / 'telemetry/setup-first-end.json').read_text())
             self.assertEqual(('setup', 'failed'), (end['phase'], end['status']))
 
+    def test_init_binds_optional_autonomous_bootstrap(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
+            root = Path(directory)
+            run = root / 'plans/.fix-runs/new-run'
+            args = ['python3', '-I', '-B', str(SCRIPT), 'init-run', '--run-dir', str(run), '--workflow', 'fix',
+                    '--repo', 'api', '--description', 'Repair a problem', '--autonomy-bootstrap-sha256', 'not-a-hash']
+            failed = subprocess.run(args, cwd=root, text=True, capture_output=True)
+            self.assertNotEqual(0, failed.returncode)
+            self.assertFalse(run.exists())
+            args[-1] = 'a' * 64
+            result = subprocess.run(args, cwd=root, text=True, capture_output=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual('a' * 64, json.loads((run / 'run.json').read_text())['autonomy_bootstrap_sha256'])
+
+    def test_init_requires_complete_nonfuture_bootstrap_authorization(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
+            root = Path(directory)
+            run = root / 'plans/.fix-runs/new-run'
+            base = ['python3', '-I', '-B', str(SCRIPT), 'init-run', '--run-dir', str(run), '--workflow', 'fix',
+                    '--repo', 'api', '--description', 'Repair a problem']
+            digest = ['--autonomy-bootstrap-sha256', 'a' * 64]
+            approved = ['--autonomy-bootstrap-approved-at', '2026-01-01T00:00:00Z']
+            authorization = ['--autonomy-bootstrap-authorization', 'Proceed autonomously']
+            for options in (approved + authorization, digest + approved, digest + authorization,
+                            digest + ['--autonomy-bootstrap-approved-at', '2999-01-01T00:00:00Z'] + authorization):
+                result = subprocess.run(base + options, cwd=root, text=True, capture_output=True)
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(run.exists())
+            result = subprocess.run(base + digest + approved + authorization, cwd=root, text=True, capture_output=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            metadata = json.loads((run / 'run.json').read_text())
+            self.assertEqual(('2026-01-01T00:00:00Z', 'Proceed autonomously'),
+                             (metadata['autonomy_bootstrap_approved_at'], metadata['autonomy_bootstrap_authorization']))
+
     def test_invalid_run_location_or_missing_plan_does_not_create_run(self):
         with tempfile.TemporaryDirectory(dir=os.environ['SHIP_TEST_TMPDIR']) as directory:
             root = Path(directory)

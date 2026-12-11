@@ -179,7 +179,14 @@ def validate_binding(state, path, value, policies, *, historical=False):
         state.require(end["status"] == "passed" and end["repo"] == repo
                       and decision["end_sha256"] == end_hash and end["inputs"] == hashes,
                       f"Slicer result or exact input hashes mismatch for {repo}")
-        state.require(decision["approved_by"] == "user", "Slicer decision must be approved by the user")
+        if decision["approved_by"] == "orchestrator":
+            autonomy = value.get("autonomy")
+            state.require(isinstance(autonomy, dict) and autonomy.get("approved_by") == "user"
+                          and decision.get("user_authorization") == autonomy.get("user_authorization")
+                          and state.timestamp(autonomy.get("approved_at")) <= state.timestamp(pairs[phase_id]["start"][0]["at"]),
+                          "Slicer delegation requires prior user autonomy authorization")
+        else:
+            state.require(decision["approved_by"] == "user", "Slicer decision must be approved by the user")
         state.text(decision["user_authorization"], "slicer user authorization")
         state.require(state.timestamp(end["at"]) <= state.timestamp(decision["approved_at"])
                       <= state.timestamp(now()), "Slicer decision timestamp is outside the approval window")
@@ -245,6 +252,10 @@ def record_boundary(workflow, args, root, contract, draft, hashes, policies):
         state.require("start" in pair and pair["start"][0].get("inputs") == hashes,
                       "Slicer draft, plan or run metadata changed after dispatch, or start is missing")
     if args.event == "start":
+        workflow.contract(contract, draft=draft, slicer_draft=True)
+        if draft.get("autonomy") is not None:
+            state.require(state.timestamp(draft["autonomy"].get("approved_at")) <= state.timestamp(event["at"]),
+                          "Autonomy authorization postdates slicer dispatch")
         state.require(not any((args.status, args.end_reason, args.agent_id, args.tool_use_id, args.result)),
                       "Slicer start cannot contain a result")
         session = args.session_id
@@ -253,7 +264,6 @@ def record_boundary(workflow, args, root, contract, draft, hashes, policies):
         state.require(not state.guarded_exists(end_path, policies), "Slicer end already exists")
         state.require(not any("end" not in pair and pair["start"][0]["repo"] == args.repo for pair in pairs.values()),
                       "Repository already has an open slicer attempt")
-        workflow.contract(contract, draft=draft, slicer_draft=True)
         destination = start_path
     else:
         pair = pairs.get(identifier, {})

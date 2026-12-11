@@ -548,9 +548,31 @@ class StateCaptureTests(StateFixture, unittest.TestCase):
 
     def test_unstable_capture_is_rejected(self):
         different = {**self.manifest, "fingerprint": "changed"}
-        with patch.object(state, "capture_once", side_effect=[self.manifest, different]):
+        with patch.object(state, "capture_once", side_effect=[self.manifest, different, self.manifest, different, self.manifest]):
             with self.assertRaises(ValueError):
                 state.capture(self.repo, ["source.txt"])
+
+    def test_capture_recovers_after_a_transient_change_only_when_two_scans_match(self):
+        different = {**self.manifest, "fingerprint": "changed"}
+        with patch.object(state, "capture_once", side_effect=[self.manifest, different, different]) as scan:
+            self.assertEqual(different, state.capture(self.repo, ["source.txt"]))
+        self.assertEqual(3, scan.call_count)
+
+    def test_git_capture_returns_the_stabilized_source_after_a_write_between_scans(self):
+        original = state.capture_once
+        calls = []
+        def capture_then_write(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls.append(result)
+            if len(calls) == 1:
+                self.source.write_text("updated during capture\n")
+            return result
+        with patch.object(state, "capture_once", side_effect=capture_then_write):
+            captured = state.capture(self.repo, ["source.txt"])
+        self.assertEqual(3, len(calls))
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual(calls[1], captured)
+        self.assertEqual(captured, state.capture(self.repo, ["source.txt"]))
 
     def test_manifest_tampering_is_rejected(self):
         value = copy.deepcopy(self.manifest)

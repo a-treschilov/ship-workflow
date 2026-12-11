@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import copy
 import hashlib
+import importlib.util
 import json
 import re
 from typing import Any, NamedTuple
@@ -12,6 +13,7 @@ from typing import Any, NamedTuple
 class AmendmentsAccess(NamedTuple):
     VERSION: Any
     absolute_file: Any
+    agent_operation_seals: Any
     amended_dependency_bindings: Any
     bound: Any
     check_seals: Any
@@ -590,13 +592,16 @@ def amended_static_binding(value, repo, record, criterion, *, historical=False, 
     start_path = absolute_file(root / "telemetry" / f"{phase_id}-start.json", value)
     end_path = absolute_file(root / "telemetry" / f"{phase_id}-end.json", value)
     start, end = guarded_load(start_path, value), guarded_load(end_path, value)
+    operation_bound = (value.get("telemetry_policy", {}).get("agent_checker_required") is True
+                       and record.get("checker_operation_bound") is True)
     require(start.get("phase") == end.get("phase") == "checker"
             and start.get("event") == "phase-start" and end.get("event") == "phase-end"
             and start.get("repo") == end.get("repo") == repo
             and start.get("run_id") == end.get("run_id") == value["run_id"]
             and matching[0]["sha256"] in start.get("fix_amendment_sha256s", [])
             and end.get("start_sha256") == guarded_sha(start_path, value)
-            and end.get("checkpoint_path") == str(path) and end.get("checkpoint_sha256") == guarded_sha(path, value)
+            and (operation_bound or (end.get("checkpoint_path") == str(path)
+                                     and end.get("checkpoint_sha256") == guarded_sha(path, value)))
             and end.get("status") == "passed" and isinstance(end.get("agent_id"), str) and end["agent_id"].strip(),
             "Checker phase does not bind the inspection")
     require_independent_checker(value, end["agent_id"])
@@ -614,6 +619,14 @@ def amended_static_binding(value, repo, record, criterion, *, historical=False, 
     require(source["fingerprint"] == snapshot.get("source_fingerprint"), "Checker source fingerprint changed")
     for field in ("before_manifest", "after_manifest"):
         state.match_source(manifest(value, repo, record[field]), source, repo_read_excludes(value, repo))
+    operation_seals = []
+    if operation_bound:
+        spec = importlib.util.spec_from_file_location("ship_amended_inspection_proof",
+                                                     Path(__file__).with_name("agent_amended_inspection.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        operation_seals = module.verify(value, repo, inspection, criterion, matching[0], start, end, source,
+                                        access=access)
     dependencies = amended_dependency_bindings(value, repo, record, criterion, historical=historical)
     return [str(path), str(start_path), str(end_path), str(snapshot_path), matching[0]["path"],
-            matching[0]["state_path"], *dependencies]
+            matching[0]["state_path"], *dependencies, *operation_seals]

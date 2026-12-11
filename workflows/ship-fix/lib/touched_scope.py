@@ -70,8 +70,17 @@ def read(state, scope, repo, root, baseline, policies):
             path = state.relative_path(record.get("path"))
             state.require(name == state.digest(path) + ".json", "Invalid touched journal entry")
             if kind == "prepared":
-                state.require(set(record) == {"path", "baseline"} and isinstance(record["baseline"], dict),
+                state.require(set(record) in ({"path", "baseline"}, {"path", "baseline", "adoption_path"})
+                              and isinstance(record["baseline"], dict),
                               "Invalid prepared path record")
+                if "adoption_path" in record:
+                    adoption = Path(record["adoption_path"])
+                    state.require(adoption.is_absolute() and adoption.is_relative_to(Path(scope).parent.parent)
+                                  and adoption.name == state.digest(path) + ".json"
+                                  and adoption.parent.name == "adoptions", "Invalid adoption record path")
+                    entry = load_json(state, adoption, policies)
+                    state.require(isinstance(entry, dict) and entry.get("path") == path
+                                  and entry.get("baseline") == record["baseline"], "Adoption record is missing or changed")
                 result[kind][path] = record
             else:
                 state.require(set(record) == {"path"}, "Invalid confirmed path record")

@@ -4,6 +4,7 @@ import difflib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Any, NamedTuple
 
@@ -26,6 +27,15 @@ class BaselineAccess(NamedTuple):
     write_once: Any
 
 
+def marker_directory(directory):
+    """Keep full-inventory metadata separate from arbitrary repository paths."""
+    directory = Path(directory)
+    if (directory.name == "baselines" and directory.parent.parent.name == "inventory-candidates"
+            and re.fullmatch(r"candidate-[0-9a-f]{32}", directory.parent.name)):
+        return directory.parent / "markers"
+    return directory / ".ship-state"
+
+
 def baseline_record(root, directory, path, *, guard=Path, pinned=False, access):
     PathNames = access.PathNames
     capture_lstat = access.capture_lstat
@@ -37,7 +47,7 @@ def baseline_record(root, directory, path, *, guard=Path, pinned=False, access):
     require = access.require
     safe_path = access.safe_path
     spelling_key = access.spelling_key
-    markers = guard(directory / ".ship-state")
+    markers = guard(marker_directory(directory))
     if pinned:
         marker_name = digest(path) + ".json"
         try:
@@ -126,7 +136,7 @@ def baseline(root, directory, path, *, pinned_directory=None, policies=(), acces
     if pinned_directory is not None:
         with open_directory(directory, create=True):
             pass
-    marker = directory / ".ship-state" / (digest(path) + ".json")
+    marker = marker_directory(directory) / (digest(path) + ".json")
     record = baseline_record(root, directory, path, guard=guard if policies else Path,
                              pinned=pinned_directory is not None)
     if record is not None:

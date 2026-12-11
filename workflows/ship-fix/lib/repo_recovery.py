@@ -10,6 +10,7 @@ class RepoRecoveryAccess(NamedTuple):
     END_REASONS: Any
     VERSION: Any
     absolute_file: Any
+    agent_operation_seals: Any
     bound: Any
     check_input_status: Any
     check_repair_capsule: Any
@@ -116,6 +117,7 @@ def repo_partial_recovery(contract_path, value, repo, events, phase_id, retry_id
     require(start.get("agent_id") == old_author, "Interrupted repair author mismatch")
     paths = [str(contract_path), str(prior_path), str(blocked_path), str(start_path), str(end_path),
              prior["source_manifest"], blocked["source_manifest"], prior["review_path"]]
+    paths += access.agent_operation_seals(contract_path, value, end)
     if start.get("capsule_path"):
         require(value.get("author_rotation") == "capsule" and author != old_author
                 and start.get("capsule_path") == end.get("capsule_path"), "Invalid interrupted handoff")
@@ -342,6 +344,7 @@ def inspect_failed_repo_retry(contract_path, value, repo, events, start_path, *,
             "Failed retry checkpoint does not retain all unfinished findings")
     paths = [str(start_path), str(end_path), str(recovery_path), str(checkpoint_path),
              *recovery["artifact_hashes"]]
+    paths += access.agent_operation_seals(contract_path, value, end)
     if recovery.get("kind") == "ship-repo-partial-retry-continuation-v1":
         snapshots = start.get("repo_recovery_dependencies")
         require(snapshots is not None and snapshots == end.get("repo_recovery_dependencies"),

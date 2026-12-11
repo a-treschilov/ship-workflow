@@ -76,6 +76,104 @@ class ArtifactTests(unittest.TestCase):
                                "--evidence-dir", str(self.evidence), "--out", str(out), *extra],
                               capture_output=True, text=True)
 
+    def test_backup_streams_large_file_in_bounded_reads(self):
+        source = self.repo / "large.bin"
+        source.write_bytes(b"x" * (2 * 1024 * 1024 + 17))
+        original = artifacts.state.capture_open
+        reads = []
+        class Reader:
+            def __init__(self, handle):
+                self.handle = handle
+            def __enter__(self):
+                self.inner = self.handle.__enter__()
+                return self
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+            def read(self, size=-1):
+                reads.append(size)
+                if size <= 0 or size > 1024 * 1024:
+                    raise AssertionError("Unbounded backup read")
+                return self.inner.read(size)
+            def fileno(self):
+                return self.inner.fileno()
+        destination = self.root / "backup.bin"
+        with patch.object(artifacts.state, "capture_open", side_effect=lambda *a, **k: Reader(original(*a, **k))):
+            with destination.open("wb") as writer:
+                artifacts.copy_backup(source, writer, ())
+        self.assertGreaterEqual(len(reads), 3)
+        self.assertEqual(source.read_bytes(), destination.read_bytes())
+
+    def test_backup_does_not_follow_a_symlink_to_excluded_data(self):
+        secret = self.repo / "secret"
+        secret.mkdir()
+        (secret / "private.txt").write_text("private")
+        link = self.repo / "link.txt"
+        link.symlink_to(secret / "private.txt")
+        with (self.root / "backup.bin").open("wb") as writer:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                artifacts.copy_backup(link, writer, ((self.repo, ("secret",)),))
+
+    def test_backup_can_follow_a_permitted_final_symlink(self):
+        link = self.repo / "link.txt"
+        link.symlink_to(self.repo / "src/a.txt")
+        destination = self.root / "backup.bin"
+        with destination.open("wb") as writer:
+            artifacts.copy_backup(link, writer, ((self.repo, ("secret",)),))
+        self.assertEqual("alpha\n", destination.read_text())
+
+    def test_backup_detects_a_source_changed_during_copy(self):
+        source = self.repo / "large.bin"
+        source.write_bytes(b"x" * (2 * 1024 * 1024))
+        class ChangingWriter:
+            def __init__(self, handle):
+                self.handle = handle
+                self.changed = False
+            def write(self, data):
+                result = self.handle.write(data)
+                if not self.changed:
+                    self.changed = True
+                    source.write_bytes(b"changed")
+                return result
+        with (self.root / "backup.bin").open("wb") as handle:
+            with self.assertRaisesRegex(ValueError, "Source changed during backup"):
+                artifacts.copy_backup(source, ChangingWriter(handle), ())
+
+    def test_backup_detects_a_source_path_replaced_during_copy(self):
+        source = self.repo / "large.bin"
+        source.write_bytes(b"x" * (2 * 1024 * 1024))
+        class SwappingWriter:
+            def __init__(self, handle):
+                self.handle = handle
+                self.swapped = False
+            def write(self, data):
+                result = self.handle.write(data)
+                if not self.swapped:
+                    self.swapped = True
+                    source.rename(self.repo_path / "old.bin")
+                    source.write_bytes(b"replacement")
+                return result
+        with (self.root / "backup.bin").open("wb") as handle:
+            writer = SwappingWriter(handle)
+            writer.repo_path = self.repo
+            with self.assertRaisesRegex(ValueError, "Source changed during backup"):
+                artifacts.copy_backup(source, writer, ())
+
+    def test_backup_detects_a_symlink_retargeted_during_copy(self):
+        link = self.repo / "link.txt"
+        link.symlink_to(self.repo / "src/a.txt")
+        other = self.repo / "other.txt"
+        class RetargetingWriter:
+            def __init__(self, handle):
+                self.handle = handle
+            def write(self, data):
+                result = self.handle.write(data)
+                link.unlink()
+                link.symlink_to(other)
+                return result
+        with (self.root / "backup.bin").open("wb") as handle:
+            with self.assertRaisesRegex(ValueError, "Source changed during backup"):
+                artifacts.copy_backup(link, RetargetingWriter(handle), ())
+
     def test_begin_edit_refuses_out_of_scope_path(self):
         result = self.cli("begin-edit", "other.txt")
         self.assertEqual(result.returncode, 2)
@@ -412,6 +510,24 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(result["criteria"][1], old_rows[1])
         self.assertEqual(result["criteria"][0]["evidence_paths"], [str(records / "replacement.json")])
 
+    def test_matrix_can_append_only_an_applicable_approved_fix_amendment(self):
+        task = artifacts.task_file(self.task)
+        base = self.run_dir / "base-matrix.json"
+        old = {"criterion_id": "c1", "evidence_paths": ["keep"]}
+        base.write_text(json.dumps({"schema_version": 2, "run_id": "run-1", "repo": "repo", "criteria": [old]}))
+        rows = self.run_dir / "added-row.json"
+        additions = {"_fix_amendments": [{"criteria": [{"id": "c2", "repos": ["repo"]},
+                                                         {"id": "other", "repos": ["elsewhere"]}]}]}
+        with patch.object(artifacts.workflow, "contract", return_value=additions):
+            for identifier in ("unknown", "other"):
+                rows.write_text(json.dumps([{"criterion_id": identifier, "runs": []}]))
+                with self.assertRaisesRegex(ValueError, "approved fix amendment"):
+                    artifacts.matrix(task, str(rows), str(base))
+            rows.write_text(json.dumps([{"criterion_id": "c2", "runs": [], "status": "unverified"}]))
+            artifacts.matrix(task, str(rows), str(base))
+        result = json.loads((self.evidence / "matrix/1.json").read_text())
+        self.assertEqual(result["criteria"], [old, {"criterion_id": "c2", "status": "unverified", "evidence_paths": []}])
+
     def test_run_check_uses_contract_argv_only(self):
         result = self.cli("run", "r2", "--check", "c1-check")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -464,6 +580,41 @@ class ArtifactTests(unittest.TestCase):
         (self.repo / "src/a.txt").write_text("beta\n")
         changed = self.cli("since-capsule", str(capsule))
         self.assertIn("changed since capsule: src/a.txt", changed.stdout)
+
+    def test_named_capsule_recovers_a_partial_publication_without_rewriting(self):
+        self.cli("begin-edit", "src/a.txt")
+        draft = self.run_dir / "draft.json"
+        fields = {field: [] for field in artifacts.CAPSULE_FIELDS}
+        fields["task"] = "fix alpha"
+        draft.write_text(json.dumps(fields))
+        target = self.evidence / "capsules/implement-1.json"
+        args = ("capsule", str(draft), "--agent-id", "agent-x", "--out", str(target))
+        first = self.cli(*args)
+        self.assertEqual(0, first.returncode, first.stderr)
+        original, manifest = target.read_bytes(), target.with_name("implement-1.manifest.json").read_bytes()
+        target.unlink()  # Simulate interruption after the sidecar was published.
+        draft.write_text(json.dumps({**fields, "task": "different draft"}))
+        changed_draft = self.cli(*args)
+        self.assertEqual(2, changed_draft.returncode)
+        self.assertIn("Existing capsule artifact differs", changed_draft.stderr)
+        self.assertFalse(target.exists())
+        draft.write_text(json.dumps(fields))
+        recovered = self.cli(*args)
+        self.assertEqual(0, recovered.returncode, recovered.stderr)
+        self.assertEqual(original, target.read_bytes())
+        self.assertEqual(manifest, target.with_name("implement-1.manifest.json").read_bytes())
+        self.assertEqual(0, self.cli(*args).returncode)
+        wrong_author = self.cli("capsule", str(draft), "--agent-id", "agent-y", "--out", str(target))
+        self.assertEqual(2, wrong_author.returncode)
+        self.assertIn("Existing capsule artifact differs", wrong_author.stderr)
+        (self.repo / "src/a.txt").write_text("changed\n")
+        stale = self.cli(*args)
+        self.assertEqual(2, stale.returncode)
+        self.assertIn("Existing capsule artifact differs", stale.stderr)
+        self.assertEqual(original, target.read_bytes())
+        outside = self.cli("capsule", str(draft), "--agent-id", "agent-x", "--out", str(self.run_dir / "outside.json"))
+        self.assertEqual(2, outside.returncode)
+        self.assertFalse((self.run_dir / "outside.json").exists())
 
     def test_capsule_needs_agent_id_and_refuses_bad_drafts(self):
         self.cli("begin-edit", "src/a.txt")

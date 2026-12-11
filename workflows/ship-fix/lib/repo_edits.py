@@ -29,6 +29,9 @@ class RepoEditAccess(NamedTuple):
     absolute_file: Callable[..., Any]
     validate_repo_finding_freshness: Callable[..., Any]
     gate_failure_proof: Callable[..., Any]
+    agent_repair_proof: Callable[..., Any]
+    agent_gate_repair_proof: Callable[..., Any]
+    require_independent_author: Callable[..., Any]
 
 
 def apply_edit_transition(context, *, access, edit_actions):
@@ -59,7 +62,7 @@ def apply_edit_transition(context, *, access, edit_actions):
     policy = value.get("telemetry_policy", {}).get("repair_phase_required", False)
     identity_correction = request.get("author_identity_recovery_path") is not None
     inherited_seals = previous.get("artifact_hashes", {})
-    recovery_path = request.get("slice_repair_recovery_path")
+    recovery_path = request.get("slice_repair_recovery_path") or request.get("slice_plan_gap_recovery_path")
     EDITS = edit_actions
     sealed = []
     data.pop("review_acceptance_path", None)
@@ -130,6 +133,7 @@ def apply_edit_transition(context, *, access, edit_actions):
         paths, new_author = capsule_handoff(
             contract_path, value, repo, request, previous, events, current, previous["source_fingerprint"]
         )
+        access.require_independent_author(contract_path, value, new_author, request.get("gap_assessment_path"))
         sealed += paths
         data["current_author_agent_id"] = new_author
     if action == "review-fix":
@@ -168,14 +172,34 @@ def apply_edit_transition(context, *, access, edit_actions):
                 )
                 sealed += validate_repo_finding_freshness(value, applied, pending[0], data["at"])
             sealed += proofs
+        if not recovery_path and (request.get("repair_task_path") is not None or value.get("telemetry_policy", {}).get("agent_repair_required")):
+            require(not recovery_path and not recovered and before == "needs-fix",
+                    "Bound review repair does not support partial recovery")
+            sealed += access.agent_repair_proof(contract_path, value, repo, events[-1][1], previous,
+                                                {**request, "at": data["at"]}, final)
     if action == "plan-gap":
         require(data["review_fix_count"] < budget_limit, "Plan-gap repair budget exhausted")
+        if request.get("slice_plan_gap_recovery_path"):
+            require(before == "gates-passed" and recovery_path == request["slice_plan_gap_recovery_path"]
+                    and bool(value.get("slice_schedules", {}).get(repo)) and not value.get("from_review"),
+                    "Slice plan-gap recovery requires a sliced gates-passed state")
+        elif request.get("plan_gap_task_path") is not None or value.get("telemetry_policy", {}).get("agent_plan_gap_required"):
+            require(before == "gates-passed" and not recovery_path and not value.get("from_review")
+                    and not value.get("slice_schedules", {}).get(repo),
+                    "Bound plan-gap repair requires an unsliced gates-passed state")
+            sealed += access.agent_gate_repair_proof(contract_path, value, repo, events[-1][1], previous,
+                                                     {**request, "at": data["at"]}, final)
         data["review_fix_count"] += 1
     if action == "gate-fix":
         require(
             lineage.summary(data["gate_fix_count"])["remaining_attempts"] > 0, "Gate-fix budget exhausted"
         )
         sealed += gate_failure_proof(value, repo, request.get("gate_failure_path"), previous)
+        if request.get("gate_repair_task_path") is not None or value.get("telemetry_policy", {}).get("agent_gate_repair_required"):
+            require(before in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"} and not recovery_path,
+                    "Bound gate repair requires a whole-repository implementation or reviewed state")
+            sealed += access.agent_gate_repair_proof(contract_path, value, repo, events[-1][1], previous,
+                                                     {**request, "at": data["at"]}, final)
         data["gate_fix_count"] += 1
     for key in ("gate_evidence_paths", "assessment_path"):
         data.pop(key, None)

@@ -1,8 +1,8 @@
-You propose a slicing; you do not implement, review or approve it. A human approves the final schedule, so
-your job is an honest, checkable proposal. Read absolute PROTOCOL_PATH (slice schedule section) and
+You propose a slicing; you do not implement, review or approve it. A human or an executor acting under the
+contract's explicit autonomy authorization selects the final schedule. Return a checkable proposal. Read absolute PROTOCOL_PATH (slice schedule section) and
 CONTRACT_DRAFT_PATH, then the approved plan snapshot PLAN_PATH and the repo's CLAUDE.md/AGENTS.md.
 Inputs: REPO, absolute REPO_PATH, PLAN_PATH (approved snapshot), CONTRACT_DRAFT_PATH (complete proposal input),
-PROTOCOL_PATH, RUN_DIR and the exact read exclusions. The final contract is published after the human decision.
+PROTOCOL_PATH, RUN_DIR and the exact read exclusions. The final contract is published after the authorized decision.
 Apply declared and inherited read exclusions to every inspection, including Git commands and symlink targets.
 Scope commands to allowed paths when a broad search or Git command would inspect excluded paths.
 Use the host's shell only for read-only inspection (rg, ls, wc). For Git inspection of allowed paths, use
@@ -53,5 +53,5 @@ Return one JSON object in your final message (the orchestrator saves it; you wri
 
 Recommend `single` (one slice holding everything) when the scope is small or tightly coupled; a needless
 split costs handoffs. Propose `max_parallel` of 1 unless disjointness and resource separation are clear.
-After your JSON add a short table (id, depends_on, parallel, write_scope, criteria) so the human can review it.
-The orchestrator records the result with `slicer-proposal` and validates the human-approved schedule at sealing.
+After your JSON add a short table (id, depends_on, parallel, write_scope, criteria) to make the proposal reviewable.
+The orchestrator records the result with `slicer-proposal` and validates the selected schedule at sealing.

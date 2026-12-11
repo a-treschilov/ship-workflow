@@ -40,6 +40,27 @@ class InstallerTests(unittest.TestCase):
             text=True,
         )
 
+    def test_installed_skills_default_to_autonomous_and_keep_history_reference(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        for name in ("ship", "fix"):
+            skill = self.project / ".agents/skills" / name
+            entry = (skill / "SKILL.md").read_text()
+            self.assertIn(f"ship_run.py auto --workflow {name}", entry)
+            self.assertIn("autonomous blocker diagnosis and recovery procedure", entry)
+            self.assertTrue((skill / "references/legacy.md").is_file())
+            self.assertIn("--resume-run RUN_DIR", entry)
+            claude = self.project / ".claude/skills" / name
+            self.assertEqual(entry, (claude / "SKILL.md").read_text())
+            self.assertTrue((claude / "references/legacy.md").is_file())
+        workflow = self.project / ".agents/workflows/ship-fix"
+        self.assertTrue((workflow / "lib/preflight_recovery.py").is_file())
+        help_result = subprocess.run(["python3", "-I", "-B", str(workflow / "scripts/ship_run.py"),
+                                      "recover-preflight", "--help"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(0, help_result.returncode, help_result.stderr)
+        self.assertIn("--reason", help_result.stdout)
+
     def test_first_review_rubric_and_project_override(self):
         subprocess.run(["git", "init", "-q", str(self.project)], check=True)
         result = self.install()
@@ -112,6 +133,12 @@ class InstallerTests(unittest.TestCase):
             result = subprocess.run(['python3', '-I', '-B', str(script), '--help'], cwd=self.project,
                                     capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
+        runner = self.project / '.agents/workflows/ship-fix/scripts/ship_run.py'
+        contract = self.project / 'unstarted' / 'contract.json'
+        result = subprocess.run(['python3', '-I', '-B', str(runner), 'status', '--contract', str(contract)],
+                                cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual('not-started', json.loads(result.stdout)['status'])
 
     def test_installed_helpers_execute_from_canonical_and_host_paths(self):
         result = self.install()

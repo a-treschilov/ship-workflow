@@ -7,6 +7,7 @@ from typing import Any, NamedTuple
 
 class ReviewAccess(NamedTuple):
     absolute_file: Any
+    agent_review_proof: Any
     bound: Any
     finding_proof: Any
     guarded_load: Any
@@ -19,7 +20,7 @@ class ReviewAccess(NamedTuple):
     unique_ids: Any
 
 
-def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence_seals=None, *, access):
+def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence_seals=None, *, access, proof_source=None):
     absolute_file = access.absolute_file
     bound = access.bound
     finding_proof = access.finding_proof
@@ -33,6 +34,8 @@ def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence
     unique_ids = access.unique_ids
     result = guarded_load(absolute_file(path, value), value)
     bound(value, repo, result)
+    if value.get("telemetry_policy", {}).get("agent_review_required"):
+        require("agent_review_phase_id" in result, "This contract requires an operation-bound reviewer result")
     prior = [guarded_load(absolute_file(p, value), value) for p in prior_paths]
     state.findings(result, repo, result.get("round"), final, prior)
     require(result.get("accepted") is True, "Review was not accepted on stable source")
@@ -60,6 +63,9 @@ def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence
         if item["status"] == "inspected":
             require(item["sites"], "Inspected pass has no sites")
     sealed = [path]
+    if "agent_review_phase_id" in result:
+        require(run_root is not None, "Agent review needs a run root")
+        sealed += access.agent_review_proof(value, repo, path, result, run_root, final)
     old = {f["id"] for f in prior[-1]["findings"]} if prior else set()
     current = {f["id"] for f in result["findings"]}
     dispositions = result.get("dispositions", [])
@@ -72,7 +78,12 @@ def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence
         original = next(f for f in prior[-1]["findings"] if f["id"] == item["id"])
         kind = original["verification_kind"] if item["status"] == "resolved" else "static"
         for p in item["evidence_paths"]:
-            sealed += finding_proof(value, repo, p, final, item["id"], kind)
+            try:
+                sealed += finding_proof(value, repo, p, final, item["id"], kind)
+            except ValueError:
+                if proof_source is None:
+                    raise
+                sealed += finding_proof(value, repo, p, proof_source, item["id"], kind)
     for item in result["findings"]:
         require(item.get("verification_kind") in {"static", "empirical"}, "Finding lacks verification kind")
         if names.key(item["file"]) not in scope_keys:
@@ -92,6 +103,7 @@ def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence
 class AssessmentAccess(NamedTuple):
     UNSPECIFIED_DELIVERY: Any
     absolute_file: Any
+    agent_assessment_proof: Any
     bound: Any
     criteria_for: Any
     guarded_load: Any
@@ -125,6 +137,11 @@ def assessment(value, repo, path, final, initial=None, *, delivery=None, access)
     state = access.state
     result = guarded_load(absolute_file(path, value), value)
     bound(value, repo, result)
+    if value.get("telemetry_policy", {}).get("agent_checker_required"):
+        require("agent_checker_phase_id" in result, "This contract requires an operation-bound checker assessment")
+    checker_paths = []
+    if "agent_checker_phase_id" in result:
+        checker_paths = access.agent_assessment_proof(value, repo, path, result, final)
     if delivery is not None:
         match_delivery_reference(result, delivery)
     delivered_criteria = {identifier for entry in value.get("deliverables", {}).get(repo, [])
@@ -147,24 +164,26 @@ def assessment(value, repo, path, final, initial=None, *, delivery=None, access)
         end_path = root / "telemetry" / f"{phase_id}-end.json"
         start = guarded_load(absolute_file(start_path, value), value)
         end = guarded_load(absolute_file(end_path, value), value)
+        operation_bound = value.get("telemetry_policy", {}).get("agent_checker_required") is True
         require(start.get("phase") == end.get("phase") == "checker"
                 and start.get("event") == "phase-start" and end.get("event") == "phase-end"
                 and end.get("status") == "passed" and end.get("start_sha256") == guarded_sha(start_path, value)
                 and start.get("run_id") == end.get("run_id") == value["run_id"]
                 and start.get("repo") == end.get("repo") == repo
                 and set(result["fix_requirement_amendment_sha256s"]) <= set(start.get("fix_amendment_sha256s", []))
-                and end.get("checkpoint_path") == str(absolute_file(path, value))
-                and end.get("checkpoint_sha256") == guarded_sha(path, value)
+                and (operation_bound or (end.get("checkpoint_path") == str(absolute_file(path, value))
+                                         and end.get("checkpoint_sha256") == guarded_sha(path, value)))
                 and isinstance(end.get("agent_id"), str) and bool(end["agent_id"].strip()),
                 "Checker phase does not bind the assessment")
         require_independent_checker(value, end["agent_id"])
         handoff = start.get("fix_checker_evidence_hashes")
         require(isinstance(handoff, dict), "Checker phase lacks evidence handoff")
-        for row in result.get("criteria", []):
-            for evidence_path in row.get("evidence_paths", []):
-                evidence = absolute_file(evidence_path, value)
-                require(handoff.get(str(evidence)) == guarded_sha(evidence, value),
-                        "Checker did not inspect the recorded evidence")
+        if not operation_bound:
+            for row in result.get("criteria", []):
+                for evidence_path in row.get("evidence_paths", []):
+                    evidence = absolute_file(evidence_path, value)
+                    require(handoff.get(str(evidence)) == guarded_sha(evidence, value),
+                            "Checker did not inspect the recorded evidence")
         checker_state = start.get("fix_checker_state")
         require(isinstance(checker_state, dict)
                 and checker_state.get("source_fingerprint") == final["fingerprint"],
@@ -181,7 +200,7 @@ def assessment(value, repo, path, final, initial=None, *, delivery=None, access)
     ids = [r.get("criterion_id") for r in rows]
     require(len(set(ids)) == len(ids), "Duplicate acceptance assessments")
     require({c["id"] for c in criteria_for(value, repo)} <= set(ids), "Missing acceptance assessment")
-    sealed = [path] + ([str(start_path), str(end_path), str(checker_state_path)] if fix_additions else [])
+    sealed = [path, *checker_paths] + ([str(start_path), str(end_path), str(checker_state_path)] if fix_additions else [])
     for row in rows:
         spec(value, repo, row["criterion_id"])
         require(row.get("implementation") == "met" and row.get("verification") == "verified",

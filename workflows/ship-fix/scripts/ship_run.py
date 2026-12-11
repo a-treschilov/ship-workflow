@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Prepare, propose and control supported detached autonomous runs.
+
+Proposal extraction is delegated to a read-only role and remains untrusted
+until normal contract validation and independent acceptance.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+
+def supervisor_module():
+    path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_supervisor.py"
+    spec = importlib.util.spec_from_file_location("ship_run_supervisor", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def preparation_module():
+    path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_prepare.py"
+    spec = importlib.util.spec_from_file_location("ship_run_preparation", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def context_module():
+    path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_context.py"
+    spec = importlib.util.spec_from_file_location("ship_run_context", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def planner_module():
+    path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_planner.py"
+    spec = importlib.util.spec_from_file_location("ship_run_planner", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def bootstrap_module():
+    path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_bootstrap.py"
+    spec = importlib.util.spec_from_file_location("ship_run_bootstrap", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def contract_path(text):
+    path = Path(text)
+    if not path.is_absolute() or path.name != "contract.json" or ".." in path.parts:
+        raise ValueError("An absolute contract.json path is required")
+    return path.parent.resolve() / path.name
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__)
+    commands = result.add_subparsers(dest="command", required=True)
+    context = commands.add_parser("proposal-context", help="Read exact inputs for a proposed contract without creating a run")
+    context.add_argument("--workflow", choices=("ship", "fix"), required=True)
+    context.add_argument("--request", required=True, help="Exact original user request")
+    context.add_argument("--repositories", required=True, help="Caller-owned JSON array of {id,path} objects")
+    context.add_argument("--read-policy", required=True, help="Caller-owned JSON object with read_excludes and inherited_read_policy")
+    context.add_argument("--plan-path", help="Absolute approved plan path for ship")
+    context.add_argument("--format", choices=("json", "prompt"), default="json")
+    propose = commands.add_parser("propose", help="Start or observe a read-only proposal operation")
+    propose.add_argument("--workflow", choices=("ship", "fix"), required=True)
+    propose.add_argument("--request", required=True, help="Exact original user request")
+    propose.add_argument("--repositories", required=True, help="Caller-owned JSON array of {id,path} objects")
+    propose.add_argument("--read-policy", required=True, help="Caller-owned JSON object with read_excludes and inherited_read_policy")
+    propose.add_argument("--plan-path", help="Absolute approved plan path for ship")
+    propose.add_argument("--host", choices=("codex", "claude"), required=True)
+    propose.add_argument("--executable", required=True, help="Absolute path to the selected host executable")
+    auto_status = commands.add_parser("auto-status", help="Observe a bootstrap without rereading the original plan")
+    auto_status.add_argument("--bootstrap-dir", required=True)
+    auto_status.add_argument("--repositories", required=True, help="Original JSON array of {id,path} objects")
+    auto_status.add_argument("--read-policy", required=True, help="Original JSON read policy")
+    for name in ("prepare", "launch", "auto-step", "auto"):
+        prepare = commands.add_parser(name)
+        prepare.add_argument("--workflow", choices=("ship", "fix"), required=True)
+        prepare.add_argument("--run-dir", required=True)
+        if name not in {"auto-step", "auto"}:
+            prepare.add_argument("--proposal", required=True)
+        prepare.add_argument("--request", required=True, help="Exact original user request")
+        prepare.add_argument("--authorization", required=True, help="Explicit user autonomy authorization")
+        prepare.add_argument("--approved-at", required=True, help="Actual authorization timestamp with timezone")
+        prepare.add_argument("--repositories", required=True, help="Caller-owned JSON array of {id,path} objects")
+        prepare.add_argument("--read-policy", required=True, help="Caller-owned JSON object with read_excludes and inherited_read_policy")
+        prepare.add_argument("--plan-path", help="Absolute approved plan path for ship")
+        if name in {"launch", "auto-step", "auto"}:
+            prepare.add_argument("--host", choices=("codex", "claude"), required=True)
+            prepare.add_argument("--executable", required=True, help="Absolute path to the selected host executable")
+        if name == "auto-step":
+            prepare.add_argument("--proposal-revision", type=int, default=0, help=argparse.SUPPRESS)
+            prepare.add_argument("--proposal-feedback", help=argparse.SUPPRESS)
+            prepare.add_argument("--proposal-retry-limit", type=int, default=3, help=argparse.SUPPRESS)
+            prepare.add_argument("--proposal-deadline", help=argparse.SUPPRESS)
+    for name in ("start", "status", "resume", "stop"):
+        command = commands.add_parser(name)
+        command.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
+        if name == "start":
+            command.add_argument("--host", choices=("codex", "claude"), required=True)
+            command.add_argument("--executable", required=True, help="Absolute path to the selected host executable")
+    recovery = commands.add_parser("recover-preflight", help="Record a bounded preflight recheck after an environment correction")
+    recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
+    recovery.add_argument("--repo", required=True)
+    recovery.add_argument("--reason", required=True, help="Describe the correction that warrants a recheck")
+    return result
+
+
+def start_or_join(supervisor, project, contract, host, executable):
+    try:
+        return supervisor.start(project, str(contract), host, executable)
+    except ValueError as error:
+        if str(error) != "Supervisor is already running":
+            raise
+        current = supervisor.status(contract)
+        if current.get("status") not in {"running", "stopping"}:
+            raise
+        return current
+
+
+def resume(supervisor, contract):
+    state = supervisor.status(contract)
+    if state.get("status") in {"running", "stopping"}:
+        return state
+    if state.get("status") == "not-started":
+        raise ValueError("No saved controller configuration; start this run first")
+    config_path = supervisor.paths(contract) / "supervisor-config.json"
+    supervisor.runtime.guard(contract, [config_path])
+    config, _ = supervisor.journal.read(config_path)
+    if (not isinstance(config, dict) or config.get("contract_path") != str(contract)
+            or not isinstance(config.get("project_root"), str) or not isinstance(config.get("executable"), str)
+            or config.get("host") not in {"codex", "claude"}):
+        raise ValueError("Saved supervisor configuration is invalid")
+    return start_or_join(supervisor, config["project_root"], contract, config["host"], config["executable"])
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.command == "auto-status":
+        return bootstrap_module().status(Path.cwd().resolve(), args.bootstrap_dir,
+                                         json.loads(args.repositories), json.loads(args.read_policy))
+    if args.command in {"proposal-context", "propose"}:
+        module = context_module()
+        context = module.build(Path.cwd().resolve(), args.workflow, args.request,
+                               json.loads(args.repositories), json.loads(args.read_policy), plan_path=args.plan_path)
+        if args.command == "propose":
+            return planner_module().advance(Path.cwd().resolve(), context, args.host, args.executable)
+        return {"prompt": module.planner_prompt(context)} if args.format == "prompt" else context
+    if args.command in {"prepare", "launch", "auto-step", "auto"}:
+        def absolute_path(text):
+            path = Path(text)
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError("Preparation paths must be absolute")
+            return path
+        project = Path.cwd().resolve()
+        plan = str(absolute_path(args.plan_path)) if args.plan_path else None
+        repositories = json.loads(args.repositories)
+        read_policy = json.loads(args.read_policy)
+        preparation = preparation_module()
+        if args.command in {"launch", "auto-step", "auto"}:
+            executable = Path(args.executable)
+            if not executable.is_absolute() or ".." in executable.parts:
+                raise ValueError("An absolute host executable path is required")
+        if args.command == "auto":
+            return bootstrap_module().advance(project, args.workflow, absolute_path(args.run_dir), args.request,
+                args.authorization, args.approved_at, repositories, read_policy, args.host, str(executable),
+                plan_path=plan)
+        if args.command == "auto-step":
+            run = absolute_path(args.run_dir)
+            if run.parent != project / "plans" / ("." + args.workflow + "-runs"):
+                raise ValueError("Run must be directly under the selected project workflow directory")
+            if not args.request.strip() or not args.authorization.strip():
+                raise ValueError("Original request and explicit autonomy authorization are required")
+            approved = datetime.fromisoformat(args.approved_at.replace("Z", "+00:00"))
+            if approved.tzinfo is None or approved.utcoffset() is None or approved > datetime.now(timezone.utc):
+                raise ValueError("Autonomy authorization time must be known and not in the future")
+            context = context_module().build(project, args.workflow, args.request, repositories, read_policy, plan_path=plan)
+            feedback = json.loads(args.proposal_feedback) if args.proposal_feedback is not None else None
+            proposal = planner_module().advance(project, context, args.host, str(executable),
+                                                revision=args.proposal_revision, feedback=feedback,
+                                                technical_limit=args.proposal_retry_limit, deadline=args.proposal_deadline)
+            if proposal["status"] != "proposed":
+                return {**proposal, "stage": "proposal"}
+            proposal_path = absolute_path(proposal["proposal_path"])
+        else:
+            proposal_path = absolute_path(args.proposal)
+        preserved_proposal = None
+        try:
+            if args.command == "auto-step" and feedback is not None:
+                previous = feedback.get("previous_proposal", {})
+                required = previous.get("slicing_required", []) if isinstance(previous, dict) else []
+                current = proposal["proposal"].get("slicing_required", [])
+                if not isinstance(required, list) or not all(isinstance(item, str) for item in required):
+                    raise ValueError("Invalid prior required slicing in planner feedback")
+                if not set(required) <= set(current):
+                    preserved_proposal = previous
+                    raise preparation.InvalidProposal("A planner revision cannot remove explicitly required slicing")
+            prepared = preparation.prepare(project, absolute_path(args.run_dir), args.workflow, args.request,
+                args.authorization, args.approved_at, repositories, read_policy,
+                proposal_path, plan_path=plan,
+                new_run_check=(lambda: preparation.require_host_executable(str(executable), repositories, read_policy))
+                if args.command in {"launch", "auto-step"} else None,
+                require_automatable_checks=args.command == "auto-step",
+                deadline_at=args.proposal_deadline if args.command == "auto-step" else None,
+                slicer_resolver=(lambda candidate: preparation.load("autonomous_slicer_candidate").resolve(
+                    project, run, context, candidate, args.host, str(executable),
+                    technical_limit=args.proposal_retry_limit, deadline=args.proposal_deadline,
+                    revision=args.proposal_revision, feedback=feedback))
+                    if args.command == "auto-step" else None)
+        except preparation.InvalidProposal as error:
+            if args.command != "auto-step":
+                raise
+            state = preparation.state
+            policy_input = {"repo_paths": {item["id"]: item["path"] for item in repositories},
+                            "read_excludes": read_policy["read_excludes"]}
+            if read_policy["inherited_read_policy"] is not None:
+                policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
+            policies = state.read_policy_input(policy_input)
+            if state.guarded_exists(absolute_path(args.run_dir), policies):
+                raise
+            record = {"schema_version": 1, "revision": args.proposal_revision, "reason": str(error),
+                      "proposal_sha256": state.digest(proposal["proposal"]), "run_dir": str(run)}
+            record_path = Path(proposal["operation_dir"]) / "contract-validation.json"
+            journal = planner_module().journal
+            try:
+                journal.publish(record_path, record)
+            except FileExistsError:
+                existing, _ = journal.read(record_path)
+                if existing != record:
+                    raise ValueError("Recorded proposal validation differs from the original")
+            return {"status": "revise", "stage": "proposal", "reason": str(error),
+                    "previous_proposal": preserved_proposal if preserved_proposal is not None else proposal["proposal"],
+                    "validation_path": str(record_path),
+                    "revision": args.proposal_revision, "technical_retries_used": proposal["technical_retries_used"]}
+        if args.command == "prepare":
+            return prepared
+        if prepared.get("stage") == "slicer" and prepared.get("status") != "ready":
+            return prepared
+        contract = contract_path(prepared["contract_path"])
+        supervisor = supervisor_module()
+        current = supervisor.status(contract)
+        if current.get("status") == "not-started":
+            running = start_or_join(supervisor, project, contract, args.host, str(executable))
+        else:
+            running = resume(supervisor, contract)
+        return {**running, "contract_path": str(contract), "preparation_status": prepared["status"]}
+    contract = contract_path(args.contract)
+    if args.command == "recover-preflight":
+        path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_gates.py"
+        spec = importlib.util.spec_from_file_location("ship_run_gates", path)
+        gates = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gates)
+        return gates.record_preflight_recovery(Path.cwd().resolve(), contract, args.repo, args.reason)
+    supervisor = supervisor_module()
+    if args.command == "status":
+        current = supervisor.status(contract)
+        if current.get("status") == "completed":
+            value = supervisor.workflow.contract(str(contract))
+            checked = supervisor.schedule.completion_status(contract, value)
+            return {**({"at": current["at"]} if "at" in current else {}), **checked}
+        return current
+    if args.command == "stop":
+        return supervisor.stop(contract)
+    if args.command == "start":
+        executable = Path(args.executable)
+        if not executable.is_absolute() or ".." in executable.parts:
+            raise ValueError("An absolute host executable path is required")
+        return supervisor.start(Path.cwd().resolve(), contract, args.host, str(executable))
+    return resume(supervisor, contract)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), ensure_ascii=True, sort_keys=True))
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        print(json.dumps({"status": "error", "reason": str(error)}, ensure_ascii=True, sort_keys=True), file=sys.stderr)
+        raise SystemExit(1)

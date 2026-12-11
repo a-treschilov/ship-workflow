@@ -49,7 +49,16 @@ declared deliverables, including files in an approved external STORE.
 
 ## Result and closure
 
-Write bound JSON to ROUND_DIR/round-N-findings.json immutably and identical OUT_JSON convenience copy:
+When `RESULT_MODE=return` is supplied, return a single JSON object with `review` containing the bound review
+below and `static_evidence` containing any new read-only inspections. Do not write files or invoke writing
+helpers in this mode. Each static evidence entry has a unique path-safe `id`, `finding_id`, `assertion`,
+nonempty `sites`, `environment` and `data_scope`. Refer to that observation in a disposition's
+`evidence_paths` as `evidence:ID`. Existing evidence paths remain absolute paths. Include only observations
+actually made during review, and use existing empirical evidence for empirical findings. The orchestrator
+records these observations and validates the review against the current source. It supplies `schema_version`,
+`run_id`, `repo`, `round` and `source_fingerprint` from the bound lifecycle state, so omit those fields.
+
+Otherwise write bound JSON to ROUND_DIR/round-N-findings.json immutably and identical OUT_JSON convenience copy:
 
 ```json
 {
@@ -81,7 +90,8 @@ producer reviewer, concrete assertion/sites, source manifests and finding claim 
 No empirical tests certified under reviewer producer. Existing implementer empirical evidence may prove
 resolution if actually valid; don't mark an unrun behavioral check resolved merely because test text exists.
 
-Never edit source, git state or production. Writes only OUT_JSON, immutable review and static inspection
-artifacts under assigned RUN_DIR. Invalid evidence/inputs must surface as blockers. Report one line:
+Never edit source, git state or production. Outside `RESULT_MODE=return`, write only OUT_JSON, immutable review
+and static inspection artifacts under assigned RUN_DIR. Invalid evidence/inputs must surface as blockers. Outside
+`RESULT_MODE=return`, report one line:
 `N findings: C Critical, W Warning, S Suggestion`, output path, and later-round new/recurring/regressed split.
 Clean review certifies scoped code review, not whole-plan goal completion.

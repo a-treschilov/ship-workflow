@@ -180,7 +180,26 @@ class CheckTests(unittest.TestCase):
                                  "required_gates", set(), False)
         self.assertFalse((private / "gate.tests-record.json").exists())
 
+    def test_runner_isolates_check_ids_that_are_not_safe_file_names(self):
+        identifiers = ["../escape", str(self.root / "absolute"), "nested/check", "x" * 200]
+        self.contract["required_gates"]["api"] = [self.entry(identifier) for identifier in identifiers]
+        self.persist()
+        out = self.run_dir / "group"
+        results = runner.run_group(str(self.path), self.contract, "api", self.scope, out,
+                                   "required_gates", set(), False)
+        self.assertEqual(set(results), set(identifiers))
+        for identifier in identifiers:
+            path = workflow.check_paths.artifact(out, identifier, "-record.json")
+            self.assertTrue(path.is_relative_to(out))
+            record = state.load(path)
+            self.assertEqual(record["criterion_id"], identifier)
+            workflow.proof(self.contract, "api", str(path), state.load(record["after_manifest"]),
+                           identifier, "orchestrator")
+        self.assertFalse((self.run_dir / "escape-record.json").exists())
+        self.assertFalse((self.root / "absolute-record.json").exists())
+
     def test_external_input_evidence_is_sealed_by_both_orchestrator_runners(self):
+        self.contract["telemetry_policy"]["local_input_binding_required"] = True
         path = self.declare_external_check(lambda file: f"assert open({str(file)!r}, 'rb').read() == b'declared bytes'")
         spec, (code, result) = self.run_check()
         self.assertEqual(0, code)
@@ -191,6 +210,7 @@ class CheckTests(unittest.TestCase):
         for evidence_path in (result["evidence_path"], str(out / "gate.tests-record.json")):
             with self.subTest(evidence=evidence_path):
                 record = state.load(evidence_path)
+                self.assertIn("local_input_binding", record)
                 binding = record["input_bindings"]
                 before, after = [state.load(binding[key]["path"]) for key in ("before", "after")]
                 self.assertEqual(before["inputs"], after["inputs"])
@@ -213,6 +233,57 @@ class CheckTests(unittest.TestCase):
             workflow.proof(value, "api", result["evidence_path"], state.load(record["after_manifest"]), "gate.tests")
         workflow.proof(value, "api", result["evidence_path"], state.load(record["after_manifest"]), "gate.tests",
                        historical_seals=record["artifact_hashes"])
+
+    def test_local_check_input_is_bound_by_both_runners_and_rechecked(self):
+        dependency = self.root / "shared-output.txt"
+        dependency.write_text("original\n")
+        self.contract["telemetry_policy"]["local_input_binding_required"] = True
+        self.contract["required_gates"]["api"][0]["input_paths"] = [str(dependency)]
+        self.persist()
+        spec, (code, result) = self.run_check()
+        self.assertEqual(0, code)
+        out = self.run_dir / "group"
+        results = runner.run_group(str(self.path), self.contract, "api", self.scope, out, "required_gates", set(), False)
+        self.assertEqual(0, results["gate.tests"][0])
+        value = workflow.contract(self.path)
+        paths = (result["evidence_path"], str(out / "gate.tests-record.json"))
+        self.assertTrue(workflow.has_bound_gates(value, "api"))
+        self.assertFalse(workflow.has_bound_pre_review(value, "api"))
+        event = {"gate_evidence_paths": [paths[1]], "artifact_hashes": {paths[1]: workflow.sha(paths[1])}}
+        self.assertEqual("verified", workflow.check_input_status(value, "api", event)[0]["status"])
+        for path in paths:
+            record = state.load(path)
+            self.assertIn("local_input_binding", record)
+            workflow.proof(value, "api", path, state.load(record["after_manifest"]), "gate.tests", "orchestrator")
+            with self.assertRaises(ValueError):
+                workflow.prepare_evidence_record(self.path, "api", {key: item for key, item in record.items()
+                                                                    if key != "local_input_binding"})
+        dependency.write_text("changed\n")
+        self.assertEqual("stale", workflow.check_input_status(value, "api", event)[0]["status"])
+        for path in paths:
+            record = state.load(path)
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                workflow.proof(value, "api", path, state.load(record["after_manifest"]), "gate.tests", "orchestrator")
+            workflow.proof(value, "api", path, state.load(record["after_manifest"]), "gate.tests", "orchestrator",
+                           historical_seals=record["artifact_hashes"])
+
+    def test_local_pre_review_input_is_rechecked_before_review(self):
+        dependency = self.root / "shared-output.txt"
+        dependency.write_text("original\n")
+        self.contract["telemetry_policy"]["local_input_binding_required"] = True
+        self.contract["pre_review_checks"]["api"][0]["input_paths"] = [str(dependency)]
+        self.persist()
+        out = self.run_dir / "pre-review"
+        runner.run_group(str(self.path), self.contract, "api", self.scope, out, "pre_review_checks", set(), False)
+        path = str(out / "early.tests-record.json")
+        record = state.load(path)
+        value = workflow.contract(self.path)
+        event = {"pre_review_evidence_paths": [path]}
+        self.assertTrue(workflow.has_bound_pre_review(value, "api"))
+        workflow.recheck_pre_review(value, "api", event, state.load(record["after_manifest"]), None)
+        dependency.write_text("changed\n")
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            workflow.recheck_pre_review(value, "api", event, state.load(record["after_manifest"]), None)
 
     def test_external_input_mutation_keeps_diagnostics_and_refuses_evidence(self):
         self.declare_external_check(lambda file: f"open({str(file)!r}, 'wb').write(b'changed bytes')")

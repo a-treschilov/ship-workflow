@@ -14,6 +14,23 @@ class RepoTransitionAccess(NamedTuple):
     VERSION: Any
     absolute_file: Any
     accept_review_findings: Any
+    agent_repair_proof: Any
+    agent_gate_repair_proof: Any
+    agent_matrix_refresh_proof: Any
+    amendment_recheck_gap: Any
+    git_adoption_proof: Any
+    git_worktree_inventory_validate: Any
+    git_worktree_inventory_capture: Any
+    git_worktree_inventory_projection: Any
+    git_worktree_inventory_classify: Any
+    non_git_inventory_validate: Any
+    non_git_inventory_capture: Any
+    non_git_inventory_unowned: Any
+    non_git_inventory_projection: Any
+    require_independent_author: Any
+    autonomy_scope: Any
+    validate_slice_source_scope: Any
+    validate_git_slice_baselines: Any
     applied_findings: Any
     apply_budget_grant: Any
     assessment: Any
@@ -34,18 +51,24 @@ class RepoTransitionAccess(NamedTuple):
     extend_seals: Any
     fresh: Any
     gate_failure_proof: Any
+    gate_retry_proof: Any
     guarded_load: Any
     guarded_history: Any
     guarded_resolve: Any
     guarded_sha: Any
     has_bound_pre_review: Any
     history: Any
+    implementation_proof: Any
+    slice_integration_proof: Any
     manifest: Any
     match_delivery_reference: Any
     matrix: Any
     pending_repo_recovery: Any
+    pending_slice_repo_recovery: Any
+    pending_slice_plan_gap: Any
     phase_binding_recovery: Any
     preflight: Any
+    pre_review_retry_proof: Any
     prepare_slice_gate: Any
     prior_lifecycle_event: Any
     read_policy: Any
@@ -62,6 +85,7 @@ class RepoTransitionAccess(NamedTuple):
     scope_amendment: Any
     scope_input: Any
     slice_repair_recovery: Any
+    slice_plan_gap_recovery: Any
     slicer: Any
     source_names: Any
     stale_binding: Any
@@ -71,6 +95,7 @@ class RepoTransitionAccess(NamedTuple):
     transition_inputs: Any
     validate_history: Any
     validate_repo_finding_freshness: Any
+    validate_repo_handoff_consumption: Any
     validate_repo_partial_retry: Any
     validate_review_deferral: Any
     validate_store_roots: Any
@@ -109,6 +134,16 @@ class TransitionEvidenceContext(NamedTuple):
     source_path: Any
     status: Any
     value: Any
+
+
+def validate_handoff_candidate(value, repo, data, *, access):
+    """Require the verified event to seal the handoff's complete current evidence."""
+    if not any(item.get("consumer") == repo for item in value.get("repo_handoffs", [])):
+        return
+    paths = access.validate_repo_handoff_consumption(value, repo, data)
+    seals = data.get("artifact_hashes", {})
+    access.require(all(seals.get(path) == access.guarded_sha(path, value) for path in paths),
+                   "Consumer verified state does not seal its handoff evidence")
 
 
 def validate_transition_evidence(context, *, access):
@@ -184,9 +219,94 @@ def validate_transition_evidence(context, *, access):
     if status == "initialized":
         require(not events and not changed, "Initialization must precede implementation")
         validate_store_roots(value)
+        descriptor_path = request.get("autonomy_scope_descriptor_path")
+        if value.get("telemetry_policy", {}).get("non_git_inventory_required"):
+            require(descriptor_path is not None, "Inventory-bound initialization requires an autonomous scope descriptor")
+        if descriptor_path is not None:
+            expected = Path(contract_path).parent / "inputs" / ("autonomy-scope-" + state.digest(repo) + ".json")
+            require(value.get("autonomy") is not None and descriptor_path == str(expected),
+                    "Invalid autonomous scope descriptor path")
+            descriptor = guarded_load(absolute_file(descriptor_path, value), value)
+            access.autonomy_scope.validate(descriptor, value, repo, guarded_sha(contract_path, value), state=state, require=require)
+            source_scope = descriptor["source_scope"]
+            extension = request.get("slice_source_scope_path")
+            if extension is not None:
+                source_scope = access.validate_slice_source_scope(contract_path, value, repo, descriptor, extension,
+                                                                  final, current=True)
+                require(request.get("slice_source_scope_sha256") == guarded_sha(extension, value),
+                        "Slice source scope changed during initialization")
+                sealed.append(extension)
+            git_baselines_path = request.get("git_slice_baselines_path")
+            if git_baselines_path is not None:
+                require(extension is not None, "Git baselines need their slice initialization proof")
+                saved_baselines = access.validate_git_slice_baselines(contract_path, value, repo, descriptor, extension,
+                    request["slice_source_scope_sha256"], git_baselines_path, request["git_slice_baselines_sha256"], current=True)
+                require(saved_baselines["baseline_dir"] == data["baseline_dir"], "Git baseline directory differs")
+                sealed.append(git_baselines_path)
+            effective_excludes = descriptor["excludes"]
+            inventory_path = request.get("non_git_inventory_path")
+            if value.get("telemetry_policy", {}).get("non_git_inventory_required"):
+                policies = access.read_policy(value)
+                marker = state.guard_excluded_paths(Path(value["repo_paths"][repo]) / ".git", policies, pinned=bool(policies))
+                is_git = state.guarded_exists(marker, policies)
+                data["source_repository_kind"] = "git" if is_git else "non-git"
+                if not is_git:
+                    require(request.get("git_worktree_inventory_path") is None,
+                            "Non-Git initialization cannot carry a Git inventory")
+                    require(isinstance(inventory_path, str), "Non-Git initialization requires a full inventory")
+                    inventory = access.non_git_inventory_validate(inventory_path, value, repo, current=True)
+                    require(request.get("non_git_inventory_sha256") == inventory["inventory_sha256"]
+                            and request.get("baseline_dir") == inventory["baseline_dir"],
+                            "Non-Git inventory differs from initialized baselines")
+                    access.non_git_inventory_projection(inventory["source"], final, state=state,
+                                                        read_excludes=access.repo_read_excludes(value, repo))
+                    sealed.append(inventory_path)
+                else:
+                    require(inventory_path is None, "Git initialization cannot carry a non-Git inventory")
+                    git_inventory_path = request.get("git_worktree_inventory_path")
+                    if git_inventory_path is not None:
+                        require(not sliced, "Git worktree inventory is only used for unsliced authors")
+                        git_inventory = access.git_worktree_inventory_validate(git_inventory_path, value, repo, current=True)
+                        require(request.get("git_worktree_inventory_sha256") == git_inventory["inventory_sha256"]
+                                and request.get("baseline_dir") == git_inventory["baseline_dir"],
+                                "Git inventory differs from initialized baselines")
+                        effective_excludes = sorted(set(descriptor["excludes"]) | set(git_inventory["reserved_excludes"]))
+                        source = git_inventory["source"]
+                        names = state.PathNames(source["repo_path"], access.repo_read_excludes(value, repo))
+                        full, scoped = names.files(source["files"]), names.files(final["files"])
+                        require(source["repo_path"] == final["repo_path"] and source["head"] == final["head"]
+                                and all(full.get(key, state.MISSING) == item for key, item in scoped.items()),
+                                "Initialized source differs from the Git worktree inventory")
+                        sealed.append(git_inventory_path)
+            else:
+                require(inventory_path is None, "Unexpected non-Git inventory binding")
+                require(request.get("git_worktree_inventory_path") is None, "Unexpected Git inventory binding")
+            require(sorted(descriptor["scope"]) == sorted(scope)
+                    and sorted(source_scope) == sorted(data["source_scope"])
+                    and sorted(effective_excludes) == sorted(data["excludes"])
+                    and request.get("autonomy_scope_descriptor_sha256") == guarded_sha(descriptor_path, value),
+                    "Autonomous scope descriptor differs from the initialized state")
+            sealed.append(descriptor_path)
+            metadata_path = str(Path(contract_path).parent / "run.json")
+            metadata = guarded_load(absolute_file(metadata_path, value), value)
+            marker = metadata.get("autonomy_bootstrap_sha256") if isinstance(metadata, dict) else None
+            if marker is not None:
+                bootstrap_path = str(Path(contract_path).parent / "inputs/autonomy-bootstrap.json")
+                require(request.get("autonomy_bootstrap_path") == bootstrap_path
+                        and request.get("autonomy_bootstrap_sha256") == marker,
+                        "Autonomous bootstrap binding is missing")
+                bootstrap = guarded_load(absolute_file(bootstrap_path, value), value)
+                access.autonomy_scope.validate_bootstrap(bootstrap, metadata, value, contract_path, repo, descriptor,
+                                                        guarded_sha(contract_path, value), state=state, require=require)
+                sealed.extend((bootstrap_path, metadata_path))
+            else:
+                require("autonomy_bootstrap_path" not in request, "Unexpected autonomous bootstrap binding")
         if sliced and has_bound_pre_review(value, repo):
             checked_slice_schedule(value, repo, value["slice_schedules"][repo]["path"])
     if status in {"ready", "preflight-blocked"}:
+        if before == "initialized" and previous.get("autonomy_scope_descriptor_path"):
+            require(scope == previous.get("scope") and data.get("source_scope") == previous.get("source_scope"),
+                    "Initialized autonomous scope changed during preflight")
         require(state.same_source(final, initial, names.read_excludes), "Preflight must precede source edits")
         pre, paths = preflight(value, repo, request.get("preflight_path"), initial)
         require((pre["status"] == "passed") == (status == "ready"), "Wrong preflight transition")
@@ -208,7 +328,8 @@ def validate_transition_evidence(context, *, access):
             require(request.get("slice_authors") == gate["slice_authors"],
                     "slice_authors must equal the authors recorded by the accepted slices")
             sealed += check_slice_delivery(value, repo, gate_path)
-        if recovery_anchor and recovery_anchor.get("slice_repair_recovery_path") and status == "pre-review-passed":
+        if (recovery_anchor and (recovery_anchor.get("slice_repair_recovery_path")
+                                 or recovery_anchor.get("slice_plan_gap_recovery_path")) and status == "pre-review-passed"):
             if gate_path != recovery_anchor["slice_gate_path"]:
                 schedule = value["slice_schedules"][repo]["path"]
                 expected_gate = prepare_slice_gate(
@@ -229,11 +350,29 @@ def validate_transition_evidence(context, *, access):
             data["code_only"] = True
             sealed.append(request["code_only_authorization"])
         sealed += matrix(value, repo, request.get("matrix_path"), final)
+        if request.get("implementation_phase_id") is not None or value.get("telemetry_policy", {}).get("agent_implementation_required"):
+            require(before == "ready", "Bound implementation requires a ready repository")
+            if sliced:
+                require(request.get("implementation_phase_id") is None
+                        and value.get("telemetry_policy", {}).get("agent_slice_implementation_required"),
+                        "Sliced integration requires operation-bound slice authors")
+                sealed += access.slice_integration_proof(contract_path, value, repo, {**request, "at": data["at"]})
+            else:
+                sealed += access.implementation_proof(contract_path, value, repo, events[-1][1], previous,
+                                                       {**request, "at": data["at"]}, final)
     if binding_recheck:
-        for key in ("deliverable_manifest_path", "pre_review_evidence_paths", "review_fingerprint",
+        if request.get("action") == "amendment-recheck":
+            gap = access.amendment_recheck_gap(contract_path, value, repo, previous, events, as_of=data["at"])
+            require(gap["criterion_ids"], "Amendment recheck needs a later approved missing criterion")
+            data["amendment_recheck"] = {key: gap[key] for key in
+                                         ("assessment_path", "assessment_sha256", "criterion_ids", "amendment_sha256s")}
+            sealed += gap["paths"]
+        for key in ("deliverable_manifest_path", "pre_review_evidence_paths", "pre_review_retry", "gate_retry", "review_fingerprint",
                     "gate_evidence_paths", "assessment_path", "deferred_finding_ids", "review_deferral_paths"):
             data.pop(key, None)
     elif status == "edited-unverified":
+        data.pop("pre_review_retry", None)
+        data.pop("gate_retry", None)
         edit_context = repo_edits.RepoEditContext(
             contract_path=contract_path,
             value=value,
@@ -257,13 +396,25 @@ def validate_transition_evidence(context, *, access):
             sha=lambda path: guarded_sha(path, value),
             absolute_file=absolute_file,
             validate_repo_finding_freshness=validate_repo_finding_freshness,
-            gate_failure_proof=gate_failure_proof)
+            gate_failure_proof=gate_failure_proof,
+            agent_repair_proof=access.agent_repair_proof,
+            agent_gate_repair_proof=access.agent_gate_repair_proof,
+            require_independent_author=access.require_independent_author)
         edit_seals, recovery_path = repo_edits.apply_edit_transition(edit_context, access=edit_access,
                                                                      edit_actions=EDITS)
         sealed += edit_seals
     delivery = None
     if status == "pre-review-passed":
         check_paths = request.get("pre_review_evidence_paths")
+        if request.get("pre_review_retry") is not None:
+            sealed += access.pre_review_retry_proof(contract_path, value, repo, events[-1][1],
+                                                     request["pre_review_retry"], check_paths)
+        else:
+            data.pop("pre_review_retry", None)
+        if request.get("matrix_refresh_phase_id") is not None:
+            sealed += access.agent_matrix_refresh_proof(contract_path, value, repo, events[-1][1], previous,
+                                                         request.get("matrix_path"), request["matrix_refresh_phase_id"], final,
+                                                         event_at=data["at"])
         if recovery_anchor and isinstance(check_paths, list):
             require(not {guarded_sha(absolute_file(path, value), value) for path in check_paths}
                     & set(inherited_seals.values()),
@@ -296,6 +447,9 @@ def validate_transition_evidence(context, *, access):
         require(bool(result["findings"]) == (status == "needs-fix"), "Findings/status mismatch")
         data["latest_review_round"] = result["round"]
         data["review_fingerprint"] = final["fingerprint"]
+        data.pop("agent_review_phase_id", None)
+        if "agent_review_phase_id" in result:
+            data["agent_review_phase_id"] = result["agent_review_phase_id"]
         sealed += paths
     if status in {"gates-passed", "verified"} or (accepting and has_bound_pre_review(value, repo)):
         delivery, paths = deliverable_binding(value, repo, previous.get("deliverable_manifest_path"))
@@ -310,6 +464,11 @@ def validate_transition_evidence(context, *, access):
                 "Review has open findings")
         if not accepting:
             sealed += check_set(value, repo, "required_gates", data.get("gate_evidence_paths"), final, delivery=delivery)
+            if request.get("gate_retry") is not None:
+                sealed += access.gate_retry_proof(contract_path, value, repo, events[-1][1],
+                                                   request["gate_retry"], data.get("gate_evidence_paths"))
+            else:
+                data.pop("gate_retry", None)
     if status == "verified":
         require(not data.get("code_only"), "Code-only authorization cannot certify completion")
         sealed += assessment(value, repo, request.get("assessment_path", data.get("assessment_path")), final, initial,
@@ -356,6 +515,7 @@ def transition(contract_path, repo, request_path, out, *, access):
     scope_amendment = access.scope_amendment
     scope_input = access.scope_input
     slice_repair_recovery = access.slice_repair_recovery
+    slice_plan_gap_recovery = access.slice_plan_gap_recovery
     slicer = access.slicer
     source_names = access.source_names
     stale_binding = access.stale_binding
@@ -384,20 +544,47 @@ def transition(contract_path, repo, request_path, out, *, access):
     budget_limit, applied_grants = review_budget(events, contract_path, value, repo, gate_lineage=lineage)
     request = guarded_load(absolute_file(request_path, value), value)
     require(isinstance(request, dict), "Transition request must be an object")
+    slice_reservation = access.pending_slice_repo_recovery(contract_path, repo)
+    if slice_reservation:
+        recovery_path = request.get("slice_repair_recovery_path")
+        require(request.get("status") == "edited-unverified" and request.get("action") == "review-fix"
+                and isinstance(recovery_path, str), "A slice repo repair reserves this repository")
+        recovery = guarded_load(absolute_file(recovery_path, value), value)
+        require(recovery.get("previous_state") == {"path": slice_reservation["record"]["state_path"],
+                                                   "sha256": slice_reservation["record"]["state_sha256"]}
+                and recovery.get("finding_slices") == slice_reservation["authorization"]["finding_slices"],
+                "Repository recovery differs from its reservation")
+    gap_reservation = access.pending_slice_plan_gap(contract_path, repo)
+    require(not (slice_reservation and gap_reservation), "Competing slice recovery reservations")
+    if gap_reservation:
+        gap_path = request.get("slice_plan_gap_recovery_path")
+        require(request.get("status") == "edited-unverified" and request.get("action") == "plan-gap"
+                and isinstance(gap_path, str), "A slice plan-gap reserves this repository")
+        gap_recovery = guarded_load(absolute_file(gap_path, value), value)
+        require(gap_recovery.get("previous_state") == {"path": str(events[-1][1]),
+                                                        "sha256": guarded_sha(events[-1][1], value)}
+                and gap_recovery.get("authorization") == {"path": gap_reservation["record"]["authorization_path"],
+                                                            "sha256": gap_reservation["record"]["authorization_sha256"]},
+                "Plan-gap recovery differs from its reservation")
     pending = pending_repo_recovery(contract_path, value, repo, events)
     inputs = transition_inputs.validate_transition_input(
         contract_path, value, repo, previous, request, pending, require=require,
-        has_bound_pre_review=has_bound_pre_review, stale_binding=stale_binding, validate_history=validate_history)
+        has_bound_pre_review=has_bound_pre_review, stale_binding=stale_binding,
+        amendment_recheck_gap=access.amendment_recheck_gap, events=events, validate_history=validate_history)
     status = inputs.status
     before = inputs.previous_status
     binding_recheck = inputs.binding_recheck
     sliced = inputs.sliced
     recovery_path = inputs.recovery_path
+    plan_gap_recovery = bool(request.get("slice_plan_gap_recovery_path"))
+    if recovery_path and value.get("telemetry_policy", {}).get("agent_repair_required"):
+        require(gap_reservation is not None if plan_gap_recovery else slice_reservation is not None,
+                "Autonomous slice recovery requires a reserved repo pass")
     policy = inputs.repair_phase_required
     source_anchor = next((event for _, _, event in reversed(events)
                           if event["status"] in {"implemented", "edited-unverified"}), None)
     recovery_anchor = (source_anchor if source_anchor and
-                       (source_anchor.get("slice_repair_recovery_path") or
+                       (source_anchor.get("slice_repair_recovery_path") or source_anchor.get("slice_plan_gap_recovery_path") or
                         source_anchor.get("repo_repair_recovery_path")) else None)
     requirement_amendment_path = request.get("amendment_path")
     is_requirement_amendment = ("amendment_path" in request
@@ -450,6 +637,10 @@ def transition(contract_path, repo, request_path, out, *, access):
                 "Deferral cannot change lifecycle context")
     require("review_acceptance_path" not in request or accepting, "Unexpected acceptance path")
     require(deferring or gate_correction or valid_grant_transition or accepting or is_requirement_amendment or identity_correction or binding_recheck
+            or (before in {"implemented", "edited-unverified"} and status == "edited-unverified"
+                and request.get("action") == "gate-fix" and request.get("gate_repair_task_path") is not None
+                and not value.get("slice_schedules", {}).get(repo) and not value.get("from_review")
+                and value.get("telemetry_policy", {}).get("agent_gate_repair_required") is True)
             or status in TERMINAL
             or status in TRANSITIONS.get(before, set()),
             f"Illegal transition: {before} -> {status}")
@@ -476,6 +667,7 @@ def transition(contract_path, repo, request_path, out, *, access):
                 and guarded_resolve(Path(journal_baseline), value) ==
                 guarded_resolve(Path(previous["baseline_dir"]), value),
                 "Cannot remove or replace first-touch baseline")
+    adoption_seals = set()
     if journal_baseline:
         policies = read_policy(value)
         journal_scope = guarded_resolve(Path(scope_path).absolute(), value)
@@ -494,6 +686,8 @@ def transition(contract_path, repo, request_path, out, *, access):
         if state.guarded_exists(registry, policies):
             require(journal is not None, "Missing repository touched journal")
         if journal:
+            adoption_seals.update(entry["adoption_path"] for entry in journal["prepared"].values()
+                                  if "adoption_path" in entry)
             observed = state.touched_scope.observations(state, journal, journal_root, journal_baseline, policies)
             journal_names = source_names(value, repo)
             expected = journal_names.keys(journal["initial"] | journal["confirmed"])
@@ -503,6 +697,8 @@ def transition(contract_path, repo, request_path, out, *, access):
                     "Prepared source changed without scope-check")
         for touched_path, tracked in state.touched_scope.repository_journals(
                 state, pinned_directory / "scope-journals", repo, journal_root, journal_baseline, policies):
+            adoption_seals.update(entry["adoption_path"] for entry in tracked["prepared"].values()
+                                  if "adoption_path" in entry)
             tracked_names = source_names(value, repo)
             expected = tracked_names.keys(tracked["initial"] | tracked["confirmed"])
             observed = state.touched_scope.observations(state, tracked, journal_root, journal_baseline, policies)
@@ -597,7 +793,10 @@ def transition(contract_path, repo, request_path, out, *, access):
                     "Scope amendment needs its current slice gate")
             amendment_seals.append(str(gate_path))
     elif repo in value.get("slice_schedules", {}) and before in {"implemented", "pre-review-passed", "needs-fix", "reviewed", "gates-passed", "verified"}:
-        require(set(scope) == set(previous["scope"]), "Sliced repo scope expansion requires amendment")
+        require(set(scope) == set(previous["scope"]) or
+                (recovery_path and (value.get("telemetry_policy", {}).get("agent_repair_required") is True
+                                    or plan_gap_recovery and value.get("telemetry_policy", {}).get("agent_plan_gap_required") is True)),
+                "Sliced repo scope expansion requires amendment")
     changed = names.changed(initial, final)
     if not recovery_path:
         require(changed <= names.keys(scope), "Changes outside touched scope; resolve ownership first")
@@ -614,7 +813,9 @@ def transition(contract_path, repo, request_path, out, *, access):
             require(state.same_source(final, anchor, names.read_excludes),
                     "Source changed without recorded repair; record edited-unverified with repair_phase_id "
                     "(or explicit from-review author_handoff)")
-    sealed = [contract_path, source_path, request_path, *amendment_seals, *review_base_seals]
+    sealed = [contract_path, source_path, request_path, *amendment_seals, *review_base_seals, *sorted(adoption_seals)]
+    if slice_reservation:
+        sealed.append(slice_reservation["path"])
     if accepting:
         sealed.append(acceptance_path)
     if deferring:
@@ -625,11 +826,145 @@ def transition(contract_path, repo, request_path, out, *, access):
         sealed.append(str(events[-1][1]))
     if value["workflow"] == "ship":
         sealed.append(value["approved_snapshot"])
+    non_git_observation = None
+    git_worktree_observation = None
+    git_protected = None
+    if events and events[0][2].get("non_git_inventory_path"):
+        initial_event = events[0][2]
+        inventory_path = initial_event["non_git_inventory_path"]
+        require(value.get("telemetry_policy", {}).get("non_git_inventory_required") is True
+                and initial_event.get("artifact_hashes", {}).get(inventory_path) == guarded_sha(inventory_path, value)
+                and initial_event.get("non_git_inventory_sha256") == guarded_sha(inventory_path, value),
+                "Initial non-Git inventory binding changed")
+        inventory = access.non_git_inventory_validate(inventory_path, value, repo)
+        inventory_names = source_names(value, repo)
+        original_files = inventory_names.files(inventory["source"]["files"])
+        for adoption_path in sorted(adoption_seals):
+            adoption = guarded_load(adoption_path, value)
+            require(isinstance(adoption, dict) and set(adoption) == {"schema_version", "repo", "path", "task_path",
+                    "task_sha256", "inventory_path", "inventory_sha256", "baseline"}
+                    and adoption.get("schema_version") == 1 and adoption.get("repo") == repo
+                    and isinstance(adoption.get("path"), str) and isinstance(adoption.get("task_path"), str)
+                    and adoption.get("inventory_path") == inventory_path
+                    and adoption.get("inventory_sha256") == inventory["inventory_sha256"], "Invalid adoption evidence")
+            adopted_path = state.relative_path(adoption["path"])
+            task_path = Path(adoption["task_path"])
+            baseline = adoption.get("baseline")
+            require(task_path.is_absolute() and task_path.is_relative_to(Path(contract_path).parent)
+                    and guarded_sha(task_path, value) == adoption.get("task_sha256")
+                    and inventory_names.key(adopted_path) in inventory_names.keys(scope)
+                    and isinstance(baseline, dict) and isinstance(baseline.get("path"), str)
+                    and inventory_names.key(baseline["path"]) == inventory_names.key(adopted_path)
+                    and baseline.get("state") == original_files.get(inventory_names.key(adopted_path), state.MISSING),
+                    "Adoption does not bind the task, scope and original baseline")
+            sealed.append(str(task_path))
+        observed = access.non_git_inventory_capture(value, repo)
+        access.non_git_inventory_projection(observed, final, state=state,
+                                            read_excludes=access.repo_read_excludes(value, repo))
+        unowned = access.non_git_inventory_unowned(inventory["source"], observed, scope, state=state,
+                                                   read_excludes=access.repo_read_excludes(value, repo))
+        if unowned:
+            require(status == "blocked" and request.get("non_git_unowned_paths") == unowned,
+                    "Unregistered non-Git source changes: " + ", ".join(unowned))
+        else:
+            require(not request.get("non_git_unowned_paths"), "Unexpected unregistered non-Git source paths")
+        observation = {"schema_version": 1, "run_id": value["run_id"], "repo": repo,
+                       "inventory_sha256": inventory["inventory_sha256"], "source": observed}
+        observation_dir = Path(contract_path).parent / repo / "inventory-observations"
+        observation_path = observation_dir / ("source-" + state.digest(observation) + ".json")
+        state.guard_excluded_paths(observation_dir, access.read_policy(value), pinned=bool(access.read_policy(value)))
+        state.guard_excluded_paths(observation_path, access.read_policy(value), pinned=bool(access.read_policy(value)))
+        with state.open_directory(observation_dir, create=True):
+            pass
+        try:
+            state.write_once(observation_path, observation, pinned=True)
+        except FileExistsError:
+            require(guarded_load(observation_path, value) == observation, "Non-Git observation differs")
+        sealed.append(str(observation_path))
+        non_git_observation = str(observation_path)
+    elif events and events[0][2].get("git_worktree_inventory_path"):
+        initial_event = events[0][2]
+        inventory_path = initial_event["git_worktree_inventory_path"]
+        require(initial_event.get("artifact_hashes", {}).get(inventory_path) == guarded_sha(inventory_path, value)
+                and initial_event.get("git_worktree_inventory_sha256") == guarded_sha(inventory_path, value),
+                "Initial Git inventory binding changed")
+        inventory = access.git_worktree_inventory_validate(inventory_path, value, repo, verify_contents=False)
+        inventory_names = source_names(value, repo)
+        original_files = inventory_names.files(inventory["source"]["files"])
+        for adoption_path in sorted(adoption_seals):
+            adoption = guarded_load(adoption_path, value)
+            require(isinstance(adoption, dict) and set(adoption) == {"schema_version", "repo", "path", "task_path",
+                    "task_sha256", "inventory_path", "inventory_sha256", "baseline"}
+                    and adoption.get("schema_version") == 1 and adoption.get("repo") == repo
+                    and isinstance(adoption.get("path"), str) and isinstance(adoption.get("task_path"), str)
+                    and adoption.get("inventory_path") == inventory_path
+                    and adoption.get("inventory_sha256") == inventory["inventory_sha256"], "Invalid Git adoption evidence")
+            adopted_path = state.relative_path(adoption["path"])
+            task_path = Path(adoption["task_path"])
+            baseline = adoption.get("baseline")
+            require(task_path.is_absolute() and task_path.is_relative_to(Path(contract_path).parent)
+                    and guarded_sha(task_path, value) == adoption.get("task_sha256")
+                    and inventory_names.key(adopted_path) in inventory_names.keys(scope)
+                    and isinstance(baseline, dict) and isinstance(baseline.get("path"), str)
+                    and inventory_names.key(baseline["path"]) == inventory_names.key(adopted_path)
+                    and baseline.get("state") == original_files.get(inventory_names.key(adopted_path), state.MISSING),
+                    "Git adoption does not bind the task, scope and original baseline")
+            target = Path(inventory["baseline_dir"]) / adopted_path
+            state.guard_excluded_paths(target, access.read_policy(value), pinned=bool(access.read_policy(value)))
+            require(state.file_state(target, pinned=True) == baseline["state"], "Git adoption baseline changed")
+            sealed.append(str(task_path))
+        observed = access.git_worktree_inventory_capture(value, repo)
+        access.git_worktree_inventory_projection(observed, final, state=state,
+                                                 read_excludes=access.repo_read_excludes(value, repo))
+        unowned, git_protected = access.git_worktree_inventory_classify(inventory["source"], observed, scope, final,
+            state=state, read_excludes=access.repo_read_excludes(value, repo))
+        if unowned:
+            require(status == "blocked" and request.get("git_worktree_unowned_paths") == unowned,
+                    "Unregistered Git source changes: " + ", ".join(unowned))
+        else:
+            require(not request.get("git_worktree_unowned_paths"), "Unexpected unregistered Git source paths")
+        observation = {"schema_version": 1, "run_id": value["run_id"], "repo": repo,
+                       "inventory_sha256": inventory["inventory_sha256"], "source": observed}
+        observation_dir = Path(contract_path).parent / repo / "git-inventory-observations"
+        observation_path = observation_dir / ("source-" + state.digest(observation) + ".json")
+        state.guard_excluded_paths(observation_dir, access.read_policy(value), pinned=bool(access.read_policy(value)))
+        state.guard_excluded_paths(observation_path, access.read_policy(value), pinned=bool(access.read_policy(value)))
+        with state.open_directory(observation_dir, create=True):
+            pass
+        try:
+            state.write_once(observation_path, observation, pinned=True)
+        except FileExistsError:
+            require(guarded_load(observation_path, value) == observation, "Git observation differs")
+        sealed.append(str(observation_path))
+        git_worktree_observation = str(observation_path)
+    else:
+        require(not adoption_seals or (recovery_path and value.get("telemetry_policy", {}).get("agent_repair_required") is True
+                and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True),
+                "Git adoption requires an operation-bound slice recovery")
+        for adoption_path in sorted(adoption_seals):
+            sealed += access.git_adoption_proof(contract_path, value, repo, adoption_path, scope, final)
     data = {**previous, **request, "schema_version": VERSION, "run_id": value["run_id"],
             "repo": repo, "sequence": len(events) + 1, "at": datetime.now(timezone.utc).isoformat(),
             "initial_manifest": initial_path, "scope_path": scope_path, "scope": scope,
             "source_scope_path": dependency_scope_path, "source_scope": dependency_scope,
             "excludes": exclusions, "source_fingerprint": final["fingerprint"]}
+    if slice_reservation:
+        data["slice_repo_reservation_path"] = slice_reservation["path"]
+    if non_git_observation is not None:
+        data["non_git_observation_path"] = non_git_observation
+        if status != "blocked" or not unowned:
+            data.pop("non_git_unowned_paths", None)
+    if git_worktree_observation is not None:
+        data["git_worktree_observation_path"] = git_worktree_observation
+        if git_protected:
+            data["git_worktree_protected_paths"] = git_protected
+        else:
+            data.pop("git_worktree_protected_paths", None)
+        if status != "blocked" or not unowned:
+            data.pop("git_worktree_unowned_paths", None)
+    if value.get("autonomy") is not None:
+        require(state.timestamp(value["autonomy"]["approved_at"]) <= state.timestamp(data["at"]),
+                "Autonomy authorization postdates lifecycle work")
     if "repo_repair_recovery_path" not in request:
         data.pop("repo_repair_recovery_path", None)
     data.pop("fix_requirement_amendment_applied", None)
@@ -649,22 +984,35 @@ def transition(contract_path, repo, request_path, out, *, access):
         data["deferred_finding_ids"] = deferred_ids
         data["review_deferral_paths"] = [*previous.get("review_deferral_paths", []), deferral_path]
     data.pop("slice_repair_recovery_path", None)
+    data.pop("slice_plan_gap_recovery_path", None)
     if recovery_path:
-        require(scope == previous["scope"] and dependency_scope == previous["source_scope"],
-                "Slice repair recovery requires the recorded repo and dependency scope")
-        references, recovery_seals = slice_repair_recovery(
-            contract_path, value, repo, events, recovery_path, source_path, final)
+        require(dependency_scope == previous["source_scope"],
+                "Slice repair recovery requires the recorded dependency scope")
+        references, recovery_seals = (slice_plan_gap_recovery(contract_path, value, repo, events, recovery_path, source_path, final)
+                                      if plan_gap_recovery else slice_repair_recovery(
+                                          contract_path, value, repo, events, recovery_path, source_path, final))
+        if scope != previous["scope"] or scope_path != previous["scope_path"]:
+            require(references.get("scope") == str(scope_path),
+                    "Expanded repo scope lacks its verified slice recovery binding")
+        else:
+            require("scope" not in references, "Unexpected expanded recovery scope")
         require(changed <= names.keys(scope), "Changes outside touched scope; resolve ownership first")
-        data["slice_repair_recovery_path"] = recovery_path
+        data["slice_plan_gap_recovery_path" if plan_gap_recovery else "slice_repair_recovery_path"] = recovery_path
         data["slice_gate_path"] = references["slice_gate"]
-        data["applied_path"] = references["applied"]
+        if not plan_gap_recovery:
+            data["applied_path"] = references["applied"]
         sealed += recovery_seals
     if is_grant_transition:
         target, grant_summary = apply_budget_grant(
             contract_path, value, repo, request, events, previous, data, recovery_path, gate_lineage=lineage)
         require(status == target, "Grant transition status changed during validation")
         continuity = budget_continuity(value, repo, contract_path)
-        base_limit = (continuity["effective_limit"] - continuity["used_passes"]) if continuity else REVIEW_FIX_BUDGET
+        standard = value.get("autonomy", {}).get("review_fix_limit", REVIEW_FIX_BUDGET)
+        if continuity:
+            total = standard if value.get("autonomy") is not None else continuity["effective_limit"]
+            base_limit = max(0, total - continuity["used_passes"])
+        else:
+            base_limit = standard
         budget_limit = max(0, base_limit
                            + sum(item["additional_passes"] for item in applied_grants)
                            + grant_summary["additional_passes"]
@@ -691,7 +1039,7 @@ def transition(contract_path, repo, request_path, out, *, access):
             sealed += successor_review_base(value, repo, contract_path, scope, baseline_dir)
             review_initial = manifest(value, repo, value["original_review_base"]["initial_manifest"])
         else:
-            review_initial = initial
+            review_initial = inventory["source"] if (non_git_observation is not None or git_worktree_observation is not None) else initial
         initial_files = names.files(review_initial["files"])
         guard = lambda item: state.guard_excluded_paths(Path(item).absolute(), read_policy(value),
                                                         pinned=bool(read_policy(value)))
@@ -741,6 +1089,27 @@ def transition(contract_path, repo, request_path, out, *, access):
     data["gate_fix_budget"] = lineage.summary(data["gate_fix_count"])
     data["gate_fix_sources_sha256"] = lineage.source_hash()
     data["artifact_hashes"] = extend_seals(value, previous, sealed, delivery)
+    if request.get("autonomy_scope_descriptor_path"):
+        require(data["artifact_hashes"].get(request["autonomy_scope_descriptor_path"])
+                == request.get("autonomy_scope_descriptor_sha256"), "Autonomous scope descriptor changed during initialization")
+    if request.get("non_git_inventory_path"):
+        require(data["artifact_hashes"].get(request["non_git_inventory_path"]) == request.get("non_git_inventory_sha256"),
+                "Non-Git inventory changed during initialization")
+    if request.get("git_worktree_inventory_path"):
+        require(data["artifact_hashes"].get(request["git_worktree_inventory_path"]) == request.get("git_worktree_inventory_sha256"),
+                "Git inventory changed during initialization")
+    if request.get("slice_source_scope_path"):
+        require(data["artifact_hashes"].get(request["slice_source_scope_path"]) == request.get("slice_source_scope_sha256"),
+                "Slice source scope changed during initialization")
+    if request.get("git_slice_baselines_path"):
+        require(data["artifact_hashes"].get(request["git_slice_baselines_path"]) == request.get("git_slice_baselines_sha256"),
+                "Git slice baselines changed during initialization")
+    if request.get("autonomy_bootstrap_path"):
+        bootstrap_path = request["autonomy_bootstrap_path"]
+        bootstrap = guarded_load(absolute_file(bootstrap_path, value), value)
+        require(state.digest(bootstrap) == request["autonomy_bootstrap_sha256"]
+                and data["artifact_hashes"].get(bootstrap_path) == guarded_sha(bootstrap_path, value),
+                "Autonomous bootstrap binding changed during initialization")
     if request.get("repo_repair_recovery_path"):
         paths, author, _ = validate_repo_partial_retry(contract_path, value, repo, events,
                                                        request["repo_repair_recovery_path"],
@@ -777,5 +1146,7 @@ def transition(contract_path, repo, request_path, out, *, access):
             require(names.keys(scope_input(scope_path, value)) == names.keys(scope),
                     "Repository scope changed during transition")
             fresh(value, repo, source_path, sorted(set(scope) | set(dependency_scope)), exclusions)
+    if status == "verified":
+        validate_handoff_candidate(value, repo, data, access=access)
     state.write_once(output, data, pinned=True)
     return data

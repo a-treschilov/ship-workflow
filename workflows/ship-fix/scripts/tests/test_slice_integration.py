@@ -74,6 +74,10 @@ class SliceIntegrationTests(SliceLifecycleFixture, unittest.TestCase):
         self.assertEqual({"a", "b"}, workflow.accepted_slices(self.contract, "api", {"a", "b"}))
         with self.assertRaisesRegex(ValueError, "Slice not accepted: c"):
             self.gate("still-partial.json")
+        self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "b", strict=True)["status"])
+        Path(checkpoint_b).write_text("{}")
+        with self.assertRaises(ValueError):
+            workflow.audit_slice_history(self.contract, "api", "b", strict=True)
 
     def test_integration_phase_is_bound_to_one_uncharged_slice_event(self):
         self.c["budget_work_items"] = {"api": "work-1"}

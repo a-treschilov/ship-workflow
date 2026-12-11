@@ -3,10 +3,12 @@
 from pathlib import Path
 
 
-def execution_references(artifacts, inputs, delivery):
+def execution_references(artifacts, inputs, delivery, local_inputs=None):
     fields = {}
     if inputs is not None:
         fields["input_bindings"] = inputs
+    if local_inputs is not None:
+        fields["local_input_binding"] = local_inputs
     if delivery is not None:
         artifacts.append(delivery["path"])
         fields["deliverable_binding"] = delivery
@@ -37,6 +39,7 @@ class EvidenceBindings:
         return path
 
     def validate_input_binding(self, value, repo, record, *, historical=False):
+        self.validate_local_input_binding(value, repo, record, historical=historical)
         checks = {
             check["id"]: check
             for group in ("preflight_checks", "pre_review_checks", "required_gates")
@@ -113,6 +116,35 @@ class EvidenceBindings:
             if not historical:
                 self.inputs.check_inputs_unchanged([registry], value)
 
+    def validate_local_input_binding(self, value, repo, record, *, historical=False):
+        checks = {check["id"]: check for group in ("preflight_checks", "pre_review_checks", "required_gates")
+                  for check in value.get(group, {}).get(repo, [])
+                  if any(path not in check.get("external_input_stores", {}) for path in check.get("input_paths", []))}
+        claimed = {claim["id"] for claim in record["claims"]}.intersection(checks)
+        binding = record.get("local_input_binding")
+        required = value.get("telemetry_policy", {}).get("local_input_binding_required") is True
+        if binding is None and (not required or not claimed):
+            return
+        self.state.require(len(claimed) == 1, "Local input binding needs one declared check")
+        identifier = next(iter(claimed))
+        check = checks[identifier]
+        registry = self.checked_reference(value, binding)
+        self.state.require(str(registry) in record.get("artifact_paths", []), "Local input registry must be sealed")
+        execution = self.guarded_load(self.artifacts.checked_local_artifact(value, record.get("execution_record")), value)
+        self.state.require(execution.get("check_id") == identifier and record.get("command") == self.check_command(check),
+                           "Local input binding has the wrong check")
+        rows = self.guarded_load(registry, value)
+        local = [path for path in check["input_paths"] if path not in check.get("external_input_stores", {})]
+        self.state.require(isinstance(rows, list) and all(isinstance(row, dict) and set(row) == {"path", "snapshot", "sha256"}
+                                                         for row in rows)
+                           and [row["path"] for row in rows] == local, "Missing or unexpected local check inputs")
+        for row in rows:
+            snapshot = self.artifacts.checked_local_artifact(value, row["snapshot"])
+            self.state.require(str(snapshot) in record["artifact_paths"] and self.guarded_sha(snapshot, value) == row["sha256"],
+                               "Local input snapshot must match its seal")
+        if not historical:
+            self.inputs.check_inputs_unchanged([str(registry)], value)
+
     def match_delivery_reference(self, record, expected):
         self.state.require(
             record.get("deliverable_binding") == expected,
@@ -138,6 +170,9 @@ class EvidenceBindings:
                 execution.get("input_bindings") == record.get("input_bindings"),
                 "Execution input bindings differ",
             )
+        if "local_input_binding" in execution or "local_input_binding" in record:
+            self.state.require(execution.get("local_input_binding") == record.get("local_input_binding"),
+                               "Execution local input binding differs")
         if "deliverable_binding" in execution or "deliverable_binding" in record:
             self.match_delivery_reference(record, execution.get("deliverable_binding"))
         self.state.require(

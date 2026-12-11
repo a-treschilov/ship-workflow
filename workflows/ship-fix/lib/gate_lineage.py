@@ -11,6 +11,7 @@ class LineageAccess(NamedTuple):
     guarded_load: Callable[..., Any]
     with_read_policy: Callable[..., Any]
     pending_repo_recovery: Callable[..., Any]
+    pending_slice_reservation_marker: Callable[..., Any]
     history: Callable[..., Any]
     validate_history: Callable[..., Any]
     require: Callable[..., Any]
@@ -53,6 +54,8 @@ class GateFixLineage:
             ),
             "Historical repo has an unsettled partial repair reservation",
         )
+        access.require(not access.pending_slice_reservation_marker(path, source, repo, events),
+                       "Historical repo has an unsettled slice repair reservation")
         access.require(
             access.guard_path(source.get("repo_paths", {}).get(repo, ""), source).resolve()
             == access.guard_path(root, self.value).resolve(),
@@ -101,6 +104,8 @@ class GateFixLineage:
             ),
             "Historical repo has an unsettled partial repair reservation",
         )
+        access.require(not access.pending_slice_reservation_marker(path, source, repo, events),
+                       "Historical repo has an unsettled slice repair reservation")
         access.require(
             not any(snapshot[0] in visited for snapshot in ancestors.values()),
             "Historical budget reference cycle/current-run ancestry detected",

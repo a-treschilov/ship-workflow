@@ -11,6 +11,7 @@ class ContinuityAccess(NamedTuple):
     history: Callable[..., Any]
     audit_slice_history: Callable[..., Any]
     pending_repo_recovery: Callable[..., Any]
+    pending_slice_reservation_marker: Callable[..., Any]
     validate_history: Callable[..., Any]
     timestamp: Callable[..., Any]
     lineage_factory: Callable[..., Any]
@@ -228,6 +229,7 @@ class BudgetContinuity:
                 approved.get(key) == item.get(key), "Budget recovery decision does not match accounting"
             )
         seen, used, prior_extra = set(), 0, 0
+        prior_standard = None
         lineage = gate_lineage
         for source, expected in zip(sources, history_seals):
             self.state.text(source.get("contract_path"), "budget recovery source path")
@@ -249,6 +251,8 @@ class BudgetContinuity:
                 not self.access.pending_repo_recovery(source_path, old, repo, events),
                 "Historical repo has an unsettled partial repair reservation",
             )
+            self.state.require(not self.access.pending_slice_reservation_marker(source_path, old, repo, events),
+                               "Historical repo has an unsettled slice repair reservation")
             self.state.require(
                 repo in old.get("repos", [])
                 and self.artifacts.guarded_resolve(old.get("repo_paths", {}).get(repo, ""), value)
@@ -292,7 +296,15 @@ class BudgetContinuity:
             )
             used += audited["review_fix_count"]
             prior_extra += audited["granted_additional_passes"]
-        limit = self.standard_limit + prior_extra + extra
+            old_policy = old.get("autonomy")
+            if old_policy is not None:
+                self.state.require(isinstance(old_policy, dict) and type(old_policy.get("review_fix_limit")) is int
+                                   and old_policy["review_fix_limit"] >= 0, "Invalid historical autonomy review limit")
+                source_standard = old_policy["review_fix_limit"]
+            else:
+                source_standard = self.standard_limit
+            prior_standard = source_standard if prior_standard is None else max(prior_standard, source_standard)
+        limit = prior_standard + prior_extra + extra
         self.state.require(
             item.get("used_passes") == used and item.get("effective_limit") == limit and used <= limit,
             "Budget recovery totals do not match audited histories and approval",

@@ -63,7 +63,11 @@ def review_budget(
         if value is not None and contract_path
         else None
     )
-    base_limit = (continuity["effective_limit"] - continuity["used_passes"]) if continuity else standard_limit
+    if continuity:
+        total_limit = standard_limit if value is not None and value.get("autonomy") is not None else continuity["effective_limit"]
+        base_limit = max(0, total_limit - continuity["used_passes"])
+    else:
+        base_limit = standard_limit
     carried_over, carried_sources = 0, []
     expect_budget = bool(continuity and any(continuity_history_seals(continuity)))
     certificate_checked = False

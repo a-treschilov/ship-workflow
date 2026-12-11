@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture source state and validate immutable workflow artifacts without running gates."""
 
+import errno
 import fcntl
 from datetime import datetime, timezone
 import hashlib
@@ -177,7 +178,8 @@ def capture_usage_locked(root, policies=()):
         print(f"Usage capture failed: {error}", file=sys.stderr)
 
 
-def init_run(run_dir, workflow, repos, description, plan_path, session_id):
+def init_run(run_dir, workflow, repos, description, plan_path, session_id, autonomy_bootstrap_sha256=None,
+             autonomy_bootstrap_approved_at=None, autonomy_bootstrap_authorization=None):
     root = Path(run_dir).resolve()
     relative_path(root.name)
     require(workflow in {"ship", "fix"}, "Invalid workflow")
@@ -194,6 +196,18 @@ def init_run(run_dir, workflow, repos, description, plan_path, session_id):
               "repos": repos, "description": description, "usage_schema_version": 1}
     if plan_path:
         record["plan_path"] = plan_path
+    if autonomy_bootstrap_sha256 is not None:
+        require(isinstance(autonomy_bootstrap_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", autonomy_bootstrap_sha256),
+                "Invalid autonomous bootstrap binding")
+        record["autonomy_bootstrap_sha256"] = autonomy_bootstrap_sha256
+    if autonomy_bootstrap_approved_at is not None or autonomy_bootstrap_authorization is not None:
+        require(autonomy_bootstrap_sha256 is not None and autonomy_bootstrap_approved_at is not None
+                and autonomy_bootstrap_authorization is not None, "Autonomous bootstrap authorization is incomplete")
+        text(autonomy_bootstrap_authorization, "autonomy bootstrap authorization")
+        require(timestamp(autonomy_bootstrap_approved_at) <= datetime.now(timezone.utc),
+                "Autonomy authorization time cannot be in the future")
+        record["autonomy_bootstrap_approved_at"] = autonomy_bootstrap_approved_at
+        record["autonomy_bootstrap_authorization"] = autonomy_bootstrap_authorization
     payload = (json.dumps(record, indent=2, ensure_ascii=True) + "\n").encode()
     root.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir()
@@ -412,6 +426,18 @@ def same_path_prefix(path, other, *, pinned=False):
     return root_names.excluded(actual.relative_to(expected.anchor).as_posix())
 
 
+def effective_read_excludes(root, tables, extra=()):
+    """Project inherited policy exclusions into a repository without reading the excluded entries."""
+    root = Path(root)
+    result = set(extra)
+    for table in tables:
+        for item in table.read_excludes:
+            protected = table.root / item
+            if len(protected.parts) > len(root.parts) and same_path_prefix(protected, root, pinned=table.pinned):
+                result.add("/".join(protected.parts[len(root.parts):]))
+    return tuple(sorted(result))
+
+
 def check_path_exclusions(path, names, *, scope=False):
     for table in names:
         if not same_path_prefix(path, table.root, pinned=table.pinned):
@@ -427,6 +453,18 @@ def check_path_exclusions(path, names, *, scope=False):
 def resolve_guarded(path, names, unknown_roots=(), *, scope=False):
     path = Path(path)
     require(path.is_absolute(), "Expected an absolute path")
+    if any(table.pinned for table in names):
+        try:
+            return descriptor_paths.resolve_guarded_pinned(path, names, unknown_roots, scope=scope,
+                check_path_exclusions=check_path_exclusions, spelling_key=spelling_key, require=require)
+        except descriptor_paths.GuardedPathDepthLimit:
+            # Keep descriptor usage bounded even for unusually deep paths or link targets.
+            pass
+        except OSError as error:
+            if error.errno not in {errno.EMFILE, errno.ENFILE}:
+                raise
+            # The existing one-descriptor-at-a-time traversal can still run under a tight fd limit.
+            pass
     inspect = capture_lstat if any(table.pinned for table in names) else Path.lstat
     readlink = capture_readlink if any(table.pinned for table in names) else os.readlink
     pending = list(path.parts[1:])
@@ -457,6 +495,7 @@ def resolve_guarded(path, names, unknown_roots=(), *, scope=False):
     if scope:
         check_path_exclusions(current, names, scope=True)
     return current
+
 
 
 def scope_paths(path, *, pinned=False):
@@ -496,7 +535,8 @@ def capture_once(root, scope, excludes, read_excludes=(), *, policies=()):
     pinned = bool(tables)
     root = resolve_guarded(root, tables) if pinned else root.resolve()
     require(directory_status(root, pinned), f"Missing repo directory: {root}")
-    names = PathNames(root, forbidden, pinned=pinned)
+    effective_excludes = effective_read_excludes(root, tables, forbidden)
+    names = PathNames(root, effective_excludes, pinned=pinned)
     tables = (names, *tables)
 
     def forbidden_path(path):
@@ -546,9 +586,12 @@ def capture_once(root, scope, excludes, read_excludes=(), *, policies=()):
 
 def capture(root, scope, excludes=(), read_excludes=(), *, policies=()):
     first = capture_once(root, scope, excludes, read_excludes, policies=policies)
-    second = capture_once(root, scope, excludes, read_excludes, policies=policies)
-    require(first == second, "Source changed during capture; stabilize and retry")
-    return first
+    for _ in range(4):
+        second = capture_once(root, scope, excludes, read_excludes, policies=policies)
+        if first == second:
+            return first
+        first = second
+    raise ValueError("Source changed during capture; stabilize and retry")
 
 
 def checked_manifest(path, *, loader=load):
@@ -985,6 +1028,10 @@ def baseline_record(root, directory, path, *, guard=Path, pinned=False):
     return baseline_module.baseline_record(root, directory, path, guard=guard, pinned=pinned, access=baseline_access())
 
 
+def baseline_marker_directory(directory):
+    return baseline_module.marker_directory(directory)
+
+
 def baseline(root, directory, path, *, pinned_directory=None, policies=()):
     return baseline_module.baseline(root, directory, path, pinned_directory=pinned_directory, policies=policies, access=baseline_access())
 
@@ -1130,7 +1177,9 @@ def dispatch(args):
         print(json.dumps({"source": source, "path": str(selected.absolute()), "content": content, "ids": ids}))
         return
     if args.command == "init-run":
-        print(json.dumps(init_run(args.run_dir, args.workflow, args.repo, args.description, args.plan_path, args.session_id)))
+        print(json.dumps(init_run(args.run_dir, args.workflow, args.repo, args.description, args.plan_path, args.session_id,
+                                  args.autonomy_bootstrap_sha256, args.autonomy_bootstrap_approved_at,
+                                  args.autonomy_bootstrap_authorization)))
         return
     if args.command in {"usage-session", "usage-dispatch"}:
         import importlib.util
@@ -1185,7 +1234,7 @@ def dispatch(args):
                 require(not start.get("session_id") or not args.session_id or start["session_id"] == args.session_id,
                         "Session ID conflicts with phase start")
                 session = args.session_id or start.get("session_id") or None
-                role = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer",
+                role = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer", "matrix-refresh": "implementer",
                         "review": "reviewer", "checker": "plan-checker", "slicer": "slicer"}.get(start.get("phase"))
                 configured_model = usage_store.configured_model(root.parents[2], Path(__file__).resolve().parent,
                                                                 guard_excluded_paths, capture_open, policies, role, args.host)
@@ -1379,7 +1428,14 @@ def dispatch(args):
                     session_id=args.session_id, at=args.at, action=args.action,
                     previous_state_path=args.previous_state_path,
                     previous_state_sha256=args.previous_state_sha256,
+                    gate_reservation_state_path=args.gate_reservation_state_path,
+                    gate_reservation_state_sha256=args.gate_reservation_state_sha256,
+                    integration_checkpoint_path=args.integration_checkpoint_path,
+                    integration_checkpoint_sha256=args.integration_checkpoint_sha256,
                     checkpoint_path=args.checkpoint_path, capsule_path=args.capsule_path, slice_id=args.slice_id,
+                    agent_operation_path=args.agent_operation_path,
+                    review_source_policy=args.review_source_policy,
+                    checker_evidence_paths=args.checker_evidence_paths,
                     repair_recovery_path=args.repair_recovery_path,
                     recovery_phase_id=args.recovery_phase_id, finding_id=args.finding_id,
                     tool_use_id=args.tool_use_id)

@@ -9,6 +9,7 @@ from typing import Any, NamedTuple
 class RepairPhaseAccess(NamedTuple):
     VERSION: Any
     absolute_file: Any
+    agent_operation_seals: Any
     guarded_load: Any
     guarded_sha: Any
     history: Any
@@ -123,7 +124,8 @@ def repair_phase(contract_path, value, repo, request, events, expected_current_a
         boundary = absolute_file(path, value)
         require(boundary.parent == directory and guarded_sha(boundary, value) == expected_hash,
                 "Prior repair boundary changed")
-    return [str(p) for p in paths] + [str(previous_path), str(original_path), *prior_boundaries]
+    operation_paths = access.agent_operation_seals(contract_path, value, end)
+    return [str(p) for p in paths] + [str(previous_path), str(original_path), *prior_boundaries, *operation_paths]
 
 
 def capsule_handoff(contract_path, value, repo, request, previous, events, current, fingerprint, slice_id=None, *, access):
