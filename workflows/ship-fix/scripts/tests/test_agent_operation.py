@@ -234,28 +234,28 @@ class AgentOperationTests(unittest.TestCase):
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
         access = module.GuardedArtifacts(agent_operation.runtime_access.state)
-        temporary = ".operation-" + "a" * 32 + ".tmp"
-        (operations / temporary).touch()
         actual_stat = os.stat
-
-        def vanished(path, *args, **kwargs):
-            if path == temporary and kwargs.get("dir_fd") is not None:
-                raise FileNotFoundError(path)
-            return actual_stat(path, *args, **kwargs)
-
-        with patch.object(module.os, "stat", side_effect=vanished):
-            self.assertNotIn(temporary, access.guarded_names(operations, None))
-        (operations / temporary).unlink()
-        (operations / "evidence.json").touch()
-
-        def evidence_vanished(path, *args, **kwargs):
-            if path == "evidence.json" and kwargs.get("dir_fd") is not None:
-                raise FileNotFoundError(path)
-            return actual_stat(path, *args, **kwargs)
-
-        with patch.object(module.os, "stat", side_effect=evidence_vanished):
-            with self.assertRaises(FileNotFoundError):
-                access.guarded_names(operations, None)
+        for temporary in (".operation-" + "a" * 32 + ".tmp", ".setup-replacement-" + "b" * 32):
+            with self.subTest(temporary=temporary):
+                (operations / temporary).touch()
+                def vanished(path, *args, **kwargs):
+                    if path == temporary and kwargs.get("dir_fd") is not None:
+                        raise FileNotFoundError(path)
+                    return actual_stat(path, *args, **kwargs)
+                with patch.object(module.os, "stat", side_effect=vanished):
+                    self.assertNotIn(temporary, access.guarded_names(operations, None))
+                (operations / temporary).unlink()
+        for evidence in ("evidence.json", ".setup-replacement-not-a-valid-id"):
+            with self.subTest(evidence=evidence):
+                (operations / evidence).touch()
+                def evidence_vanished(path, *args, **kwargs):
+                    if path == evidence and kwargs.get("dir_fd") is not None:
+                        raise FileNotFoundError(path)
+                    return actual_stat(path, *args, **kwargs)
+                with patch.object(module.os, "stat", side_effect=evidence_vanished):
+                    with self.assertRaises(FileNotFoundError):
+                        access.guarded_names(operations, None)
+                (operations / evidence).unlink()
 
     def test_completed_agent_output_is_recovered_after_worker_crash(self):
         root, operations, contract, _ = self.prepare_fixture()

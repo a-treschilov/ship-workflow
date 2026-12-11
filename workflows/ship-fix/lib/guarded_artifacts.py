@@ -94,7 +94,8 @@ class GuardedArtifacts:
                 try:
                     mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
                 except FileNotFoundError:
-                    if re.fullmatch(r"\.(?:ship-write|operation)-[0-9a-f]{32}\.tmp", name):
+                    if (re.fullmatch(r"\.(?:ship-write|operation)-[0-9a-f]{32}\.tmp", name)
+                            or re.fullmatch(r"\.setup-replacement-[0-9a-f]{32}", name)):
                         continue
                     raise
                 result.append((name, mode))
