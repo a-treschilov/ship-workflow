@@ -1,12 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Improvements
-
-- Distribute the complete CI test suite across isolated shards on both supported platforms while retaining
-  shared fixtures and requiring every shard to pass.
-
 ## v2.0.0 - 2026-12-10
 
 ### Breaking Changes
@@ -22,6 +15,8 @@
 
 ### Improvements
 
+- Distribute the complete CI test suite across isolated shards on both supported platforms while retaining
+  shared fixtures and requiring every shard to pass.
 - Permit bounded, separately recorded preflight rechecks after an environment correction, preserving the
   exhausted technical retry history and requiring a new passing check.
 - Allow matrix refresh to record an approved but unimplemented addition as unverified for independent assessment,
