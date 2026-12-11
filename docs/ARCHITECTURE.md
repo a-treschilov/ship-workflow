@@ -274,6 +274,8 @@ select the schedule in advance. Runs with slicer telemetry
 cannot participate as either side of setup-only replacement.
 Setup-only runs can be closed with a sealed replacement binding. The successor retains the original setup
 artifacts and independently accounts for all lifecycle predecessor budgets. The closure does not certify work.
+Readers retry transient publication races a bounded number of times and still require a complete stable history
+matching the sealed artifacts.
 The read-only replacement check audits the proposed successor without publishing it. A successful check returns
 a hash that publication can verify after locking. Replacement freezes the supplied bootstrap read policy in
 the successor, and predecessor-based review binds the original first-touch base to the current review packet.

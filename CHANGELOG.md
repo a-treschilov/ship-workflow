@@ -16,6 +16,7 @@
 ### Improvements
 
 - Detect symlink target changes during guarded path resolution even if the filesystem reuses the inode.
+- Retry transient setup-replacement publication races while requiring the complete sealed history to match.
 - Distribute the complete CI test suite across isolated shards on both supported platforms, allocating more
   shards to larger discovery buckets while retaining shared fixtures and requiring every shard to pass. Local
   and CI test commands precompile modules to speed up repeated loading.

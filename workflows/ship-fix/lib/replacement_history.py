@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import time
 
 from typing import Any, NamedTuple
 
@@ -159,6 +160,29 @@ def setup_history(contract_path, value, *, closed=False, require_telemetry=True,
     return dict(sorted(files.items()))
 
 
+def verify_closed_setup_history(inspect, previous, old, expected, *, transaction_temp=None, require):
+    """Reinspect a complete snapshot when a publication temporary is disappearing."""
+    temporary_name = re.compile(r"\.setup-replacement-[0-9a-f]{32}")
+    for attempt in range(5):
+        try:
+            actual = inspect(previous, old, closed=True, transaction_temp=transaction_temp)
+        except FileNotFoundError as error:
+            if not error.filename or not temporary_name.fullmatch(Path(error.filename).name) or attempt == 4:
+                raise
+        except ValueError as error:
+            if str(error) != "Setup directory changed during inspection" or attempt == 4:
+                raise
+        else:
+            if actual == expected:
+                return
+            extra = set(actual) - set(expected)
+            temporary_only = (bool(extra) and all(temporary_name.fullmatch(Path(path).name) for path in extra)
+                              and {path: value for path, value in actual.items() if path not in extra} == expected)
+            if not temporary_only or attempt == 4:
+                require(False, "Replaced setup artifacts changed")
+        time.sleep(.1)
+
+
 def replacement_chain(value, contract_path, *, pending=None, access):
     """Verify the immutable links back through replaced setup runs."""
     VERSION = access.VERSION
@@ -228,9 +252,11 @@ def replacement_chain(value, contract_path, *, pending=None, access):
             actual = guarded_load(closure_path, old)
         require(actual == closure and (pending_link or guarded_bytes(closure_path, old) == json_bytes(closure)),
                 "Setup replacement closure mismatch")
-        require(setup_history(previous, old, closed=True,
-                              transaction_temp=pending.get("temporary_path") if pending_link else None)
-                == link["files"], "Replaced setup artifacts changed")
+        if pending_link:
+            require(setup_history(previous, old, closed=True, transaction_temp=pending.get("temporary_path"))
+                    == link["files"], "Replaced setup artifacts changed")
+        else:
+            verify_closed_setup_history(setup_history, previous, old, link["files"], require=require)
         records.append({"run_id": old["run_id"], "reason": link["reason"],
                         "contract_path": str(previous), "contract_sha256": link["contract_sha256"],
                         "closure_path": str(closure_path), "closure_sha256":

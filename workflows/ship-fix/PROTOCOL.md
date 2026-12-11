@@ -638,6 +638,10 @@ the new contract path and SHA-256. Rerun the same command
 after interruption to finish publication. The helper records its publication transaction under the new run's
 `inputs/setup-replacement-transaction.json` and serializes publication against workflow operations on both runs.
 A different draft, reason, or destination is refused.
+When auditing a closed predecessor, the helper retries the complete history inspection up to five times, with
+0.1 seconds between attempts, if a publication temporary disappears, is the only extra artifact, or the setup
+directory changes during inspection. A stable snapshot must still match every sealed artifact; persistent
+temporaries, missing evidence, and changed artifacts fail the audit.
 
 Supply `--read-policy` as a JSON object with `repo_paths` and `read_excludes`, containing the union of the
 exclusions already known to the orchestrator from both contracts and every predecessor. Supply `{}` when none
