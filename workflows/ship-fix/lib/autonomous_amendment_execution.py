@@ -254,6 +254,12 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
                 or not probe.phase.artifact_exists(directory / "evidence-input.json")):
             return {"status": "blocked", "phase_id": identifier, "reason": "Requirement check did not produce evidence",
                     "criterion_id": entry["criterion_id"], "output_dir": str(directory)}
+        try:
+            protection.verify(contract, value, repo, identifier, checkpoint, workflow=workflow, journal=journal)
+        except ValueError as error:
+            return {"status": "blocked", "phase_id": identifier,
+                    "reason": "Requirement check source protection failed: " + str(error),
+                    "protection": checkpoint.get("baselines")}
         if not probe.phase.artifact_exists(output):
             probe.review.review.record_evidence(project, contract, repo, directory / "evidence-input.json", output)
         evidence[entry["criterion_id"]] = str(output)

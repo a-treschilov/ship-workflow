@@ -246,6 +246,10 @@ class ProbeRealTests(AgentAssessmentTests):
     def test_check_that_overwrites_user_file_preserves_backup_and_stops(self):
         self.exercise_command(False, corrupt_user=True)
 
+    def test_check_finishing_after_attempt_selection_still_checks_source_protection(self):
+        with patch.object(execution, "select_attempt", return_value=(0, None)):
+            self.exercise_command(False, corrupt_user=True)
+
 
 
 @unittest.skipUnless(shutil.which("git"), "Git is unavailable")

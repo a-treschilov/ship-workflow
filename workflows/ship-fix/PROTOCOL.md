@@ -579,7 +579,8 @@ additions, an independent checker proposes an argv for each mandatory criterion,
 command; a journaled operation executes each check and records the real result. A failed result remains failed
 and may inform a plan gap. Before dispatch, permitted pre-existing repository files are preserved and sealed;
 if a check changes one, the operation stops with the baseline reference for recovery. The worker revalidates the
-source, command, protection and repository locks after acquiring its locks. Technical retries preserve prior
+source, command, protection and repository locks after acquiring its locks, and the controller verifies source
+protection again before accepting a finished check's evidence. Technical retries preserve prior
 attempts and cannot infer that an unconfirmed process has exited. If a check worker fails before recording
 intent, the controller retires that attempt under its operation lock only after confirming that no worker is
 running, validating the source protection and binding the task, launch request and diagnostic. A retired
