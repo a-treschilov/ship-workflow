@@ -51,13 +51,15 @@ adapters.
 
 ## Continuous integration
 
-GitHub Actions divides `make test` into 128 shards on each of Ubuntu with Python 3.11 and macOS with Python 3.14
-for pull requests targeting `main`, pushes to `main`, and manual dispatch. The two aggregate checks fail unless
-every shard on both platforms succeeds; both checks are required for merging into `main`. Each shard has a
-15-minute timeout: a timeout fails the check rather than skipping remaining tests. Queue time depends on available
-GitHub runners and is separate from a shard's execution time.
-Each CI shard runs the same precompilation in its checkout; its caches are local to the job.
-The checkout includes history and tags used by installer tests. Local full tests remain required.
+GitHub Actions divides the full `make test` suite into 128 Ubuntu/Python 3.11 shards for pull requests to `main`,
+pushes to `main`, and manual dispatch. Three macOS/Python 3.14 jobs cover installation, guarded filesystem access,
+locks and autonomous lifecycle recovery. The `Tests` checks for each platform require its jobs to pass. Each job has
+a 15-minute timeout; runner queue time is separate from execution time. CI shards precompile modules in their own
+checkout and fetch history and tags used by installer tests.
+
+The separate Full macOS suite workflow runs all 128 macOS shards weekly and on manual dispatch; it does not gate
+individual PRs or releases. This trades immediate coverage of every macOS scenario for shorter queues. The publisher
+still requires a full local `make test` before release.
 
 ## Change map
 

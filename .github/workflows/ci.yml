@@ -15,24 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  plan-shards:
+  ubuntu-shards:
+    name: Ubuntu shard (${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-    steps:
-      - id: plan
-        run: |
-          python3 -c 'import json,os; platforms=[("ubuntu-24.04", "Ubuntu, Python 3.11", "3.11"), ("macos-15", "macOS, Python 3.14", "3.14")]; matrix=[{"shard":i,"os":os_name,"name":name,"python":version} for i in range(128) for os_name,name,version in platforms]; f=open(os.environ["GITHUB_OUTPUT"],"a"); print("matrix=" + json.dumps(matrix,separators=(",",":")),file=f); f.close()'
-
-  test-shards:
-    name: Test shard (${{ matrix.name }}, ${{ matrix.shard }})
-    needs: plan-shards
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs['plan-shards'].outputs.matrix) }}
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,19 +30,64 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: '3.11'
       - run: make test JOBS=2 TEST_ARGS="--batch-size 1 --shard-index ${{ matrix.shard }} --shard-count 128 --discovery-buckets 32"
+
+  macos-smoke:
+    name: macOS smoke (${{ matrix.group }})
+    runs-on: macos-15
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: installation
+            tests: >-
+              test_installer.InstallerTests.test_installed_skills_default_to_autonomous_and_keep_history_reference
+              test_installer.InstallerTests.test_installs_portable_roles_and_resolvable_links
+              test_installer.InstallerTests.test_symlinked_settings_refused_without_external_write
+              test_installer.InstallerTests.test_helpers_load_internal_modules_through_host_script_links
+          - group: filesystem-and-locks
+            tests: >-
+              test_guarded_resolution_fast.GuardedResolutionFastTests
+              test_agent_operation.AgentOperationTests.test_role_change_while_waiting_for_repository_lock_prevents_launch
+          - group: lifecycle
+            tests: >-
+              test_autonomous_setup.AutonomousSetupTests.test_initialization_records_scope_and_audits_descriptor
+              test_autonomous_schedule.AutonomousScheduleTests.test_detached_supervisor_stops_and_resumes_without_repeating_active_review
+              test_autonomous_schedule.AutonomousScheduleTests.test_controller_crash_is_detected_and_resume_reuses_active_review
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Run critical macOS tests
+        working-directory: workflows/ship-fix/scripts/tests
+        env:
+          SHIP_TEST_TMPDIR: ${{ runner.temp }}
+          TESTS: ${{ matrix.tests }}
+        run: python3 -I -B -c 'import sys,unittest; sys.path.insert(0,"."); unittest.main(module=None)' -v $TESTS
 
   tests:
     name: Tests (${{ matrix.name }})
     if: always()
-    needs: test-shards
+    needs: [ubuntu-shards, macos-smoke]
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        name: ['Ubuntu, Python 3.11', 'macOS, Python 3.14']
+        include:
+          - name: Ubuntu, Python 3.11
+            result: ubuntu
+          - name: macOS, Python 3.14
+            result: macos
     steps:
-      - name: Require every test shard to pass
+      - name: Require all platform checks to pass
         env:
-          SHARD_RESULT: ${{ needs['test-shards'].result }}
-        run: test "$SHARD_RESULT" = success
+          PLATFORM: ${{ matrix.result }}
+          UBUNTU_RESULT: ${{ needs.ubuntu-shards.result }}
+          MACOS_RESULT: ${{ needs.macos-smoke.result }}
+        run: |
+          if [ "$PLATFORM" = ubuntu ]; then test "$UBUNTU_RESULT" = success; else test "$MACOS_RESULT" = success; fi

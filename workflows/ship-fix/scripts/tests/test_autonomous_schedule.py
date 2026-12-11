@@ -2946,7 +2946,8 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         try:
             with self.assertRaisesRegex(ValueError, "lock was replaced"):
                 supervisor.status(self.contract)
-            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+            # A concurrent control operation can reject start before it reaches the replaced lock.
+            with self.assertRaisesRegex(ValueError, "lock was replaced|already running"):
                 supervisor.start(*args)
         finally:
             lock_path.unlink()
