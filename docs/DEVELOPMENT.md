@@ -22,6 +22,8 @@ make test
 for a sequential run or choose another positive worker count with `make test JOBS=2`. Each worker group uses
 a separate temporary `SHIP_TEST_TMPDIR`. Run `make test-fast` for the fast configuration, reporting and
 instruction checks while iterating. Select a module or scenario for changes outside that subset.
+Both make targets precompile workflow and test modules into ignored `__pycache__` directories before running;
+the isolated Python test processes use these caches without writing additional bytecode.
 Long isolated test classes may set `ship_test_batch_size` to a positive group size; classes with shared class
 fixtures stay together regardless of that setting.
 For distributed execution, `make test JOBS=2 TEST_ARGS="--batch-size 1 --shard-index 0 --shard-count 128 --discovery-buckets 32"`
@@ -54,8 +56,7 @@ for pull requests targeting `main`, pushes to `main`, and manual dispatch. The t
 every shard on both platforms succeeds; both checks are required for merging into `main`. Each shard has a
 15-minute timeout: a timeout fails the check rather than skipping remaining tests. Queue time depends on available
 GitHub runners and is separate from a shard's execution time.
-Each CI shard precompiles the workflow and test modules in its checkout; Python can read these cached modules even
-when invoked with `-B`, which still prevents writing bytecode during the tests. The caches are local to the job.
+Each CI shard runs the same precompilation in its checkout; its caches are local to the job.
 The checkout includes history and tags used by installer tests. Local full tests remain required.
 
 ## Change map

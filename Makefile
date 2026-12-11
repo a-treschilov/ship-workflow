@@ -7,7 +7,7 @@ PACKAGE := $(CURDIR)
 JOBS ?= 4
 TEST_ARGS ?=
 
-.PHONY: install update sync check test test-fast uninstall
+.PHONY: install update sync check test test-fast precompile-tests uninstall
 
 install update:
 	@test -n "$(REF)" || (echo "usage: make $@ REF=vX.Y.Z [PROJECT=/path]" >&2; exit 2)
@@ -19,10 +19,13 @@ sync:
 check:
 	cd "$(PROJECT)" && python3 -I -B .agents/workflows/ship-fix/scripts/agent_models.py check
 
-test:
+precompile-tests:
+	python3 -I -m compileall -q workflows/ship-fix
+
+test: precompile-tests
 	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --jobs "$(JOBS)" $(TEST_ARGS)
 
-test-fast:
+test-fast: precompile-tests
 	python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --fast --jobs "$(JOBS)" $(TEST_ARGS)
 
 uninstall:

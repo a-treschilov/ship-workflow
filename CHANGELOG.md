@@ -16,8 +16,8 @@
 ### Improvements
 
 - Distribute the complete CI test suite across isolated shards on both supported platforms, allocating more
-  shards to larger discovery buckets and precompiling modules while retaining shared fixtures and requiring
-  every shard to pass.
+  shards to larger discovery buckets while retaining shared fixtures and requiring every shard to pass. Local
+  and CI test commands precompile modules to speed up repeated loading.
 - Permit bounded, separately recorded preflight rechecks after an environment correction, preserving the
   exhausted technical retry history and requiring a new passing check.
 - Allow matrix refresh to record an approved but unimplemented addition as unverified for independent assessment,

@@ -467,8 +467,8 @@ make test
 ```
 
 GitHub Actions runs the full suite in shards on Ubuntu and macOS for pull requests to `main` and updates to `main`;
-both aggregate checks require all shards to pass. CI precompiles Python modules in each job to speed up repeated
-module loading.
+both aggregate checks require all shards to pass. The test commands precompile Python modules to speed up repeated
+module loading, including in each CI job.
 The full suite runs in four processes by default. Use `make test JOBS=1` for sequential diagnosis.
 Tests use `SHIP_TEST_TMPDIR` for scratch state. The package targets Python 3.11+ and has no third-party
 runtime dependencies. See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) before changing a role, a helper, or a
