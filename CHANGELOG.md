@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Run declared empirical prerequisites during autonomous preflight and bind their evidence to the initialized
+  source and the current attempt before allowing edits.
 - Execute contract-declared legacy shell checks autonomously while preserving their exact command, exit status,
   log, source and input evidence.
 - Delete the source branch after merging a release pull request, and verify its removal.

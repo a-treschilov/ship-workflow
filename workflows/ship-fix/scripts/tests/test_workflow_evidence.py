@@ -240,8 +240,8 @@ class WorkflowEvidenceTests(LifecycleFixture, unittest.TestCase):
         result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT.with_name("ship_run_checks.py")),
             "gates", "--contract", self.contract, "--repo", "api", "--scope", self.scope,
             "--out-dir", str(output), "--phase-id", "mixed"], capture_output=True, text=True)
-        self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn("gate.legacy: unsupported", result.stdout)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("gate.legacy: passed", result.stdout)
         first = str(output / "gate.tests-record.json")
         request = self.save("incomplete-gates.json", {"status": "gates-passed",
             "source_manifest": self.capture("gate-source.json"), "scope_path": self.scope,

@@ -3,6 +3,13 @@
 from pathlib import Path
 
 
+def declared_checks(value, repo):
+    return [check for group in ("preflight_checks", "pre_review_checks", "required_gates")
+            for check in value.get(group, {}).get(repo, [])] + [
+                item for item in value.get("prerequisites", [])
+                if item.get("repo") == repo and item.get("autonomous_check") is True]
+
+
 def execution_references(artifacts, inputs, delivery, local_inputs=None):
     fields = {}
     if inputs is not None:
@@ -42,8 +49,7 @@ class EvidenceBindings:
         self.validate_local_input_binding(value, repo, record, historical=historical)
         checks = {
             check["id"]: check
-            for group in ("preflight_checks", "pre_review_checks", "required_gates")
-            for check in value.get(group, {}).get(repo, [])
+            for check in declared_checks(value, repo)
             if check.get("external_input_stores")
         }
         claimed = {claim["id"] for claim in record["claims"]}.intersection(checks)
@@ -117,8 +123,7 @@ class EvidenceBindings:
                 self.inputs.check_inputs_unchanged([registry], value)
 
     def validate_local_input_binding(self, value, repo, record, *, historical=False):
-        checks = {check["id"]: check for group in ("preflight_checks", "pre_review_checks", "required_gates")
-                  for check in value.get(group, {}).get(repo, [])
+        checks = {check["id"]: check for check in declared_checks(value, repo)
                   if any(path not in check.get("external_input_stores", {}) for path in check.get("input_paths", []))}
         claimed = {claim["id"] for claim in record["claims"]}.intersection(checks)
         binding = record.get("local_input_binding")

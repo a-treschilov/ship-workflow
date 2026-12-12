@@ -273,7 +273,7 @@ Before run creation, rejected proposal validation is recorded and fed back for a
 The original input is rechecked on every bootstrap iteration and technical retry usage is carried across
 revisions. The ordinary post-publication validation and independent acceptance remain required.
 Automatic bootstrap also rejects check declarations that its executor cannot run before creating a run; the
-planner may suggest an equivalent empirical argv check, but cannot silently waive an obligation.
+planner may suggest an equivalent empirical `argv` or legacy `command` check, but cannot silently waive an obligation.
 It also rejects multi-repository proposals unless they declare independently executable repositories or a
 supported handoff. An independence declaration requires disjoint roots, no cross-repository criteria or
 contracts and no shared external stores;
@@ -599,6 +599,8 @@ Helpers are intentionally narrow:
 - `ship_run_checks.py` executes declared `argv` checks directly and legacy `command` checks through the shell,
   recording the real result and exact command identity. It must not convert a
   failure into a pass.
+  Autonomous empirical prerequisites participate in preflight and use the same evidence and input bindings;
+  the preflight report binds them to that attempt and the initial source.
   Undecodable command-output bytes are replaced before log sanitization so they do not prevent exit-code recording.
 
 When adding a command, keep output machine-readable, use write-once output paths, reject paths outside the run

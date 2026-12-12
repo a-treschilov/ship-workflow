@@ -149,8 +149,8 @@ retain their original run-relative deadline.
 If pre-creation contract validation rejects a proposal, the bootstrap records the reason and requests up to
 three revised proposals while retaining the original input and a shared technical-retry budget. No run is
 created until validation passes. A change to the original input during bootstrap stops preparation.
-For `auto-step` and `auto`, the current executor requires empirical argv checks in preflight, pre-review and
-gates. Unsupported check declarations are returned for revision before run creation; the planner may replace
+For `auto-step` and `auto`, the current executor requires empirical `argv` or legacy `command` checks in
+preflight, pre-review and gates. Unsupported check declarations are returned for revision before run creation; the planner may replace
 one only with an equivalent justified check, and must report a blocker when that cannot be established.
 Direct `prepare` and `launch` retain their existing contract compatibility.
 An autonomous contract may set `independent_repos: true` only when the approved input establishes that
@@ -510,6 +510,13 @@ assessment and all source bindings. Omit `assessment_repo` for legacy behavior. 
 sealed contract to add it. Checks that depend on a later operation (such as consumer sync) belong to a
 separate criterion assessed after that operation, not to an earlier repo's acceptance.
 Prerequisites have id, repo, kind, verification and evidence_paths, verified independently before edits.
+An autonomous empirical prerequisite may instead declare `autonomous_check: true` and exactly one `argv` or
+legacy `command`, together with any declared `input_paths` and `external_input_stores`. The controller runs it
+as part of preflight against the initialized source, records its real result and supplies its evidence in the
+preflight report's `prerequisite_evidence_paths` map. A failed, unavailable, interrupted or stale observation
+cannot advance the repository to `ready`. The transition validates and seals the preflight task, process output,
+phase boundaries and its result or recovered process observations; each prerequisite must bind that attempt's
+record. Historical prerequisites continue to use their recorded evidence paths.
 Excluded required repos remain gaps: do not silently remove them from criteria to satisfy repo validation.
 
 For ship, add `plan_path`, `approved_snapshot` (immutable full approved plan copy), `plan_sha256`,

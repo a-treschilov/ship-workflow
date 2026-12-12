@@ -8,6 +8,9 @@ selected mandatory requirement, non-goal, prerequisite and cross-repository obli
 never invent permission, evidence, successful checks or a narrower goal. Identify stable work-item IDs and
 the paths that must be captured before edits, including relevant documentation. Declare available checks as
 explicit argv arrays when possible; include the actual scenario, environment and data scope for criteria.
+For a prerequisite with a justified executable check, declare `autonomous_check: true`, its repository,
+empirical kind, verification, exact `argv` or legacy `command`, and any input paths. Do not claim its
+evidence exists: the controller must execute it against the initialized source before implementation.
 Keep caller-owned lifecycle identity, authorization, budgets, repository paths, review rubrics and read policy
 out of the proposed contract. Honor every read exclusion and do not write files, edit code, run tests, use
 external services or dispatch other agents. If required information cannot be established, return a JSON object

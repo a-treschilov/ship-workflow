@@ -130,6 +130,20 @@ class CheckTests(unittest.TestCase):
                              "required_gates", {"missing"}, False)
         self.assertFalse((self.run_dir / "activity-started.json").exists())
 
+    def test_invalid_autonomous_prerequisite_is_not_executed(self):
+        marker = self.root / "must-not-run"
+        self.contract["prerequisites"] = [{"id": "prereq.invalid", "repo": "api", "kind": "empirical",
+            "verification": "fixture", "autonomous_check": True,
+            "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]}]
+        self.persist()
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "checks",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(self.run_dir / "invalid-prerequisite"), "--group", "preflight_checks"],
+            capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("requires an empirical check and autonomy", result.stderr)
+        self.assertFalse(marker.exists())
+
     def test_historical_static_argv_still_needs_static_assertion(self):
         self.contract["required_gates"]["api"][0]["kind"] = "static"
         self.persist()

@@ -92,6 +92,35 @@ def validate_contract_checks(
 ):
     """Validate declared checks, prerequisites and review passes for the included repos."""
     require = state.require
+
+    def validate_check(entry):
+        require(entry.get("kind") in {"static", "empirical"}, "Invalid check kind")
+        state.text(entry.get("verification"), "check verification")
+        inputs = entry.get("input_paths", [])
+        require(isinstance(inputs, list), "Invalid check input_paths")
+        for input_path in inputs:
+            require(isinstance(input_path, str) and Path(input_path).is_absolute(),
+                    "Check input path must be absolute")
+        require(len(inputs) == len(set(inputs)), "Duplicate check input_paths")
+        external = entry.get("external_input_stores", {})
+        require(isinstance(external, dict) and set(external) <= set(inputs), "Invalid external_input_stores")
+        if external:
+            require(entry["kind"] == "empirical" and ("argv" in entry or "command" in entry),
+                    "STORE check inputs require an empirical executable check")
+        for input_path, name in external.items():
+            store_file(value, input_path, name)
+        if value.get("external_stores"):
+            for input_path in set(inputs) - external.keys():
+                guard_path(input_path, value)
+                require_local_mode(input_path, value)
+        if entry["kind"] == "empirical":
+            require(("command" in entry) != ("argv" in entry), "Check needs exactly one of command or argv")
+            if "argv" in entry:
+                argv = entry["argv"]
+                require(isinstance(argv, list) and argv and all(isinstance(a, str) and a for a in argv),
+                        "Check argv must be a non-empty list of non-empty strings")
+            require(not re.search(r"<[^>]+>", check_command(entry)), "Unresolved command placeholder")
+
     for group in ("required_gates", "pre_review_checks", "preflight_checks"):
         require(set(value.get(group, {})) == set(repos), f"Missing repo in {group}")
         for repo in repos:
@@ -99,44 +128,7 @@ def validate_contract_checks(
             unique_ids(entries, group)
             require(entries, f"Empty {group} for {repo}; declare justified inspection when no runner exists")
             for entry in entries:
-                require(entry.get("kind") in {"static", "empirical"}, "Invalid check kind")
-                state.text(entry.get("verification"), "check verification")
-                inputs = entry.get("input_paths", [])
-                require(isinstance(inputs, list), "Invalid check input_paths")
-                for input_path in inputs:
-                    require(
-                        isinstance(input_path, str) and Path(input_path).is_absolute(),
-                        "Check input path must be absolute",
-                    )
-                require(len(inputs) == len(set(inputs)), "Duplicate check input_paths")
-                external = entry.get("external_input_stores", {})
-                require(
-                    isinstance(external, dict) and set(external) <= set(inputs),
-                    "Invalid external_input_stores",
-                )
-                if external:
-                    require(
-                        entry["kind"] == "empirical" and ("argv" in entry or "command" in entry),
-                        "STORE check inputs require an empirical executable check",
-                    )
-                for input_path, name in external.items():
-                    store_file(value, input_path, name)
-                if value.get("external_stores"):
-                    for input_path in set(inputs) - external.keys():
-                        guard_path(input_path, value)
-                        require_local_mode(input_path, value)
-                if entry["kind"] == "empirical":
-                    require(
-                        ("command" in entry) != ("argv" in entry),
-                        "Check needs exactly one of command or argv",
-                    )
-                    if "argv" in entry:
-                        argv = entry["argv"]
-                        require(
-                            isinstance(argv, list) and argv and all(isinstance(a, str) and a for a in argv),
-                            "Check argv must be a non-empty list of non-empty strings",
-                        )
-                    require(not re.search(r"<[^>]+>", check_command(entry)), "Unresolved command placeholder")
+                validate_check(entry)
     for repo in repos:
         all_checks = [
             x for g in ("required_gates", "pre_review_checks", "preflight_checks") for x in value[g][repo]
@@ -148,7 +140,17 @@ def validate_contract_checks(
         require(entry.get("kind") in {"static", "empirical"}, "Invalid prerequisite kind")
         require(entry.get("repo") in repos, "Prerequisite needs an included repo")
         state.text(entry.get("verification"), "prerequisite verification")
-        require(entry.get("evidence_paths"), "Prerequisite requires proof")
+        if entry.get("autonomous_check") is True:
+            require(value.get("autonomy") is not None and entry["kind"] == "empirical",
+                    "Autonomous prerequisite requires an empirical check and autonomy")
+            require("evidence_paths" not in entry or entry["evidence_paths"] == [],
+                    "Autonomous prerequisite cannot predeclare evidence")
+            require(entry["id"] not in ids and all(entry["id"] != check["id"]
+                    for group in ("required_gates", "pre_review_checks", "preflight_checks")
+                    for check in value[group][entry["repo"]]), "Autonomous prerequisite ID overlaps")
+            validate_check(entry)
+        else:
+            require(entry.get("evidence_paths"), "Prerequisite requires proof")
     require(isinstance(value.get("cross_repo_contracts", []), list), "Invalid cross-repo contracts")
     for item in value.get("cross_repo_contracts", []):
         require(item.get("criterion_id") in ids, "Cross-repo contract must reference a criterion")

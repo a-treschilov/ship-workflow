@@ -80,18 +80,27 @@ def write_text_once(state, path, text):
     state.write_text_exclusive(path, text)
 
 
+def group_checks(contract, repo, group):
+    checks = list(contract[group][repo])
+    if group == "preflight_checks":
+        checks.extend(item for item in contract.get("prerequisites", [])
+                      if item.get("repo") == repo and item.get("autonomous_check") is True)
+    return checks
+
+
 def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail, *,
               deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None):
     repo_path = contract["repo_paths"][repo]
     workflow = workflow_module()
-    if contract.get("external_stores") or workflow.staged_deliverables(contract, repo) or deliverable_manifest:
+    if (contract.get("external_stores") or workflow.staged_deliverables(contract, repo) or deliverable_manifest
+            or any(item.get("autonomous_check") is True for item in contract.get("prerequisites", []))):
         contract = workflow.contract(contract_path)
     item = workflow.selected_slice(contract, repo, slice_id, schedule)
     read_excludes = workflow.repo_read_excludes(contract, repo)
     policies = workflow.read_policy(contract)
     workflow.state.guard_excluded_paths(Path(out_dir).absolute(), policies)
     source_scope = workflow.scope_input(Path(scope).absolute(), contract)
-    checks = [c for c in contract[group][repo] if ("argv" in c or (c.get("kind") == "empirical" and "command" in c))
+    checks = [c for c in group_checks(contract, repo, group) if ("argv" in c or (c.get("kind") == "empirical" and "command" in c))
               and (c["id"] in wanted or (not wanted and progress is None))]
     if wanted and {c["id"] for c in checks} != wanted:
         raise SystemExit("Unknown or non-executable check id requested")
@@ -207,7 +216,7 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
 
 def summarize_checks(contract, repo, group, wanted):
     """Prepare status entries without claiming execution or evidence success."""
-    checks = contract[group][repo]
+    checks = group_checks(contract, repo, group)
     identifiers = {item["id"] for item in checks}
     if not wanted <= identifiers:
         raise SystemExit("Unknown check id requested")

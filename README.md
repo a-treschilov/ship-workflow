@@ -27,6 +27,8 @@ handoffs are not automated. Preparation rejects unsupported repository coupling 
 checks; other unsupported stages may stop a run later without certifying completion.
 Declared empirical checks may use an argument array or a legacy shell command; the controller records the
 declared command, actual result, logs and source and input bindings.
+An explicitly declared executable prerequisite runs during preflight, before implementation, and its evidence
+is bound to the initialized source and that preflight attempt.
 Existing runs retain their original history and recovery instructions, and explicit `--from-review` uses the
 historical workflow. See the [protocol](workflows/ship-fix/PROTOCOL.md) for supported operations and recovery.
 

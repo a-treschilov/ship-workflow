@@ -1860,6 +1860,7 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual(0, installed.returncode, installed.stderr)
         self.assertFalse((self.project / ".agents/workflows/ship-fix").is_symlink())
         self.legacy_shell_gate = True
+        self.autonomous_prerequisite = True
         self.test_auto_completes_verified_fix_after_revising_invalid_proposal()
 
     def test_auto_completes_verified_fix_after_revising_invalid_proposal(self, adopt=False, reconcile=False):
@@ -1884,6 +1885,10 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
             gate = proposal["contract"]["required_gates"]["api"][0]
             del gate["argv"]
             gate["command"] = "printf 'shell gate\\n' | cat"
+        if getattr(self, "autonomous_prerequisite", False):
+            proposal["contract"]["prerequisites"] = [{"id": "prereq.ready", "repo": "api",
+                "kind": "empirical", "verification": "required environment is available",
+                "autonomous_check": True, "argv": [sys.executable, "-c", "print('ready')"]}]
         proposal["contract"]["deliverables"] = {"api": [{"id": "result", "path": str(self.source.resolve()),
             "criterion_ids": ["fix.ac-1"], "required_at": {"scope": "repo"}}]}
         invalid = json.loads(json.dumps(proposal))
@@ -2029,6 +2034,11 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
                     cwd=self.project, capture_output=True, text=True, timeout=60)
                 self.assertEqual(0, observed.returncode, observed.stderr)
                 self.assertEqual("completed", json.loads(observed.stdout)["status"])
+        if getattr(self, "autonomous_prerequisite", False):
+            ready = workflow.history(run / "api")[1][2]
+            report = json.loads(Path(ready["preflight_path"]).read_text())
+            proof = json.loads(Path(report["prerequisite_evidence_paths"]["prereq.ready"]).read_text())
+            self.assertEqual(("passed", 0), (proof["status"], proof["exit_code"]))
         validations = list((self.project / "plans/.proposal-operations").glob("*/contract-validation.json"))
         self.assertEqual(1, len(validations))
         again = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=60)

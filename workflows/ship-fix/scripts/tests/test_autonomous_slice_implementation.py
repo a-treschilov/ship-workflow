@@ -435,6 +435,9 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
     def test_slice_check_does_not_retry_mixed_failed_and_unsupported(self):
         extra = dict(self.c["pre_review_checks"]["api"][0])
         extra["id"] = "early.unsupported"
+        extra["kind"] = "static"
+        extra.pop("command", None)
+        extra.pop("argv", None)
         self.c["pre_review_checks"]["api"].append(extra)
         args, _ = self.prepare_run(check_code="raise SystemExit(4)", technical_retries=1)
         self.assertEqual("implemented", self.run_step(auto, args)["status"])

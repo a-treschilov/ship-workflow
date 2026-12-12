@@ -1854,7 +1854,7 @@ def slice_pre_review_retry_proof(contract_path, value, repo, slice_id, previous_
     return paths
 
 
-def preflight(value, repo, path, initial):
+def preflight(value, repo, path, initial, *, verify_autonomous_operation=True):
     result = guarded_load(absolute_file(path, value), value)
     bound(value, repo, result)
     require(result.get("status") in {"passed", "blocked"}, "Invalid preflight status")
@@ -1927,11 +1927,26 @@ def preflight(value, repo, path, initial):
                 sealed += module.validate(value["_contract_path"], value, repo, state_path, state_hash, number,
                                           workflow=facade, journal=journal)
             sealed.append(str(state_path))
+        autonomous_prerequisites = [item for item in value.get("prerequisites", [])
+                                    if item["repo"] == repo and item.get("autonomous_check") is True]
+        supplied = result.get("prerequisite_evidence_paths", {}) if autonomous_prerequisites else {}
+        if autonomous_prerequisites:
+            require(isinstance(supplied, dict) and set(supplied) == {item["id"] for item in autonomous_prerequisites},
+                    "Autonomous prerequisite evidence does not match the contract")
         for item in value.get("prerequisites", []):
             if item["repo"] == repo:
-                require(item["evidence_paths"], "Missing prerequisite evidence")
-                sealed += proof(value, repo, item["evidence_paths"][-1], initial,
+                if item.get("autonomous_check") is True:
+                    evidence_path = supplied[item["id"]]
+                    expected = check_paths.artifact(Path(path).parent, item["id"], "-record.json")
+                    require(evidence_path == str(expected),
+                            "Autonomous prerequisite must bind this preflight attempt")
+                else:
+                    require(item["evidence_paths"], "Missing prerequisite evidence")
+                    evidence_path = item["evidence_paths"][-1]
+                sealed += proof(value, repo, evidence_path, initial,
                                 item["id"], "orchestrator")
+        if autonomous_prerequisites and verify_autonomous_operation:
+            sealed += _load_internal("autonomous_gates").validate_prerequisite_operation(value, repo, path, result)
     else:
         state.text(result.get("reason"), "preflight blocker")
     return result, sealed
