@@ -384,6 +384,6 @@ def completion_status(contract, value):
         scoped = archive_review.scope_status(contract, value, workflow.guarded_sha(path, value))
         if scoped is not None:
             return scoped
-        return {"status": "blocked", "stage": "archive", "reason": "Autonomous plan archival is not implemented",
+        return {"status": "blocked", "stage": "archive", "reason": "Whole-plan coverage review and archival are pending",
                 "certificate_path": str(path)}
     return {"status": "completed", "certificate_path": str(path)}

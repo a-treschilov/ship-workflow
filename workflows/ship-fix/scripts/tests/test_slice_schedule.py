@@ -602,7 +602,33 @@ class SliceScheduleTests(SliceLifecycleFixture, unittest.TestCase):
             source_fingerprint=previous["source_fingerprint"]))
         result = self.move_slice("a", "reviewed-with-findings", touched, review_deferral_path=decision)
         self.assertEqual(["api-1"], result["deferred_finding_ids"])
-        self.move_slice("a", "accepted", touched)
+        import test_autonomous_slice
+        selected = test_autonomous_slice.slices.next_action(self.contract, self.c, "api", workflow=workflow)
+        self.assertEqual("accept", selected["action"])
+        decision_path = Path(decision)
+        original_decision = decision_path.read_bytes()
+        decision_path.write_bytes(original_decision + b" ")
+        try:
+            with self.assertRaises(ValueError):
+                test_autonomous_slice.slices.next_action(self.contract, self.c, "api", workflow=workflow)
+        finally:
+            decision_path.write_bytes(original_decision)
+        from unittest.mock import patch
+        accept = test_autonomous_slice.slices.__file__.replace("autonomous_slice.py", "autonomous_slice_accept.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("test_accept_decision", accept)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        def transition(project, command, *args):
+            options = dict(zip(args[::2], args[1::2]))
+            return workflow.slice_transition(str(options["--contract"]), options["--repo"], options["--slice"],
+                                             options["--schedule"], str(options["--file"]), str(options["--out"]))
+        with patch.object(module.repository_review, "helper", side_effect=transition):
+            self.assertEqual("accepted", module.advance(self.root, self.contract, "api", "a")["status"])
+        self.accept("b", "b.txt")
+        self.assertEqual("slice-gate", test_autonomous_slice.slices.next_action(
+            self.contract, self.c, "api", workflow=workflow)["action"])
+        self.gate()
         self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
 
     def test_repair_goes_to_the_slice_author_and_review_budget_is_per_slice(self):

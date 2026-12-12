@@ -377,7 +377,7 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
                                 "certificate_path": str(contract.parent / "completion.json")}
                 return {"status": "blocked", "stage": "archive", "phase_id": identifier,
                         "reason": ("Whole-plan requirements remain pending" if result["status"] == "pending"
-                                   else "Archive prepared; publication and index updates are not implemented"),
+                                   else "Archive prepared; publication and index updates are pending"),
                         "pending_requirements": result["pending_requirements"],
                         "technical_retries_used": attempt, "technical_retries_limit": limit,
                         "assessment_path": str(output), "certificate_path": str(contract.parent / "completion.json"),

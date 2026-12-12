@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixes
+
+- Continue autonomous slice acceptance and integration after a validated user decision accepts or defers all findings.
+- Report pending plan coverage review and archive publication accurately after certification.
+- Run the explicitly selected test identifiers and fail on invalid identifiers in the test runner.
+
 ### Improvements
 
 - Delete the source branch after merging a release pull request, and verify its removal.

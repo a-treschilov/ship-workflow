@@ -1,4 +1,4 @@
-"""Accept a clean slice review through the ordinary evidence-validating transition.
+"""Accept a validated slice review through the ordinary evidence-validating transition.
 
 The caller holds the run scheduler lock, as for other scheduler transitions.
 """
@@ -30,8 +30,8 @@ def advance(project_root, contract_path, repo, slice_id):
     workflow.selected_slice(value, repo, slice_id, schedule)
     directory = contract.parent / repo / "slices" / slice_id
     events = workflow.history(directory, value)
-    if not events or events[-1][2].get("status") != "reviewed":
-        raise ValueError("Autonomous slice acceptance requires a current clean review")
+    if not events or events[-1][2].get("status") not in {"reviewed", "reviewed-with-findings"}:
+        raise ValueError("Autonomous slice acceptance requires a current validated review")
     workflow.audit_slice_history(str(contract), repo, slice_id, strict=True)
     previous_path, previous = events[-1][1:]
     state_hash = workflow.guarded_sha(previous_path, value)
@@ -45,7 +45,7 @@ def advance(project_root, contract_path, repo, slice_id):
     except FileExistsError:
         observed, _ = journal.read(request_path)
         if observed != request:
-            raise ValueError("Existing slice acceptance differs from the clean review")
+            raise ValueError("Existing slice acceptance differs from the reviewed slice")
     repository_review.helper(project, "slice-transition", "--contract", contract, "--repo", repo,
                              "--slice", slice_id, "--schedule", schedule, "--file", request_path, "--out", out)
     return {"status": "accepted", "state_path": str(out)}
