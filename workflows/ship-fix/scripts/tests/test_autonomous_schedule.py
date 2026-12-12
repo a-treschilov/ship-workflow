@@ -1849,6 +1849,19 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         os.mkfifo(self.repo / "runtime.fifo")
         self.test_auto_completes_verified_fix_after_revising_invalid_proposal()
 
+    def test_auto_completes_with_legacy_shell_gate(self):
+        source = HERE.parents[2]
+        shutil.rmtree(self.project / ".agents")
+        shutil.rmtree(self.project / ".codex")
+        (self.project / ".agents").mkdir()
+        installed = subprocess.run([str(source / "install/install.sh"), "HEAD", "--dev", "--host", "codex"],
+                                   cwd=self.project, env={**os.environ, "SHIP_SRC": str(source)},
+                                   capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, installed.returncode, installed.stderr)
+        self.assertFalse((self.project / ".agents/workflows/ship-fix").is_symlink())
+        self.legacy_shell_gate = True
+        self.test_auto_completes_verified_fix_after_revising_invalid_proposal()
+
     def test_auto_completes_verified_fix_after_revising_invalid_proposal(self, adopt=False, reconcile=False):
         original = "Fix the original observable behavior"
         run = self.project / "plans/.fix-runs/from-automatic-input"
@@ -1867,6 +1880,10 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
                                "non_goals": "no unrelated changes", "mode": "improvement", "criterion_ids": ["fix.ac-1"]}},
             "scopes": {"api": {"scope": ["source.txt"], "source_scope": ["source.txt"], "excludes": []}}}
         proposal["contract"]["required_gates"]["api"][0]["input_paths"] = [str(shared_input)]
+        if getattr(self, "legacy_shell_gate", False):
+            gate = proposal["contract"]["required_gates"]["api"][0]
+            del gate["argv"]
+            gate["command"] = "printf 'shell gate\\n' | cat"
         proposal["contract"]["deliverables"] = {"api": [{"id": "result", "path": str(self.source.resolve()),
             "criterion_ids": ["fix.ac-1"], "required_at": {"scope": "repo"}}]}
         invalid = json.loads(json.dumps(proposal))
@@ -2001,6 +2018,17 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
             self.assertEqual(expected, failures)
         self.assertEqual("verified", workflow.history(run / "api")[-1][2]["status"])
         self.assertEqual("valid", workflow.validate_history(contract, "api")["status"])
+        if getattr(self, "legacy_shell_gate", False):
+            self.assertTrue((run / "completion.json").is_file())
+            evidence = list((run / "gates/api").glob("*/gate.tests-record.json"))
+            self.assertEqual(1, len(evidence))
+            self.assertEqual("printf 'shell gate\\n' | cat", json.loads(evidence[0].read_text())["command"])
+            for _ in range(2):
+                observed = subprocess.run([sys.executable, "-I", "-B",
+                    ".agents/workflows/ship-fix/scripts/ship_run.py", "status", "--contract", contract],
+                    cwd=self.project, capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, observed.returncode, observed.stderr)
+                self.assertEqual("completed", json.loads(observed.stdout)["status"])
         validations = list((self.project / "plans/.proposal-operations").glob("*/contract-validation.json"))
         self.assertEqual(1, len(validations))
         again = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=60)

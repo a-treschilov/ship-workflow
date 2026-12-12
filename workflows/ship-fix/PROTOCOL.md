@@ -851,7 +851,7 @@ To bind these observations to the run, declare them as `argv` checks in the cont
 mount, effective DSN/database, and idle probes that exit non-zero when the scratch is busy) and run them with
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py --contract C --repo R --scope SCOPE --out-dir NEW_DIR --group preflight_checks`
 immediately before the DB-backed gates (also usable with `--group required_gates` / `pre_review_checks`). It runs each declared argv
-unchanged, saves the log and real exit code, captures before/after manifests and records orchestrator evidence through
+unchanged or a legacy `command` as described below, saves the log and real exit code, captures before/after manifests and records orchestrator evidence through
 `record-evidence`, keeping failed results with a `reason`. Output directories are write-once; use a new one per run.
 Ordinary check IDs retain their existing artifact names. IDs unsuitable for file names use deterministic hashed
 subdirectories; evidence and check results retain the original declared ID.
@@ -859,9 +859,10 @@ Undecodable command-output bytes are replaced in the sanitized log; the actual e
 
 Both `gates` and `checks --group required_gates` report every required ID, its selection and status. For
 `gates`, phase-end includes `gate_results` for every required ID, with selection, status and actual exit code.
-The phase passes only when all required checks passed in that invocation. An unsupported `command` check requires
-an independent execution and evidence via `record-evidence`; a static check requires independent inspection and
-evidence. The runner does not execute shell strings. A successful `--ids` subset exits zero for the selected checks
+The phase passes only when all required checks passed in that invocation. An empirical check declared with the
+legacy `command` field runs its exact contract string through the system shell, with the same source, input,
+log and exit-code bindings as an `argv` check. Do not synthesize a shell command from an `argv` check. A static
+check requires independent inspection and evidence. A successful `--ids` subset exits zero for the selected checks
 and records the incomplete phase as blocked. Failed checks make the phase failed; unsupported or unselected checks
 make an otherwise incomplete phase blocked. Evidence for every required ID remains necessary for certification.
 The batch summary labels selected-check results when `--ids` is used and reports each repo's phase status.
@@ -1537,7 +1538,7 @@ Implementer `run` accepts `--deliverable-manifest` for evidence about the select
 check must be runnable on each slice and at the repo boundary. Put a check that consumes a later deliverable
 in `required_gates`.
 
-For an empirical `argv` check, list all inputs in `input_paths` and map each STORE input's absolute path to its
+For an empirical `argv` or legacy `command` check, list all inputs in `input_paths` and map each STORE input's absolute path to its
 STORE name in `external_input_stores`, for example
 `"input_paths":["/data/workflow-results/result.bin"],"external_input_stores":{"/data/workflow-results/result.bin":"results"}`.
 Runners save small input snapshots as before. For STORE inputs, they save distinct run-local before and after

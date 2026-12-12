@@ -116,8 +116,8 @@ def validate_contract_checks(
                 )
                 if external:
                     require(
-                        entry["kind"] == "empirical" and "argv" in entry,
-                        "STORE check inputs require an empirical argv check",
+                        entry["kind"] == "empirical" and ("argv" in entry or "command" in entry),
+                        "STORE check inputs require an empirical executable check",
                     )
                 for input_path, name in external.items():
                     store_file(value, input_path, name)

@@ -9,11 +9,11 @@ Usage:
 
 `gates` runs the required_gates group and wraps it with phase-start/phase-end telemetry.
 
-For each check that has an `argv` in the contract group this script:
+For each check with a declared `argv`, or empirical check with a legacy `command`, this script:
   1. captures the source manifest before (helper `capture`, same scope the transition will use),
-  2. runs the argv exactly as declared (no shell re-expansion), saving stdout/stderr and the real exit code,
+  2. runs the argv directly or the exact legacy command through the shell, saving output and the real exit code,
   3. captures the manifest after,
-  4. writes the evidence input (producer=orchestrator, claim = check id, command = shlex.join(argv)),
+  4. writes the evidence input (producer=orchestrator, claim = check id, exact command identity),
   5. calls the helper `record-evidence`, preserving failed results as `status: failed` with a `reason`.
 
 It never decides success semantics: the exit code of the declared command is the result. Probes that guard shared
@@ -91,10 +91,10 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
     policies = workflow.read_policy(contract)
     workflow.state.guard_excluded_paths(Path(out_dir).absolute(), policies)
     source_scope = workflow.scope_input(Path(scope).absolute(), contract)
-    checks = [c for c in contract[group][repo] if "argv" in c
+    checks = [c for c in contract[group][repo] if ("argv" in c or (c.get("kind") == "empirical" and "command" in c))
               and (c["id"] in wanted or (not wanted and progress is None))]
     if wanted and {c["id"] for c in checks} != wanted:
-        raise SystemExit("Unknown or non-argv check id requested")
+        raise SystemExit("Unknown or non-executable check id requested")
     out_dir = workflow.guarded_resolve(Path(out_dir).absolute(), contract)
     output_run = workflow.state.output_run_root(out_dir, policies)
     contract_run = workflow.guarded_resolve(contract_path, contract).parent
@@ -131,7 +131,9 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
         inputs_dir = Path(str(prefix) + "-inputs")
         inputs, observed = workflow.before_check_inputs(contract, repo, check, inputs_dir,
                                                         pinned_out_dir=inputs_dir)
-        done = run(check["argv"], cwd=repo_path)
+        command = workflow.check_command(check)
+        done = (run(check["argv"], cwd=repo_path) if "argv" in check
+                else run(command, cwd=repo_path, shell=True))
         if summary is not None:
             summary[cid].update(status="unverified", exit_code=done.returncode,
                                 reason="execution completed; evidence recording did not complete")
@@ -155,12 +157,12 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
             registry = inputs_dir / "manifest.json"
             local_reference = {"path": str(registry), "sha256": workflow.guarded_sha(registry, contract)}
         references = workflow.execution_references(artifacts, bindings, delivery, local_reference)
-        workflow.state.write_once(execution, {"producer": "orchestrator", "command": shlex.join(check["argv"]),
+        workflow.state.write_once(execution, {"producer": "orchestrator", "command": command,
                                                 "exit_code": done.returncode, "log": str(log),
                                                 **({"check_id": cid, **references} if references else {})}, pinned=True)
         body = {
             "kind": check["kind"], "status": status, "producer": "orchestrator",
-            "command": shlex.join(check["argv"]), "exit_code": done.returncode,
+            "command": command, "exit_code": done.returncode,
             "environment": check.get("environment") or f"Declared command run from {repo_path}.",
             "data_scope": check.get("data_scope") or DEFAULT_SCOPE,
             "claims": [{"id": cid, "assertion": f"{check.get('verification', cid)} Actual exit {done.returncode}."}],
@@ -213,7 +215,7 @@ def summarize_checks(contract, repo, group, wanted):
     for check in checks:
         selected = not wanted or check["id"] in wanted
         entry = {"selected": selected, "status": "not-selected", "exit_code": None}
-        if selected and "argv" in check:
+        if selected and ("argv" in check or (check.get("kind") == "empirical" and "command" in check)):
             entry.update(status="not-run", reason="execution did not complete")
         elif selected:
             action = ("Run the declared command independently and record evidence with record-evidence"

@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Execute contract-declared legacy shell checks autonomously while preserving their exact command, exit status,
+  log, source and input evidence.
 - Delete the source branch after merging a release pull request, and verify its removal.
 
 ## v2.0.0 - 2026-12-11

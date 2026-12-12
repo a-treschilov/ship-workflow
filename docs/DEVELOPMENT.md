@@ -596,7 +596,8 @@ Helpers are intentionally narrow:
 - `ship_state.py` validates state and artifacts. It may capture source and hashes; it must not execute project
   checks or launch agents.
 - `ship_artifacts.py` performs implementer-side file mechanics. It must not decide semantic success.
-- `ship_run_checks.py` executes declared `argv` checks and records the real result. It must not convert a
+- `ship_run_checks.py` executes declared `argv` checks directly and legacy `command` checks through the shell,
+  recording the real result and exact command identity. It must not convert a
   failure into a pass.
   Undecodable command-output bytes are replaced before log sanitization so they do not prevent exit-code recording.
 

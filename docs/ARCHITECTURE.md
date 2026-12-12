@@ -63,7 +63,7 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 `begin-edit` prepares first-touch records. `scope-check` compares prepared paths with their baselines and
 records confirmed changes in the cumulative touched scope. Its adjacent journal permits retry after an
 interrupted update and retains confirmed paths after later restoration.
-| `ship_run_checks.py` | Orchestrator-side execution of declared `argv` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
+| `ship_run_checks.py` | Orchestrator-side execution of declared `argv` and legacy shell `command` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
 | `lib/check_paths.py` | Map check IDs to deterministic runner artifact paths, isolating IDs unsuitable as file names | Change the ID bound to check evidence |
 | `lib/operation_journal.py` | Record an external operation's intent and actual process result, and detect incomplete or modified output | Infer the result of an interrupted operation or certify its meaning |
 | `lib/agent_result.py` | Extract identified final results from Codex JSONL and Claude Code JSON output | Infer a final result from incomplete output |

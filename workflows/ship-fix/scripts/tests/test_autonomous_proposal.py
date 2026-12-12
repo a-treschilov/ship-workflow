@@ -448,6 +448,9 @@ class AutonomousProposalTests(unittest.TestCase):
             for check in corrected["contract"][group]["app"]:
                 check["kind"] = "empirical"
                 check["argv"] = [sys.executable, "-I", "-B", "-c", "print('checked')"]
+        check = corrected["contract"]["preflight_checks"]["app"][0]
+        del check["argv"]
+        check["command"] = "printf checked | cat"
         source.write_text(json.dumps(corrected))
         self.assertEqual("prepared", prepare.prepare(*args, plan_path=str(self.plan_path),
                                                      require_automatable_checks=True)["status"])
