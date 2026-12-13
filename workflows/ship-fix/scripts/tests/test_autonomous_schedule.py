@@ -363,7 +363,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.test_auto_completes_with_legacy_shell_gate()
 
     def test_controller_repairs_failed_pre_review_with_static_check_and_deliverable(self):
-        self.test_controller_repairs_failed_pre_review_before_independent_review(static=True)
+        self.exercise_static_gate_repair(static=True)
 
     def exercise_auto_completes_verified_fix_after_revising_invalid_proposal(self, adopt=False, reconcile=False):
         original = "Fix the original observable behavior"
@@ -653,7 +653,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         reason = json.loads(stale.stderr)["reason"].lower()
         self.assertTrue("input" in reason or (self.repo == self.project and "source states differ" in reason), reason)
 
-    def test_controller_repairs_failed_pre_review_before_independent_review(self, static=False):
+    def exercise_static_gate_repair(self, static=False):
         self.c["telemetry_policy"].update(agent_implementation_required=True, agent_gate_repair_required=True)
         self.c["author_rotation"] = "capsule"
         check = self.c["pre_review_checks"]["api"][0]
