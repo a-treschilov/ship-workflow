@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from codex_telemetry_fixtures import CodexUsageFixture
+
 HERE = Path(__file__).resolve()
 INSTALLED = HERE.parents[4].name == ".agents"
 WORKSPACE = HERE.parents[5] if INSTALLED else HERE.parents[4]
@@ -20,7 +22,7 @@ telemetry = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(telemetry)
 
 
-class CodexTelemetryTests(unittest.TestCase):
+class CodexTelemetryTests(CodexUsageFixture, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["SHIP_TEST_TMPDIR"], prefix="codex-telemetry-")
         self.addCleanup(self.temp.cleanup)
@@ -52,13 +54,6 @@ class CodexTelemetryTests(unittest.TestCase):
         self.save(self.run / f"telemetry/{identifier}-end.json", {
             **data, "event": "phase-end", "at": end, "status": "passed",
             "start_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-
-    def usage(self, input_tokens=20, cached=5, write=0, output=3, total=None):
-        if total is None:
-            total = input_tokens + output
-        return {"input_tokens": input_tokens, "cached_input_tokens": cached,
-                "cache_write_input_tokens": write, "output_tokens": output, "total_tokens": total}
-
     def rollout(self, thread_id, *, cwd=None, session_id=None, agent_path=None, parent=None,
                 events=(), model="model-a", turn_contexts=None, ts0="2026-10-12T00:00:00Z",
                 history_mode=None, forked_from_id=None):
@@ -500,43 +495,6 @@ class CodexTelemetryTests(unittest.TestCase):
         self.assertEqual(30, phase["usage"]["cache_read_input_tokens"])
         self.assertEqual(2, phase["requests"])
         self.assertEqual(320, phase["ocx"]["baseline"])
-
-    def test_codex_baseline_fallback_when_parent_missing(self):
-        moment = telemetry.at("2026-10-12T00:00:00Z")
-        thread = {"parent_thread_id": "missing", "history_mode": "legacy", "forked_from_id": "missing",
-                  "start": moment,
-                  "token_events": [
-                      (moment, self.usage(100, 0, 0, 10, 110), {"total_tokens": 110}),
-                      (moment, self.usage(200, 0, 0, 10, 210), {"total_tokens": 320}),
-                      (telemetry.at("2026-10-12T00:00:20Z"), self.usage(50, 10, 0, 5, 55), {"total_tokens": 375})]}
-        baseline, reason = telemetry.codex_thread_baseline(thread, {})
-        self.assertEqual(320, baseline)
-        self.assertIsNone(reason)
-        stream = telemetry.codex_thread_stream(thread, baseline)
-        self.assertEqual(1, len(stream["real"]))
-        self.assertTrue(stream["crosscheck"]["equal"])
-
-    def test_codex_baseline_unknown_without_data(self):
-        moment = telemetry.at("2026-10-12T00:00:00Z")
-        thread = {"parent_thread_id": "missing", "history_mode": "legacy", "forked_from_id": "missing",
-                  "start": moment, "token_events": []}
-        baseline, reason = telemetry.codex_thread_baseline(thread, {})
-        self.assertIsNone(baseline)
-        self.assertIn("No parent rollout", reason)
-
-    def test_codex_reset_splits_segments(self):
-        thread = {"parent_thread_id": None, "history_mode": "paginated", "forked_from_id": None,
-                  "start": telemetry.at("2026-10-12T00:00:00Z"),
-                  "token_events": [
-                      (telemetry.at("2026-10-12T00:00:10Z"), self.usage(100, 0, 0, 10, 110), {"total_tokens": 110}),
-                      (telemetry.at("2026-10-12T00:00:20Z"), self.usage(140, 0, 0, 10, 150), {"total_tokens": 260}),
-                      (telemetry.at("2026-10-12T00:00:30Z"), self.usage(80, 0, 0, 5, 85), {"total_tokens": 85}),
-                      (telemetry.at("2026-10-12T00:00:40Z"), self.usage(115, 0, 0, 5, 120), {"total_tokens": 205})]}
-        stream = telemetry.codex_thread_stream(thread, 0)
-        self.assertTrue(stream["crosscheck"]["equal"])
-        self.assertEqual(4, len(stream["real"]))
-        self.assertEqual(465, stream["crosscheck"]["per_request_total"])
-        self.assertEqual(465, stream["crosscheck"]["cumulative_delta"])
 
     def test_codex_shared_thread_splits_by_window(self):
         self.phase("a", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:00:30Z", agent="/root/author")

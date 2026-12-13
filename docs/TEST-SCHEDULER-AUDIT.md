@@ -1,0 +1,131 @@
+# Scheduler test audit
+
+The original mixed `AutonomousScheduleTests` contained 100 test methods. All are retained after separation:
+10 unit cases, 46 integration cases and 44 lifecycle cases. The lifecycle cases are integration tests in the
+runner, but have their own file because they exercise multiple stages and often subprocess handoffs.
+
+The original method bodies were preserved when split; the shared proposal scenario was subsequently extracted
+to a fixture helper, with its test retaining a wrapper. Full discovery before and after was compared as a
+multiset after mapping moved identifiers. The shared fixture remains per-test and is defined in
+`autonomous_schedule_fixtures.py`. Other suites inherit the fixture rather than the scenario test class, and
+the two lifecycle test identifiers selected explicitly by GitHub Actions remain unchanged.
+
+The classifications describe the main boundary each existing case exercises, not its runtime or proof that
+it is redundant. Some integration and lifecycle tests mock a collaborator, and some lifecycle tests begin at a
+prepared state rather than running every stage. Preserve real process, file, history and evidence checks when
+replacing or optimizing cases. File names and categories alone do not establish a full-suite speedup.
+
+## Unit (10)
+
+File: `test_autonomous_schedule_unit.py`.
+
+- `test_multi_repo_initialization_precedes_implementation_and_refuses_late_capture`
+- `test_scheduler_advances_next_explicitly_independent_repository`
+- `test_scheduler_still_blocks_unresolved_cross_repository_sync`
+- `test_handoff_scheduler_requires_bound_supported_dependencies`
+- `test_running_consumer_does_not_recapture_its_original_source`
+- `test_scheduler_preflights_consumer_after_verified_producer_but_does_not_sync`
+- `test_scheduler_refuses_stale_verified_repository_before_advancing`
+- `test_completion_dispatches_whole_plan_review_only_for_ship`
+- `test_auto_refreshes_controller_status_instead_of_reusing_start_response`
+- `test_auto_does_not_report_completion_when_final_evidence_is_stale`
+
+## Integration (46)
+
+File: `test_autonomous_schedule_integration.py`.
+
+- `test_supervisor_persists_scope_reconciliation_diagnostics`
+- `test_supervisor_stops_before_first_scheduler_step`
+- `test_controller_retries_transient_exceptions_without_fabricating_success`
+- `test_controller_exception_budget_survives_restart`
+- `test_controller_does_not_retry_reported_substantive_blocker`
+- `test_controller_retry_budget_moves_only_after_durable_lifecycle_progress`
+- `test_controller_source_drift_does_not_reset_retry_budget`
+- `test_controller_changing_exception_reason_does_not_reset_budget`
+- `test_controller_recovery_preserves_interrupted_publication_temporary`
+- `test_controller_recovery_does_not_follow_symlinked_history`
+- `test_controller_recovery_respects_inherited_read_exclusion`
+- `test_controller_recovery_rejects_rewritten_attempt_history`
+- `test_controller_recovery_rejects_contract_change_during_state_observation`
+- `test_planner_rejoins_one_read_only_operation_and_binds_its_result`
+- `test_planner_bounds_technical_retries_and_preserves_attempts`
+- `test_planner_bounds_worker_failures_before_intent`
+- `test_planner_refuses_changed_plan_before_dispatch`
+- `test_planner_retries_technical_failure_but_not_explicit_blocker`
+- `test_planner_retries_malformed_agent_output_and_keeps_original_attempt`
+- `test_auto_step_rejects_missing_authorization_before_planner_dispatch`
+- `test_auto_retries_observed_bootstrap_process_failure_without_resetting_identity`
+- `test_auto_bootstrap_deadline_does_not_reset_on_reentry`
+- `test_auto_changed_plan_does_not_create_new_bootstrap`
+- `test_auto_rejoins_legacy_bootstrap_identity`
+- `test_auto_does_not_duplicate_bootstrap_through_repository_or_plan_alias`
+- `test_auto_bounds_contract_revisions_without_creating_a_run`
+- `test_bootstrap_retries_unexpected_errors_without_fabricating_success`
+- `test_bootstrap_retry_preserves_revision_feedback_and_original_authorization`
+- `test_bootstrap_error_budget_survives_worker_restart`
+- `test_bootstrap_changing_exception_reason_does_not_reset_budget`
+- `test_bootstrap_recovery_rejects_rewritten_attempt_history`
+- `test_bootstrap_recovery_never_rebases_a_changed_plan`
+- `test_bootstrap_recovery_does_not_follow_symlinked_history`
+- `test_auto_rejects_plan_changed_during_background_preparation`
+- `test_worker_deadline_uses_original_sealed_scheduler_binding`
+- `test_scheduler_uses_earlier_bootstrap_deadline_without_resetting_it`
+- `test_deadline_is_bound_to_the_run_and_cannot_reset_on_resume`
+- `test_requires_user_authorization`
+- `test_missing_model_configuration_never_dispatches_a_reviewer`
+- `test_adapter_sync_never_overwrites_a_symlink_target`
+- `test_expired_run_does_not_start_a_controller`
+- `test_missing_host_executable_does_not_start_a_controller`
+- `test_run_cli_resume_before_start_reports_missing_configuration`
+- `test_missing_model_configuration_is_reported_before_controller_starts`
+- `test_autonomous_scheduler_requires_independent_review_policy`
+- `test_ready_state_without_author_operation_policy_is_not_dispatched`
+
+## Lifecycle scenarios (44)
+
+File: `test_autonomous_schedule.py`.
+
+- `test_controller_recovers_exception_then_runs_real_checks_and_review`
+- `test_controller_exception_does_not_duplicate_an_inflight_reviewer`
+- `test_ship_archive_coverage_uses_real_completion_evidence`
+- `test_ship_prepares_fully_covered_plan_for_archival`
+- `test_ship_archives_in_non_git_project_repository`
+- `test_ship_archives_in_non_git_project_repository_without_concurrent_edit`
+- `test_changed_index_is_not_completed_before_independent_rereview`
+- `test_ship_ignores_another_runs_mutable_history`
+- `test_auto_step_prepares_planner_result_and_starts_controller`
+- `test_auto_detaches_planning_and_starts_controller_after_caller_exits`
+- `test_bootstrap_recovers_exception_then_runs_real_preparation`
+- `test_controller_deadline_terminates_inflight_review_operation`
+- `test_selects_review_then_gates_from_real_recorded_state`
+- `test_controller_checks_acceptance_and_completes_verified_fix`
+- `test_controller_repairs_plan_gap_and_rechecks_until_completed`
+- `test_controller_drives_implemented_source_through_pre_review_and_gates`
+- `test_launch_cli_prepares_and_completes_proposed_fix`
+- `test_auto_completes_verified_fix_after_adopting_an_edit`
+- `test_auto_completes_verified_fix_after_scope_reconciliation`
+- `test_auto_completes_with_an_unscoped_fifo`
+- `test_auto_completes_verified_fix_after_revising_invalid_proposal`
+- `test_auto_completes_two_explicitly_independent_repositories`
+- `test_auto_verifies_a_cross_repository_criterion`
+- `test_auto_verifies_empirical_cross_repository_criterion`
+- `test_cross_repository_evidence_cannot_substitute_an_equivalent_manifest`
+- `test_cross_repository_checker_rejects_producer_change_during_assessment`
+- `test_cross_repository_checker_receives_producer_read_exclusions`
+- `test_handoff_with_producer_read_exclusions`
+- `test_auto_completes_consumer_handoff`
+- `test_controller_initializes_scoped_contract_and_completes_fix`
+- `test_controller_runs_preflight_before_author_from_initialized_state`
+- `test_controller_retries_unchanged_initial_author_before_review`
+- `test_controller_recovers_partial_author_and_continues_to_gates`
+- `test_controller_runs_author_review_and_gates_from_ready`
+- `test_controller_repairs_review_finding_and_runs_fresh_review`
+- `test_controller_retries_partial_review_repair_and_runs_fresh_review`
+- `test_controller_repairs_failed_gate_and_repeats_review_and_gates`
+- `test_controller_repairs_failed_pre_review_before_independent_review`
+- `test_controller_stop_and_resume_preserves_active_author_edits`
+- `test_verified_fix_is_certified_and_reconciled_after_resume`
+- `test_run_cli_controls_detached_controller_across_processes`
+- `test_detached_supervisor_stops_and_resumes_without_repeating_active_review`
+- `test_controller_crash_is_detected_and_resume_reuses_active_review`
+- `test_stop_during_controller_restart_preserves_crash_budget`

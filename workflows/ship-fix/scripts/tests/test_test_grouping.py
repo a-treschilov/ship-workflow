@@ -4,6 +4,7 @@ import importlib.util
 from collections import Counter
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,84 +17,97 @@ spec.loader.exec_module(runner)
 
 
 class TestGroupingTests(unittest.TestCase):
-    def test_isolated_tests_split_and_shared_class_remains_together(self):
-        class Isolated(unittest.TestCase):
-            ship_test_batch_size = 1
-            def test_work(self):
-                pass
 
-        class Shared(unittest.TestCase):
-            ship_test_batch_size = 1
-            @classmethod
-            def setUpClass(cls):
-                pass
-            def test_work(self):
-                pass
+    def test_category_cli_filters_and_rejects_conflicting_options(self):
+        identifier = "test_agent_result.AgentResultTests.test_codex_final_response_and_usage"
+        for category, expected in (("unit", "Ran 1 test"), ("integration", "has no tests")):
+            result = subprocess.run([sys.executable, "-I", "-B", str(path), "--jobs", "2", "--category", category, identifier],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn(expected, result.stdout + result.stderr)
+        result = subprocess.run([sys.executable, "-I", "-B", str(path), "--fast", "--category", "unit"],
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("cannot be combined", result.stderr)
 
-        suite = unittest.TestSuite([*(Isolated("test_work") for _ in range(3)),
-                                    *(Shared("test_work") for _ in range(3))])
-        batches = runner.groups(suite)
-        self.assertEqual([1, 1, 1, 3], sorted(map(len, batches)))
+    def test_category_registry_has_no_overlap_or_missing_modules(self):
+        self.assertFalse(runner.categories.UNIT & runner.categories.INTEGRATION)
+        for name in runner.categories.UNIT | runner.categories.INTEGRATION:
+            self.assertTrue((path.parent / (name + ".py")).is_file(), name)
 
-    def test_shards_partition_groups_including_duplicates(self):
-        batches = [["a"], ["b", "c"], ["a"], ["d"], ["e"]]
-        selected = [batch for index in range(3) for batch in runner.shard_groups(batches, index, 3)]
-        self.assertEqual(Counter(map(tuple, batches)), Counter(map(tuple, selected)))
-        self.assertEqual(runner.shard_groups(batches, 1, 3), runner.shard_groups(batches, 1, 3))
+    def test_categories_cover_real_discovery_including_custom_load_tests(self):
+        code = '''import ast, collections, importlib.util, inspect, os, pathlib, sys, textwrap, unittest
+root = pathlib.Path(sys.argv[1]); os.chdir(root); sys.path.insert(0, str(root))
+spec = importlib.util.spec_from_file_location("runner", root / "run_tests.py")
+runner = importlib.util.module_from_spec(spec); spec.loader.exec_module(runner)
+loader = unittest.TestLoader(); suite = loader.discover(str(root), "test_*.py")
+assert not loader.errors, loader.errors
+cases = list(runner.flatten(suite))
+assert cases
+whole = collections.Counter(test.id() for test in cases)
+partition = collections.Counter(test.id() for name in ("unit", "integration") for test in cases
+                                if runner.categories.matches(test, name))
+assert whole == partition, (whole - partition, partition - whole)
+names = [p.name for p in root.glob("test_*.py") if p.stem.isidentifier()]
+weights = runner.estimated_test_counts(names)
+groups_by_bucket = {}
+selected = []
+for shard in range(128):
+    modules, index, count = runner.discovery_selection(names, shard, 128, 32, weights)
+    key = tuple(modules)
+    if key not in groups_by_bucket:
+        bucket_loader = runner.PartitionedLoader(modules)
+        bucket_suite = bucket_loader.discover(str(root), "test_*.py")
+        assert not bucket_loader.errors, bucket_loader.errors
+        groups_by_bucket[key] = runner.groups(bucket_suite, batch_size=1)
+    selected.extend(identifier for group in runner.shard_groups(groups_by_bucket[key], index, count)
+                    for identifier in group)
+shards = collections.Counter(selected)
+assert whole == shards, (whole - shards, shards - whole)
+amendment = unittest.defaultTestLoader.loadTestsFromName("test_amendment_plan_gap_real")
+amendment_cases = list(runner.flatten(amendment))
+assert len(amendment_cases) == 3
+assert sorted(map(len, runner.groups(amendment))) == [1, 1, 1]
+for test in cases:
+    method = getattr(type(test), test._testMethodName)
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
+    except IndentationError:
+        source = pathlib.Path(inspect.getsourcefile(method)).read_text()
+        module_tree = ast.parse(source)
+        tree = next(node for node in ast.walk(module_tree)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == method.__name__
+                    and node.lineno <= method.__code__.co_firstlineno <= node.end_lineno)
+    except (OSError, TypeError):
+        continue
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+                and node.func.attr.startswith(("test_", "exercise_"))):
+            assert hasattr(type(test), node.func.attr), (test.id(), node.func.attr)
+'''
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(path.parent)],
+                                capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
-    def test_discovery_buckets_cover_every_module_group_once(self):
-        names = [f"test_{number}.py" for number in range(17)]
-        groups_by_name = {name: [[f"{name}:{i}"] for i in range(7)] for name in names}
-        selected = []
-        for index in range(8):
-            modules, shard, count = runner.discovery_selection(names, index, 8, 2)
-            batches = [batch for name in modules for batch in groups_by_name[name]]
-            selected.extend(runner.shard_groups(batches, shard, count))
-        expected = [batch for name in names for batch in groups_by_name[name]]
-        self.assertEqual(Counter(map(tuple, expected)), Counter(map(tuple, selected)))
+    def test_cli_runs_only_requested_identifier_and_rejects_unknown_name(self):
+        identifier = "test_test_grouping_unit.TestGroupingUnitTests.test_shards_partition_groups_including_duplicates"
+        for jobs in (1, 2):
+            result = subprocess.run([sys.executable, "-I", "-B", str(path), "--jobs", str(jobs), identifier],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn("Ran 1 test", result.stdout + result.stderr)
+        invalid = subprocess.run([sys.executable, "-I", "-B", str(path), "--jobs", "2", "no_such_test_module"],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(0, invalid.returncode)
+        self.assertIn("no_such_test_module", invalid.stdout + invalid.stderr)
 
-    def test_larger_discovery_bucket_receives_more_shards_without_losing_tests(self):
-        names = ["test_a.py", "test_b.py"]
-        weights = {"test_a.py": 40, "test_b.py": 4}
-        batches = {name: [[f"{name}:{i}"] for i in range(weights[name])] for name in names}
-        selected = []
-        allocations = Counter()
-        for index in range(8):
-            modules, shard, count = runner.discovery_selection(names, index, 8, 2, weights)
-            allocations[modules[0]] += 1
-            selected.extend(runner.shard_groups(batches[modules[0]], shard, count))
-        self.assertGreater(allocations["test_a.py"], allocations["test_b.py"])
-        self.assertEqual(Counter(map(tuple, batches["test_a.py"] + batches["test_b.py"])),
-                         Counter(map(tuple, selected)))
 
-    def test_override_splits_isolated_tests_but_preserves_shared_class(self):
-        class Isolated(unittest.TestCase):
-            def test_work(self):
-                pass
 
-        class Shared(unittest.TestCase):
-            @classmethod
-            def setUpClass(cls):
-                pass
-            def test_work(self):
-                pass
 
-        suite = unittest.TestSuite([*(Isolated("test_work") for _ in range(3)),
-                                    *(Shared("test_work") for _ in range(3))])
-        self.assertEqual([1, 1, 1, 3], sorted(map(len, runner.groups(suite, batch_size=1))))
 
-    def test_custom_discovery_can_split_but_module_fixtures_cannot(self):
-        class Isolated(unittest.TestCase):
-            def test_work(self):
-                pass
 
-        suite = unittest.TestSuite(Isolated("test_work") for _ in range(3))
-        module = sys.modules[__name__]
-        with patch.object(module, "load_tests", create=True):
-            self.assertEqual([3], list(map(len, runner.groups(suite))))
-            self.assertEqual([1, 1, 1], list(map(len, runner.groups(suite, batch_size=1))))
-            with patch.object(module, "setUpModule", create=True):
-                self.assertEqual([3], list(map(len, runner.groups(suite, batch_size=1))))
 
     def test_partitioned_loader_preserves_normal_discovery_pattern(self):
         with tempfile.TemporaryDirectory() as directory:

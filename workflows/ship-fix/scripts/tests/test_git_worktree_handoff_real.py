@@ -16,11 +16,11 @@ class GitWorktreeHandoffTests(GitInitialAuthorReconciliationTests):
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
 
     def test_git_producer_and_consumer_complete_bound_handoff(self):
-        self.test_auto_completes_consumer_handoff(cross=True)
+        self.exercise_auto_completes_consumer_handoff(cross=True)
 
     def test_git_consumer_reconciles_scope_without_losing_handoff(self):
         self.handoff_scope_retry = True
-        self.test_auto_completes_consumer_handoff(cross=True)
+        self.exercise_auto_completes_consumer_handoff(cross=True)
 
 
 def load_tests(loader, tests, pattern):

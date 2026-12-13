@@ -2,13 +2,27 @@
 
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
+import tempfile
 import unittest
 
-from test_autonomous_schedule import AutonomousScheduleTests, schedule
+from autonomous_schedule_fixtures import schedule
 
 
-class JournalDeadlineAliasTests(AutonomousScheduleTests):
+class JournalDeadlineAliasTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=os.environ["SHIP_TEST_TMPDIR"], prefix="deadline-alias-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.run = self.root / "run-1"
+        self.run.mkdir()
+        self.c = {"run_id": "run-1", "autonomy": {"deadline_seconds": 86400}}
+        self.contract = str(self.run / "contract.json")
+        Path(self.contract).write_text(json.dumps(self.c))
+        self.meta = {"run_id": "run-1", "started_at": "2026-01-01T00:00:00+00:00"}
+        (self.run / "run.json").write_text(json.dumps(self.meta))
+
     def test_deadline_reads_sealed_binding_through_a_run_alias(self):
         alias = self.root / "run-alias"
         alias.symlink_to(self.run, target_is_directory=True)

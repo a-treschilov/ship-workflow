@@ -209,7 +209,7 @@ def advance(project, contract, value, certificate_hash, preparation_path, invent
                              "Archive index evidence changed during publication")
         verify_ready()
         review.review.publish_once(output, record)
-        return {"status": "blocked", "stage": "archive", "reason": "Archive prepared; publication is not implemented",
+        return {"status": "blocked", "stage": "archive", "reason": "Archive prepared; publication is pending",
                 "selection_path": str(output), "index_update_paths": [], "unresolved_indexes": [],
                 "technical_retries_used": 0, "technical_retries_limit": limit}
     for number in range(limit + 1):
@@ -336,7 +336,7 @@ def advance(project, contract, value, certificate_hash, preparation_path, invent
                         review.review.publish_once(output, record)
                         return {"status": "blocked", "stage": "archive", "phase_id": identifier,
                                 "reason": ("Archive index references need resolution" if result["status"] == "unresolved"
-                                           else "Archive prepared; publication is not implemented"),
+                                           else "Archive prepared; publication is pending"),
                                 "selection_path": str(output), "index_update_paths": result["update_paths"],
                                 "unresolved_indexes": result["unresolved_paths"],
                                 "technical_retries_used": number, "technical_retries_limit": limit}

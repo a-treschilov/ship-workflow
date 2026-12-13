@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## v2.0.2 - 2026-12-13
+
+### Improvements
+
+- Speed up lifecycle helper startup and test execution by reusing internal module loads within each process.
+- Report test discovery time and the slowest test groups.
+- Add separate commands for reviewed unit tests, integration tests and tests awaiting classification.
+- Separate scheduler unit, integration and lifecycle tests, and run isolated decisions without constructing a
+  full lifecycle project for each case.
+- Separate gate-repair and pricing decision tests from scenarios and filesystem integration; keep Git inventory
+  tests isolated in their own temporary directories.
+- Allow reviewed independent tests returned by custom discovery to run in separate worker groups.
+
+## v2.0.1 - 2026-12-12
+
+### Bug Fixes
+
+- Continue autonomous slice acceptance and integration after a validated user decision accepts or defers all findings.
+- Report pending plan coverage review and archive publication accurately after certification.
+- Run the explicitly selected test identifiers and fail on invalid identifiers in the test runner.
 
 ### Improvements
 

@@ -122,7 +122,7 @@ class AutonomousSliceReviewTests(SliceAgentReviewTests):
         (self.repo / "a.txt").write_text("unrecorded edit\n")
         with self.assertRaises(ValueError):
             binding.observe(self.contract, value, "api", "a", workflow=workflow, repair_state=state_path)
-        with self.assertRaisesRegex(ValueError, "clean review"):
+        with self.assertRaisesRegex(ValueError, "current validated review"):
             accept.advance(self.project, self.contract, "api", "a")
 
     def test_explicit_reviewer_blocker_is_preserved_without_retry(self):

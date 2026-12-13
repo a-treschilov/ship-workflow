@@ -19,54 +19,8 @@ state = fixtures.state
 
 
 class SliceScheduleTests(SliceLifecycleFixture, unittest.TestCase):
-    def test_slice_scope_does_not_walk_git_metadata(self):
-        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True, capture_output=True)
-        git_info = os.stat(self.repo / ".git")
-        original = os.scandir
-        def guarded(path):
-            if isinstance(path, int) and os.path.samestat(os.fstat(path), git_info):
-                self.fail("Slice scope walker entered Git metadata")
-            return original(path)
-        with patch.object(os, "scandir", side_effect=guarded):
-            paths = workflow.slice_capture_paths(self.c, "api", ["**"])
-        self.assertIn("a.txt", paths)
-        self.assertFalse(any(path.startswith(".git/") for path in paths))
 
-    def test_slice_scope_skips_run_histories_but_observes_reserved_symlinks(self):
-        root = self.root / "nested-project"
-        run = root / "plans/.fix-runs/run-1"
-        (run / "telemetry").mkdir(parents=True)
-        (run / "telemetry/state.json").write_text("mutable history")
-        (root / "source.py").write_text("source")
-        (root / "plans/.ship-runs").symlink_to(root / "unrelated", target_is_directory=True)
-        value = {"repo_paths": {"api": str(root)}, "read_excludes": {}, "_contract_path": str(run / "contract.json")}
-        paths = workflow.slice_capture_paths(value, "api", ["**"])
-        self.assertIn("source.py", paths)
-        self.assertIn("plans/.ship-runs", paths)
-        self.assertEqual(["plans/.ship-runs"], workflow.slice_capture_paths(value, "api", ["plans/.ship-runs"]))
-        self.assertFalse(any(path.startswith("plans/.fix-runs/") for path in paths))
-        with self.assertRaisesRegex(ValueError, "reserved workflow history"):
-            workflow.slice_capture_paths(value, "api", ["plans/.fix-runs/run-1/**"])
-        legacy = root / "custom-run"
-        legacy.mkdir()
-        (legacy / "history.json").write_text("mutable history")
-        value["_contract_path"] = str(legacy / "contract.json")
-        self.assertNotIn("custom-run/history.json", workflow.slice_capture_paths(value, "api", ["**"]))
 
-    def test_non_git_slice_enumeration_respects_exclusions(self):
-        private = self.repo / "private"
-        private.mkdir()
-        (private / "secret.txt").write_text("fixture")
-        self.c["read_excludes"] = {"api": ["private"]}
-        self.assertEqual(["a.txt"], workflow.slice_capture_paths(self.c, "api", ["a*"]))
-        with self.assertRaisesRegex(ValueError, "write scope intersects read_excludes"):
-            workflow.slice_capture_paths(self.c, "api", ["**"])
-        src = self.repo / "src"
-        src.mkdir()
-        (src / "a.py").write_text("fixture")
-        (src / "private").mkdir()
-        self.c["read_excludes"] = {"api": ["src/private"]}
-        self.assertEqual(["src/a.py"], workflow.slice_capture_paths(self.c, "api", ["src/*.py"]))
 
     def test_slice_transition_does_not_read_excluded_request(self):
         protected = self.repo / "private"
@@ -106,29 +60,6 @@ class SliceScheduleTests(SliceLifecycleFixture, unittest.TestCase):
         schedule, _ = workflow.checked_slice_schedule(value, "api", self.schedule)
         self.assertEqual(["fix.ac-1"], schedule["cross_slice_criteria"])
 
-    def test_non_git_slice_enumeration_refuses_directory_symlink_swap(self):
-        directory = self.repo / "src"
-        directory.mkdir()
-        (directory / "file.txt").write_text("fixture")
-        protected = self.root / "outside"
-        protected.mkdir()
-        (protected / "secret.txt").write_text("fixture")
-        original_stat = os.stat
-        swapped = False
-
-        def swap_after_stat(path, *args, **kwargs):
-            nonlocal swapped
-            result = original_stat(path, *args, **kwargs)
-            if path == "src" and kwargs.get("dir_fd") is not None and not swapped:
-                swapped = True
-                directory.rename(self.repo / "moved")
-                directory.symlink_to(protected, target_is_directory=True)
-            return result
-
-        with patch.object(os, "stat", side_effect=swap_after_stat):
-            with self.assertRaises(OSError):
-                workflow.slice_capture_paths(self.c, "api", ["**"])
-        self.assertTrue(swapped)
 
     def test_slice_only_review_base_rejects_unrecorded_blocked_edit(self):
         self.assert_slice_only_blocked_source_is_rejected("foreign WIP\n")
@@ -602,7 +533,33 @@ class SliceScheduleTests(SliceLifecycleFixture, unittest.TestCase):
             source_fingerprint=previous["source_fingerprint"]))
         result = self.move_slice("a", "reviewed-with-findings", touched, review_deferral_path=decision)
         self.assertEqual(["api-1"], result["deferred_finding_ids"])
-        self.move_slice("a", "accepted", touched)
+        import test_autonomous_slice
+        selected = test_autonomous_slice.slices.next_action(self.contract, self.c, "api", workflow=workflow)
+        self.assertEqual("accept", selected["action"])
+        decision_path = Path(decision)
+        original_decision = decision_path.read_bytes()
+        decision_path.write_bytes(original_decision + b" ")
+        try:
+            with self.assertRaises(ValueError):
+                test_autonomous_slice.slices.next_action(self.contract, self.c, "api", workflow=workflow)
+        finally:
+            decision_path.write_bytes(original_decision)
+        from unittest.mock import patch
+        accept = test_autonomous_slice.slices.__file__.replace("autonomous_slice.py", "autonomous_slice_accept.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("test_accept_decision", accept)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        def transition(project, command, *args):
+            options = dict(zip(args[::2], args[1::2]))
+            return workflow.slice_transition(str(options["--contract"]), options["--repo"], options["--slice"],
+                                             options["--schedule"], str(options["--file"]), str(options["--out"]))
+        with patch.object(module.repository_review, "helper", side_effect=transition):
+            self.assertEqual("accepted", module.advance(self.root, self.contract, "api", "a")["status"])
+        self.accept("b", "b.txt")
+        self.assertEqual("slice-gate", test_autonomous_slice.slices.next_action(
+            self.contract, self.c, "api", workflow=workflow)["action"])
+        self.gate()
         self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
 
     def test_repair_goes_to_the_slice_author_and_review_budget_is_per_slice(self):
@@ -664,15 +621,6 @@ class SliceScheduleTests(SliceLifecycleFixture, unittest.TestCase):
         self.assertEqual("fresh-a", event["author_agent_id"])
         self.c.pop("author_rotation")
         self.save("contract.json", self.c)
-
-    def test_author_rotation_value_is_validated(self):
-        self.c["author_rotation"] = "sometimes"
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "author_rotation"):
-            workflow.contract(self.contract)
-        self.c.pop("author_rotation")
-        self.save("contract.json", self.c)
-        workflow.contract(self.contract)
 
     def test_human_continuation_preserves_counters_and_grants_one_pass(self):
         from datetime import datetime, timezone

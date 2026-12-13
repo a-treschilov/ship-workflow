@@ -800,13 +800,6 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(stream["bytes_seen"], 524288)
             self.assertLessEqual(len(stream["text"]), checks.LIMIT)
 
-    def test_redaction_controls_and_binary(self):
-        raw = b'\x1b[31mpassword=abc token=def Bearer ghi mysql://user:pwd@host\x00\xff\n'
-        text = checks.sanitize(raw)
-        for secret in ("abc", "def", "ghi", "user:pwd", "\x1b", "\x00"):
-            self.assertNotIn(secret, text)
-        self.assertIn("REDACTED", text)
-        self.assertEqual(checks.sanitize(b"secret-cut-line", truncated=True), "")
 
     def test_timeout_kills_term_resistant_child(self):
         self.setup_code("import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)")
@@ -873,10 +866,6 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(result["child_returncode"], -signal.SIGTERM)
             self.assertFalse((Path(spec["output_dir"]) / "evidence.json").exists())
 
-    def test_process_group_permission_error_is_uncertain_not_crash(self):
-        with mock.patch.object(checks.os, "killpg", side_effect=PermissionError):
-            self.assertTrue(checks.group_alive(123))
-            self.assertFalse(checks.signal_group(123, signal.SIGTERM))
 
     def test_execution_result_is_hash_sealed(self):
         spec, (_, result) = self.run_check()

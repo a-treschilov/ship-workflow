@@ -1,12 +1,17 @@
 """Schedule missing amendment mappings before autonomous pre-review."""
 
 from datetime import datetime, timezone
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from test_autonomous_schedule import schedule
+
+path = Path(__file__).resolve().parents[2] / "lib" / "autonomous_schedule.py"
+spec = importlib.util.spec_from_file_location("matrix_refresh_schedule_unit", path)
+schedule = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(schedule)
 
 
 class MatrixRefreshScheduleTests(unittest.TestCase):

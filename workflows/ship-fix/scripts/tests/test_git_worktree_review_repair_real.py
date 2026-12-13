@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
-from test_autonomous_schedule import AutonomousScheduleTests
+from autonomous_schedule_fixtures import AutonomousScheduleFixture
 from lifecycle_context import workflow
 
 LIB = Path(__file__).resolve().parents[2] / "lib"
@@ -18,7 +18,7 @@ def load(name):
     return module
 
 
-class GitWorktreeReviewRepairTests(AutonomousScheduleTests):
+class GitWorktreeReviewRepairTests(AutonomousScheduleFixture, unittest.TestCase):
     review_repair_timeout = 600
 
     def setUp(self):

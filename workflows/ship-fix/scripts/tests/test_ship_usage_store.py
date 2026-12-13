@@ -139,9 +139,8 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_stop_captures_only_matching_open_agent_phase(self):
         scripts = self.root / '.agents/workflows/ship-fix/scripts'
-        shutil.copytree(Path(__file__).resolve().parents[1], scripts, ignore=shutil.ignore_patterns('tests', '__pycache__'))
-        shutil.copytree(Path(__file__).resolve().parents[2] / 'lib', scripts.parent / 'lib',
-                        ignore=shutil.ignore_patterns('__pycache__'))
+        scripts.mkdir(parents=True)
+        (scripts / 'ship_state.py').touch()  # Root discovery; hook.load is replaced below.
         run = self.root / 'plans/.fix-runs/run-1'
         (run / 'telemetry').mkdir(parents=True)
         (run / 'run.json').write_text(json.dumps({'run_id': 'run-1', 'usage_schema_version': 1}))
@@ -217,9 +216,8 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_interrupt_captures_active_session_without_open_agent(self):
         scripts = self.root / '.agents/workflows/ship-fix/scripts'
-        shutil.copytree(Path(__file__).resolve().parents[1], scripts, ignore=shutil.ignore_patterns('tests', '__pycache__'))
-        shutil.copytree(Path(__file__).resolve().parents[2] / 'lib', scripts.parent / 'lib',
-                        ignore=shutil.ignore_patterns('__pycache__'))
+        scripts.mkdir(parents=True)
+        (scripts / 'ship_state.py').touch()  # Root discovery; hook.load is replaced below.
         run = self.root / 'plans/.fix-runs/run-1'
         run.mkdir(parents=True)
         (run / 'run.json').write_text(json.dumps({'run_id': 'run-1', 'usage_schema_version': 1}))

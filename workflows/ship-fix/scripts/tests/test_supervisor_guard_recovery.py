@@ -4,7 +4,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-from test_autonomous_schedule import AutonomousScheduleTests, supervisor, workflow
+from autonomous_schedule_fixtures import supervisor, workflow
+from lifecycle_fixtures import LifecycleFixture
 
 
 path = Path(__file__).resolve().parents[2] / "lib/supervisor_guard_recovery.py"
@@ -13,7 +14,15 @@ recovery = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recovery)
 
 
-class SupervisorGuardRecoveryTests(AutonomousScheduleTests):
+class SupervisorGuardRecoveryTests(LifecycleFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 1, "deadline_seconds": 86400}
+        self.save("contract.json", self.c)
+
     def test_guard_retries_remain_bounded_across_reloads(self):
         contract_hash = workflow.sha(self.contract)
         first = recovery.record(self.contract, contract_hash, -9, workflow=workflow, journal=supervisor.journal,

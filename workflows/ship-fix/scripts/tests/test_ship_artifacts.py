@@ -535,19 +535,6 @@ class ArtifactTests(unittest.TestCase):
                          shlex.join(["python3", "-c", "print('check')"]))
         self.assertEqual(self.cli("run", "r3", "--check", "missing").returncode, 2)
 
-    def test_evidence_input_comes_from_contract_and_rejects_substitution(self):
-        contract = json.loads(self.contract.read_text())
-        good = {"name": "r2", "command": "python3 -c \"print('check')\"", "exit_code": 0,
-                "before_manifest": "b", "after_manifest": "a", "log": "l"}
-        body = artifacts.evidence_input(contract, "repo", good, [("c1", "passes")], "ignored", "ignored")
-        self.assertEqual(body["environment"], "scratch")
-        self.assertEqual(body["data_scope"], "fixture")
-        self.assertEqual(body["kind"], "empirical")
-        self.assertEqual(body["status"], "passed")
-        swapped = dict(good, command="python3 -c 'pass'")
-        with self.assertRaises(ValueError):
-            artifacts.evidence_input(contract, "repo", swapped, [("c1-check", "passes")], "e", "d")
-
     def test_applied_takes_verification_kind_from_review(self):
         findings = self.run_dir / "round-1-findings.json"
         findings.write_text(json.dumps({"schema_version": 2, "run_id": "run-1", "repo": "repo", "round": 1,

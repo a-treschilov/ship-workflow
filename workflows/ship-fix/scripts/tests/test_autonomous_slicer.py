@@ -112,11 +112,6 @@ class AutonomousSlicerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             slicer.audit(self.project, self.context, self.candidate, "api", result["operation_dir"], result["phase_id"])
 
-    def test_slicer_does_not_accept_changed_authorization_or_context(self):
-        self.candidate["autonomy"]["user_authorization"] = "different"
-        with self.assertRaisesRegex(ValueError, "authorized context"):
-            self.advance()
-
     def test_slicer_retries_invalid_response_without_changing_the_input(self):
         marker = self.project / "first-attempt"
         code = self.executable.read_text().replace(

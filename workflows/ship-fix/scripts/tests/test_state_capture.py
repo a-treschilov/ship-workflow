@@ -66,14 +66,6 @@ class StateCaptureTests(StateFixture, unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 state.capture(self.repo, [path])
 
-    def test_pinned_baseline_preserves_allowed_symlink(self):
-        link = self.repo / "link"
-        link.symlink_to("source.txt")
-        policy = ((str(self.repo), ("private",)),)
-        state.baseline(self.repo, self.base, "link", pinned_directory=self.base.resolve(), policies=policy)
-        self.assertTrue((self.base / "link").is_symlink())
-        self.assertEqual("source.txt", os.readlink(self.base / "link"))
-
     def test_capture_uses_tracked_spelling_for_walked_and_explicit_aliases(self):
         if not (self.repo / "SOURCE.TXT").exists():
             self.skipTest("filesystem distinguishes case")
@@ -538,26 +530,6 @@ class StateCaptureTests(StateFixture, unittest.TestCase):
             state.match_source(state.checked_manifest(path), state.capture(self.repo, []))
         self.assertEqual(original_bytes, path.read_bytes())
 
-    def test_non_git_requires_scope(self):
-        plain = self.root / "plain"
-        plain.mkdir()
-        (plain / "nginx.conf").write_text("config")
-        with self.assertRaises(ValueError):
-            state.capture(plain, [])
-        self.assertIn("nginx.conf", state.capture(plain, ["nginx.conf"])["files"])
-
-    def test_unstable_capture_is_rejected(self):
-        different = {**self.manifest, "fingerprint": "changed"}
-        with patch.object(state, "capture_once", side_effect=[self.manifest, different, self.manifest, different, self.manifest]):
-            with self.assertRaises(ValueError):
-                state.capture(self.repo, ["source.txt"])
-
-    def test_capture_recovers_after_a_transient_change_only_when_two_scans_match(self):
-        different = {**self.manifest, "fingerprint": "changed"}
-        with patch.object(state, "capture_once", side_effect=[self.manifest, different, different]) as scan:
-            self.assertEqual(different, state.capture(self.repo, ["source.txt"]))
-        self.assertEqual(3, scan.call_count)
-
     def test_git_capture_returns_the_stabilized_source_after_a_write_between_scans(self):
         original = state.capture_once
         calls = []
@@ -573,12 +545,6 @@ class StateCaptureTests(StateFixture, unittest.TestCase):
         self.assertNotEqual(calls[0], calls[1])
         self.assertEqual(calls[1], captured)
         self.assertEqual(captured, state.capture(self.repo, ["source.txt"]))
-
-    def test_manifest_tampering_is_rejected(self):
-        value = copy.deepcopy(self.manifest)
-        value["files"]["source.txt"]["sha256"] = "tampered"
-        with self.assertRaises(ValueError):
-            state.checked_manifest(self.save("bad.json", value))
 
     def test_cli_capture_and_append_only(self):
         scope = self.save("scope.json", ["source.txt"])

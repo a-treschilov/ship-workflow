@@ -1218,6 +1218,9 @@ Each slice has its own immutable history `RUN_DIR/REPO/slices/SLICE/state-N.json
 `slice-transition --contract --repo --slice --schedule --file --out`:
 `implemented → pre-review-passed → (needs-fix → edited-unverified → pre-review-passed)* → reviewed → accepted`.
 At an exhausted review, `needs-fix → capped → reviewed-with-findings → accepted` records the user's decision.
+When all eligible Suggestions have been explicitly deferred, `needs-fix → reviewed-with-findings → accepted`
+also continues to slice integration. The autonomous scheduler audits the recorded decision and uses the normal
+acceptance transition; it does not grant a deferral or accept findings on the user's behalf.
 Requests carry `source_manifest`, `base_manifest` (captured before the slice started; never refreshed), the
 cumulative `touched` list, and per status: `implemented` (author_agent_id, slice matrix with one row per
 contribution), `pre-review-passed` (the repo's `pre_review_checks` evidence), `needs-fix`/`reviewed` (a fresh

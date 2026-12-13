@@ -5,85 +5,18 @@ import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from lifecycle_fixtures import LifecycleFixture
+from autonomy_budget_fixtures import RepositoryBudgetFixture, authorization
 from lifecycle_context import workflow
 from slice_fixtures import SliceLifecycleFixture
 
 
-def authorization():
-    return {"approved_by": "user", "user_authorization": "Run this approved scope autonomously",
-            "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8, "slice_review_fix_limit": 5,
-            "gate_fix_limit": 3, "technical_retries": 3, "deadline_seconds": 86400}
 
 
-class AutonomousRepositoryBudgetTests(LifecycleFixture, unittest.TestCase):
-    def enable_autonomy(self):
-        self.c["autonomy"] = authorization()
-        self.save("contract.json", self.c)
+class AutonomousRepositoryBudgetTests(RepositoryBudgetFixture, unittest.TestCase):
 
-    def test_preflight_recovery_budget_is_optional_nonnegative_integer(self):
-        self.enable_autonomy()
-        workflow.contract(self.contract)
-        for valid in (0, 2):
-            self.c["autonomy"]["preflight_recovery_retries"] = valid
-            self.save("contract.json", self.c)
-            workflow.contract(self.contract)
-        for invalid in (True, -1, 1.5, "2"):
-            with self.subTest(invalid=invalid):
-                self.c["autonomy"]["preflight_recovery_retries"] = invalid
-                self.save("contract.json", self.c)
-                with self.assertRaisesRegex(ValueError, "preflight_recovery_retries"):
-                    workflow.contract(self.contract)
 
-    def test_contract_requires_explicit_complete_authorization(self):
-        self.enable_autonomy()
-        workflow.contract(self.contract)
-        for field, invalid in (("approved_by", "agent"), ("user_authorization", ""),
-                               ("review_fix_limit", True), ("slice_review_fix_limit", -1),
-                               ("gate_fix_limit", -1), ("technical_retries", 1.5), ("deadline_seconds", 0)):
-            with self.subTest(field=field):
-                original = self.c["autonomy"][field]
-                self.c["autonomy"][field] = invalid
-                self.save("contract.json", self.c)
-                with self.assertRaises(ValueError):
-                    workflow.contract(self.contract)
-                self.c["autonomy"][field] = original
-        self.c["autonomy"].pop("approved_at")
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "autonomy authorization"):
-            workflow.contract(self.contract)
-        self.c["autonomy"] = None
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "autonomy authorization"):
-            workflow.contract(self.contract)
 
-    def test_cross_repo_checker_policy_requires_a_real_boolean_and_operation_bound_checker(self):
-        self.enable_autonomy()
-        self.c["telemetry_policy"] = {"repair_phase_required": True, "cross_repo_checker_binding_required": True}
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "operation-bound checker"):
-            workflow.contract(self.contract)
-        self.c["telemetry_policy"]["agent_checker_required"] = True
-        self.save("contract.json", self.c)
-        workflow.contract(self.contract)
-        self.c["telemetry_policy"]["cross_repo_checker_binding_required"] = "true"
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "cross_repo_checker_binding_required"):
-            workflow.contract(self.contract)
 
-    def test_bound_plan_gap_policy_requires_checker_and_repair_telemetry(self):
-        self.enable_autonomy()
-        self.c["telemetry_policy"] = {"repair_phase_required": True, "agent_plan_gap_required": True}
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "operation-bound checker"):
-            workflow.contract(self.contract)
-        self.c["telemetry_policy"]["agent_checker_required"] = True
-        self.save("contract.json", self.c)
-        workflow.contract(self.contract)
-        self.c["telemetry_policy"]["agent_plan_gap_required"] = "true"
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "agent_plan_gap_required must be boolean"):
-            workflow.contract(self.contract)
 
     def test_preapproved_review_limit_applies_to_transitions_and_audit(self):
         self.enable_autonomy()
@@ -102,22 +35,7 @@ class AutonomousRepositoryBudgetTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "budget exhausted"):
             self.move("edited-unverified", action="plan-gap")
 
-    def test_explicit_zero_budgets_are_honored(self):
-        self.enable_autonomy()
-        self.c["autonomy"].update(review_fix_limit=0, slice_review_fix_limit=0, gate_fix_limit=0, technical_retries=0)
-        self.save("contract.json", self.c)
-        self.ready()
-        budget = workflow.review_budget_status(self.contract, "api")
-        self.assertEqual((0, 0), (budget["limit"], budget["gate_fix_budget"]["limit"]))
-        self.assertTrue(budget["exhausted"])
 
-    def test_future_authorization_cannot_authorize_existing_work(self):
-        self.enable_autonomy()
-        self.c["autonomy"]["approved_at"] = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "authorization postdates lifecycle"):
-            self.move("initialized")
-        self.assertFalse((self.run / "api/state-1.json").exists())
 
     def test_gate_limit_is_applied_and_history_is_audited(self):
         self.enable_autonomy()
@@ -170,37 +88,6 @@ class AutonomousRepositoryBudgetTests(LifecycleFixture, unittest.TestCase):
         result = workflow.review_budget_status(self.contract, "api")
         self.assertEqual((4, 4, 4), (result["limit"], result["remaining_passes"], result["historical_used_passes"]))
 
-    def test_multiple_independent_histories_consume_the_new_authorized_limit(self):
-        self.enable_autonomy()
-        sources, audits = [], {}
-        for number, (used, limit) in enumerate(((2, 8), (2, 4), (0, 0)), 1):
-            run = self.root / f"independent-{number}"
-            run.mkdir()
-            contract = run / "contract.json"
-            contract.write_text(json.dumps({"run_id": run.name, "repos": ["api"],
-                                            "repo_paths": {"api": str(self.repo)},
-                                            "autonomy": {"review_fix_limit": limit}}))
-            history = run / "state.json"
-            history.write_text("{}")
-            source = {"run_id": run.name, "contract_path": str(contract),
-                      "contract_sha256": workflow.sha(contract), "state_path": str(history),
-                      "state_sha256": workflow.sha(history), "used_passes": used}
-            sources.append(source)
-            audits[str(contract)] = {"run_id": run.name, "state_path": str(history),
-                                     "state_sha256": workflow.sha(history), "review_fix_count": used,
-                                     "grants": [], "granted_additional_passes": 0}
-        decision = {"repo": "api", "work_item": "work-1", "approved_by": "user",
-                    "user_authorization": "Reconcile four used passes", "approval_question": "Reconcile?",
-                    "approved_at": "2026-01-01T00:00:00Z", "reason": "Reconcile histories",
-                    "additional_passes": 1, "used_passes": 4, "effective_limit": 9,
-                    "recovery_sources": sources}
-        decision_path = self.save("recovery.json", decision)
-        self.c["budget_continuity"] = [{**decision, "decision_path": decision_path,
-                                        "decision_sha256": workflow.sha(decision_path)}]
-        with patch.object(workflow, "validate_history", side_effect=lambda path, repo, **kw: audits[str(path)]):
-            self.assertEqual(4, workflow.review_budget([], self.contract, self.c, "api")[0])
-            self.c["autonomy"]["review_fix_limit"] = 2
-            self.assertEqual(0, workflow.review_budget([], self.contract, self.c, "api")[0])
 
     def test_gate_limit_counts_predecessor_attempts(self):
         self.c["budget_work_items"] = {"api": "work-1"}

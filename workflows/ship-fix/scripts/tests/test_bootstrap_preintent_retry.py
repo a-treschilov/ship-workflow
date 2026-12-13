@@ -9,10 +9,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_schedule import AutonomousScheduleTests, bootstrap
+from autonomous_schedule_fixtures import AutonomousScheduleFixture, bootstrap
 
 
-class BootstrapPreintentRetryTests(AutonomousScheduleTests):
+class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase):
     def args(self):
         run = self.project / "plans/.fix-runs/automatic"
         repositories = [{"id": "api", "path": str(self.repo)}]

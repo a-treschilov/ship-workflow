@@ -98,27 +98,7 @@ class AutonomousProposalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "next 24 hours"):
             self.compile(deadline_at=(datetime.now(timezone.utc) + timedelta(days=2)).isoformat())
 
-    def test_related_handoff_run_cannot_drop_new_proof_policies(self):
-        current = {"repo_handoffs": [{"producer": "a", "consumer": "b"}],
-                   "telemetry_policy": {"agent_handoff_binding_required": True,
-                                        "local_input_binding_required": True,
-                                        "agent_deliverable_binding_required": True}}
-        old = copy.deepcopy(current)
-        old["telemetry_policy"] = {}
-        self.assertNotEqual(prepare.existing.semantic_contract(current), prepare.existing.semantic_contract(old))
-        current.pop("repo_handoffs")
-        old.pop("repo_handoffs")
-        self.assertEqual(prepare.existing.semantic_contract(current), prepare.existing.semantic_contract(old))
 
-    def test_related_run_ignores_cross_checker_policy_only_without_cross_criteria(self):
-        current = {"criteria": [{"id": "local", "repos": ["a"]}],
-                   "telemetry_policy": {"cross_repo_checker_binding_required": True}}
-        old = copy.deepcopy(current)
-        old["telemetry_policy"] = {}
-        self.assertEqual(prepare.existing.semantic_contract(current), prepare.existing.semantic_contract(old))
-        current["criteria"].append({"id": "shared", "repos": ["a", "b"], "assessment_repo": "b"})
-        old["criteria"] = copy.deepcopy(current["criteria"])
-        self.assertNotEqual(prepare.existing.semantic_contract(current), prepare.existing.semantic_contract(old))
 
     def test_proposal_cannot_replace_user_authorization_or_runtime_policy(self):
         for field in ("autonomy", "repo_paths", "workflow", "telemetry_policy", "plan_sha256", "required_passes", "read_excludes"):
@@ -402,14 +382,6 @@ class AutonomousProposalTests(unittest.TestCase):
         event = setup.workflow.history(self.run / "app")[-1][2]
         source_manifest = json.loads(Path(event["source_manifest"]).read_text())
         self.assertNotIn("private/secret.txt", source_manifest["files"])
-
-    def test_prepare_requires_authorization_before_reading_any_input(self):
-        policy = {"read_excludes": {}, "inherited_read_policy": None}
-        with patch.object(prepare.state, "capture_bytes", side_effect=AssertionError("unexpected read")):
-            with self.assertRaisesRegex(ValueError, "explicit autonomy authorization"):
-                prepare.prepare(self.root, self.run, "ship", "Implement approved plan", "", "2026-01-01T00:00:00Z",
-                                self.repos, policy, self.root / "proposal.json", plan_path=str(self.plan_path))
-        self.assertFalse(self.run.exists())
 
     def test_prepare_cannot_replace_the_proposal_of_an_existing_run(self):
         (self.root / ".agents/workflows").mkdir(parents=True)

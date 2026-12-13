@@ -11,11 +11,27 @@ import os
 from pathlib import Path
 
 
+# The helper must be shared even when this file is loaded through multiple aliases.
+# Key it by installation path so independently installed snapshots stay isolated.
+import _imp
+import sys
+
+_loader_path = Path(__file__).resolve().with_name("module_loader.py")
+_loader_key = "ship_module_loader:" + str(_loader_path)
+_imp.acquire_lock()
+try:
+    _loader = sys.modules.get(_loader_key)
+    if _loader is None:
+        _loader_spec = importlib.util.spec_from_file_location(_loader_key, _loader_path)
+        _loader = importlib.util.module_from_spec(_loader_spec)
+        _loader_spec.loader.exec_module(_loader)
+        sys.modules[_loader_key] = _loader
+finally:
+    _imp.release_lock()
+
+
 def load(name):
-    spec = importlib.util.spec_from_file_location("ship_schedule_" + name, Path(__file__).with_name(name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _loader.load("ship_schedule_" + name, Path(__file__).with_name(name + ".py"))
 
 
 review = load("autonomous_review")
@@ -437,6 +453,6 @@ def completion_status(contract, value):
         scoped = archive_review.scope_status(contract, value, workflow.guarded_sha(path, value))
         if scoped is not None:
             return scoped
-        return {"status": "blocked", "stage": "archive", "reason": "Autonomous plan archival is not implemented",
+        return {"status": "blocked", "stage": "archive", "reason": "Whole-plan coverage review and archival are pending",
                 "certificate_path": str(path)}
     return {"status": "completed", "certificate_path": str(path)}

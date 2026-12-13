@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from test_slice_recovery import workflow
+from lifecycle_context import workflow
 
 path = Path(__file__).resolve().parents[2] / "lib/git_slice_baselines.py"
 spec = importlib.util.spec_from_file_location("ship_test_git_slice_baselines", path)
@@ -18,17 +18,6 @@ spec.loader.exec_module(baselines)
 
 
 class GitSliceBaselinesTests(unittest.TestCase):
-    def test_selects_only_allowed_readable_existing_paths(self):
-        root = str(Path("/tmp/project").resolve())
-        names = workflow.state.PathNames(root, ["src/a/secret.txt"])
-        state = {"kind": "file", "sha256": "fixture", "execute_bits": 0}
-        source = {"files": {"src/a/user.txt": state, "src/a/secret.txt": state,
-                            "src/b/other.txt": state, "src/a/new.txt": workflow.state.MISSING}}
-        facade = SimpleNamespace(state=workflow.state, require=workflow.require, in_scope=workflow.in_scope)
-        self.assertEqual(["src/a/user.txt"], baselines.selected(source, ["src/a/**"], names, [], workflow=facade))
-        with self.assertRaisesRegex(TimeoutError, "baseline selection"):
-            baselines.selected(source, ["src/a/**"], names, [], workflow=facade,
-                               deadline=datetime.now(timezone.utc) - timedelta(seconds=1))
 
     def test_candidate_is_bound_and_detects_backup_tampering(self):
         with tempfile.TemporaryDirectory(dir=os.environ["SHIP_TEST_TMPDIR"]) as scratch:

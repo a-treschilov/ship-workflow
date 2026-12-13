@@ -1,11 +1,13 @@
 """Unregistered work may be attributed only to a unique approved slice."""
 
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_slice_recovery import workflow
+from lifecycle_context import workflow
 
 path = Path(__file__).resolve().parents[2] / "lib/slice_repo_scope_reconciliation.py"
 spec = importlib.util.spec_from_file_location("ship_test_slice_repo_scope_reconciliation", path)
@@ -15,7 +17,9 @@ spec.loader.exec_module(module)
 
 class SliceRepoScopeReconciliationTests(unittest.TestCase):
     def setUp(self):
-        self.root = str(Path("/tmp/project").resolve())
+        temporary = tempfile.TemporaryDirectory(dir=os.environ.get("SHIP_TEST_TMPDIR"))
+        self.addCleanup(temporary.cleanup)
+        self.root = str(Path(temporary.name).resolve())
         self.names = workflow.state.PathNames(self.root)
         self.schedule = {"slices": [{"id": "a", "write_scope": ["src/a/**"]},
                                     {"id": "b", "write_scope": ["src/b/**"]}]}
@@ -94,7 +98,7 @@ class SliceRepoScopeReconciliationTests(unittest.TestCase):
             module.match_expected(changed, {"src/a/old.py": workflow.state.MISSING}, self.names, workflow=workflow)
 
     def test_baseline_is_bound_to_attempt_and_contract(self):
-        value = {"run_id": "run", "repo_paths": {"repo": "/tmp/project"},
+        value = {"run_id": "run", "repo_paths": {"repo": self.root},
                  "telemetry_policy": {"non_git_inventory_required": True}}
         source = self.manifest({"src/a/old.py": {"kind": "file", "sha256": "old"}})
         record = module.observation(value, "repo", "a", "phase-1", "contract", "checkpoint", source,

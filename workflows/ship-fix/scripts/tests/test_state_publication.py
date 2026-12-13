@@ -1,9 +1,6 @@
 """Isolated workflow tests; set SHIP_TEST_TMPDIR to the session scratchpad."""
 
-import copy
 from contextlib import contextmanager
-import importlib.util
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,11 +9,20 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from state_fixtures import SCRIPT, state
 
-from state_fixtures import SCRIPT, StateFixture, finding, state
 
+class StatePublicationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=os.environ["SHIP_TEST_TMPDIR"], prefix="state-publication-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
 
-class StatePublicationTests(StateFixture, unittest.TestCase):
+    def save(self, name, value):
+        path = self.root / name
+        state.write_once(path, value)
+        return path
+
     def test_append_only_conflict_preserves_original(self):
         path = self.save("once.json", {"original": True})
         with self.assertRaises(FileExistsError):
