@@ -13,19 +13,47 @@ and [installer](../install/AGENTS.md). These files are for contributors to this 
 
 ## Local loop
 
+See the [test map](TEST-MAP.md) for the current evidence, integration boundaries and coverage-preserving
+migration procedure.
+
 ```bash
 cd /path/to/ship-workflow
 make test
+make test-unit
+make test-integration
+make test-unclassified
 ```
 
 `make test` runs the complete standard-library `unittest` suite in four isolated processes. Set `JOBS=1`
 for a sequential run or choose another positive worker count with `make test JOBS=2`. Each worker group uses
 a separate temporary `SHIP_TEST_TMPDIR`. Run `make test-fast` for the fast configuration, reporting and
 instruction checks while iterating. Select a module or scenario for changes outside that subset.
-Both make targets precompile workflow and test modules into ignored `__pycache__` directories before running;
+The test make targets precompile workflow and test modules into ignored `__pycache__` directories before running;
 the isolated Python test processes use these caches without writing additional bytecode.
+The runner reports discovery time and, for grouped execution, the ten slowest groups.
+Lifecycle helpers also reuse selected internal modules within each process, keyed by module name and installed
+path. Each standalone helper invocation starts a fresh process and loads its own modules.
+Keep tests independent: create a separate temporary run and restore mocks for every case, so tests can run alone,
+in any order, and concurrently. Cover full lifecycle wiring, real subprocesses, filesystem boundaries, and evidence
+validation with representative integration scenarios. For other variations, start from a minimal valid state and
+exercise the responsible entry point without repeating unrelated phases. Preserve rejection, retry, and evidence
+assertions; do not share mutable run state or weaken lifecycle rules for speed. Compare timings before and after
+changing slow tests and retain integration coverage for each distinct boundary.
+Keep multi-stage lifecycle scenarios separate from unit and focused integration cases, grouped by the behavior
+they exercise. They may span several source modules and are included in the integration selection. The scheduler
+suite uses `test_autonomous_schedule.py` for scenarios, `test_autonomous_schedule_integration.py` for other
+integration cases, and `test_autonomous_schedule_unit.py` for isolated decisions.
+Reviewed whole-module classifications live in `workflows/ship-fix/scripts/tests/suite_categories.py`; classify
+by the actual boundary, including every case returned by custom `load_tests`. Unreviewed or mixed modules remain
+unclassified. `make test-unit` selects reviewed unit modules; `make test-integration` selects integration plus
+unclassified modules; their disjoint union is the complete suite. `make test-unclassified` selects just the
+remaining review backlog. These selections do not change `make test`, `make test-fast`, or CI. The runner also
+accepts `--category unit|integration|unclassified`; it cannot be combined with `--fast`.
 Long isolated test classes may set `ship_test_batch_size` to a positive group size; classes with shared class
-fixtures stay together regardless of that setting.
+fixtures stay together regardless of that setting. A module with custom `load_tests` stays together by default;
+after verifying that every returned test is independent, it may set `ship_test_independent_load_tests = True` to
+use the normal per-class grouping. Module fixtures still keep the whole module together. Do not opt in when
+custom discovery creates state shared by its returned cases.
 For distributed execution, `make test JOBS=2 TEST_ARGS="--batch-size 1 --shard-index 0 --shard-count 128 --discovery-buckets 32"`
 runs one zero-based shard. Run every index from 0 through 127 to cover the complete suite; a single shard is
 not a full test run. `--batch-size` splits tests only when module and class fixtures allow it. Keep shard count,

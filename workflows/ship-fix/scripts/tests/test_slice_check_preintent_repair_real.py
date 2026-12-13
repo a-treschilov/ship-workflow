@@ -16,7 +16,8 @@ class SliceCheckPreintentRepairTests(AutonomousSliceImplementationTests):
             kwargs["technical_retries"] = 2 if after_real_failure else 1
             return original_prepare(*args, **kwargs)
         def fail_once(directory, identifier, argv, cwd, stdin=None, locks=None, *, policy_contract=None, deadline=None):
-            if not first and (not after_real_failure or identifier.endswith("-retry-1")):
+            if (not first and identifier.startswith("auto-slice-pre-review-")
+                    and (not after_real_failure or identifier.endswith("-retry-1"))):
                 first["id"] = identifier
                 launch = {"schema_version": 1, "id": identifier, "argv": argv, "cwd": str(cwd),
                           "stdin_sha256": None, "locks": locks, "policy_contract": policy_contract}

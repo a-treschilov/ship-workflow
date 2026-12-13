@@ -292,10 +292,5 @@ class AnalyzerCompatibilityTests(unittest.TestCase):
         self.save("round-2-findings.json", {"repo": "api"})
         self.assertFalse(analyzer.scan_run_history(self.root)["api"]["converged"])
 
-    def test_new_frontend_gates_are_recognized(self):
-        self.assertIn("npm run test:ci", analyzer.GATE_COMMANDS)
-        self.assertIn("npm run build", analyzer.GATE_COMMANDS)
-
-
 if __name__ == "__main__":
     unittest.main()

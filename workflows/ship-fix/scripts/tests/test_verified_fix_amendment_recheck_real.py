@@ -9,7 +9,7 @@ import time
 import unittest
 
 from test_agent_assessment import AgentAssessmentTests, auto, workflow
-from test_autonomous_schedule import schedule
+from autonomous_schedule_fixtures import schedule
 
 
 class VerifiedFixAmendmentRecheckTests(AgentAssessmentTests):

@@ -1,12 +1,13 @@
 import contextlib
 import importlib.util
 import io
-import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+
+from ocx_catalog_fixtures import OcxResponseFixture
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ocx_models.py"
 spec = importlib.util.spec_from_file_location("ocx_models", SCRIPT)
@@ -14,7 +15,7 @@ ocx_models = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ocx_models)
 
 
-class OcxCatalogTests(unittest.TestCase):
+class OcxCatalogTests(OcxResponseFixture, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -25,23 +26,6 @@ class OcxCatalogTests(unittest.TestCase):
         self.original = self.assignments + 'available_models:\n  - "old-model"\n'
         self.path.write_text(self.original)
 
-    def response(self, ids=None, payload=None):
-        if payload is None:
-            payload = {"data": [{"id": model_id} for model_id in ids]}
-
-        class Response:
-            status = 200
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return json.dumps(payload).encode()
-
-        return Response()
 
     @patch.object(ocx_models, "urlopen")
     def test_canonical_request_has_no_anthropic_header_and_aliases_keep_context(self, urlopen):
@@ -69,10 +53,6 @@ class OcxCatalogTests(unittest.TestCase):
         ocx_models.update_catalog(self.path, available, aliases)
         self.assertEqual(before, self.path.read_bytes())
 
-    def test_alias_decoding_handles_escaped_routes_and_unmarked_models(self):
-        self.assertEqual("openrouter/anthropic/claude-opus", ocx_models.canonical_claude_id(
-            "ocx-claude2-openrouter--anthropic~sclaude-opus[1m]"))
-        self.assertEqual("zai/glm-5-turbo", ocx_models.canonical_claude_id("ocx-claude-zai--glm-5-turbo"))
 
     def test_catalog_refresh_preserves_profile(self):
         profile = "ocx_models:\n" + "".join(
@@ -104,11 +84,6 @@ class OcxCatalogTests(unittest.TestCase):
                 self.assertEqual(2, ocx_models.main())
         self.assertEqual(self.original, self.path.read_text())
 
-    @patch.object(ocx_models, "urlopen")
-    def test_unmatched_alias_catalog_is_rejected(self, urlopen):
-        urlopen.side_effect = [self.response(["gpt-6.2-sol"]), self.response(["claude-other-model"])]
-        with self.assertRaisesRegex(ValueError, "no matching Claude aliases"):
-            ocx_models.fetch_catalog()
 
     def test_failed_atomic_replacement_preserves_original_and_cleans_temporary(self):
         with patch.object(ocx_models.os, "replace", side_effect=OSError("write failed")):

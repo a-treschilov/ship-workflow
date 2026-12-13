@@ -7,10 +7,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_gate_repair import AutonomousGateRepairTests, gate_repair, gate_repair_script, workflow
+from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, gate_repair_script, workflow
 
 
-class PreReviewPreintentRepairTests(AutonomousGateRepairTests):
+class PreReviewPreintentRepairTests(AutonomousGateRepairFixture, unittest.TestCase):
     def test_failed_check_after_launch_retry_is_repaired_and_audited(self):
         check = self.c["pre_review_checks"]["api"][0]
         check.pop("command")

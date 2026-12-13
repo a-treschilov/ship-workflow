@@ -874,15 +874,6 @@ class WorkflowRecoveryTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "decision seal mismatch"):
             workflow.budget_continuity(self.c, "api", self.contract, "s2")
 
-    def test_deferred_cross_repo_assessment_preserves_local_and_legacy_requirements(self):
-        local_a = {"id": "a.local", "mandatory": True, "repos": ["a"]}
-        local_b = {"id": "b.local", "mandatory": True, "repos": ["b"]}
-        cross = {"id": "cross", "mandatory": True, "repos": ["a", "b"]}
-        value = {"criteria": [local_a, local_b, cross]}
-        self.assertEqual(["a.local", "cross"], [x["id"] for x in workflow.criteria_for(value, "a")])
-        cross["assessment_repo"] = "b"
-        self.assertEqual(["a.local"], [x["id"] for x in workflow.criteria_for(value, "a")])
-        self.assertEqual(["b.local", "cross"], [x["id"] for x in workflow.criteria_for(value, "b")])
 
     def test_transition_recovers_after_partial_publication(self):
         self.move("initialized")

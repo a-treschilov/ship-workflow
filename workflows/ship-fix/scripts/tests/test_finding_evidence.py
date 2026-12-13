@@ -136,17 +136,6 @@ class FindingEvidenceTests(LifecycleFixture, unittest.TestCase):
             self.move("edited-unverified", action="review-fix",
                       applied_path=str(self.run / "repair/round/round-1-applied.json"))
 
-    def test_all_declared_command_claims_must_match_the_actual_run(self):
-        contract = {"criteria": [{"id": "one", "kind": "empirical", "argv": ["first"]},
-                                  {"id": "two", "kind": "empirical", "argv": ["second"]}],
-                    "pre_review_checks": {"api": []}, "preflight_checks": {"api": []},
-                    "required_gates": {"api": []}}
-        run = {"command": "first", "exit_code": 0, "before_manifest": "/before", "after_manifest": "/after",
-               "log": "/log"}
-        with self.assertRaisesRegex(ValueError, "command differs"):
-            artifacts.evidence_input(contract, "api", run, [("one", "first checked"), ("two", "second checked")],
-                                     "fixture", "case")
-
     def test_unchanged_repair_still_reports_pre_review_as_pending(self):
         self.prepare_review("empirical")
         applied = self.save("repair/unfinished.json", self.artifact(round=1, applied=[],

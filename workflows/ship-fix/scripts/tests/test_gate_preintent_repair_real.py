@@ -5,10 +5,10 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_gate_repair import AutonomousGateRepairTests, gate_repair, gate_repair_script, workflow
+from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, gate_repair_script, workflow
 
 
-class GatePreintentRepairTests(AutonomousGateRepairTests):
+class GatePreintentRepairTests(AutonomousGateRepairFixture, unittest.TestCase):
     def test_failed_gate_after_launch_retry_is_repaired_and_audited(self):
         self.reviewed()
         self.executable.write_text(gate_repair_script("gate-repair-id"))

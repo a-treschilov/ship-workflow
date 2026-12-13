@@ -74,6 +74,9 @@ the gap and obtain scope approval; do not silently leave it stale and do not cla
 
 ```bash
 make test-fast  # quick feedback while iterating
+make test-unit  # reviewed unit modules
+make test-integration  # integration and not-yet-classified tests
+make test-unclassified  # cases still awaiting classification
 make test       # complete suite, four processes by default
 make test JOBS=1  # sequential diagnosis
 

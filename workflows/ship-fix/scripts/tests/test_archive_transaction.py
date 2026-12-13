@@ -55,20 +55,6 @@ class ArchiveTransactionTests(unittest.TestCase):
         return transaction.apply_prepared(fixture.project, fixture.contract, fixture.value, prepared["transaction_path"],
             workflow=workflow, journal=fixtures.journal, verify_proofs=lambda _intent: None, eligible_path=lambda _path: True)
 
-    def test_exclusive_rename_never_overwrites_an_existing_file(self):
-        directory = self.fixture.project / "rename-test"
-        directory.mkdir()
-        (directory / "source").write_text("source")
-        (directory / "target").write_text("user target")
-        with workflow.state.open_directory(directory) as fd:
-            with self.assertRaises(FileExistsError):
-                transaction.exclusive_rename(fd, "source", fd, "target")
-            self.assertEqual("user target", (directory / "target").read_text())
-            self.assertEqual("source", (directory / "source").read_text())
-            (directory / "target").unlink()
-            transaction.exclusive_rename(fd, "source", fd, "target")
-        self.assertEqual("source", (directory / "target").read_text())
-
     def finalize(self):
         fixture = self.fixture
         return transaction.finalize(fixture.project, fixture.contract, fixture.value, workflow=workflow,

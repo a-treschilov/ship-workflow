@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from test_slice_recovery import workflow
+from lifecycle_context import workflow
 
 path = Path(__file__).resolve().parents[2] / "lib/git_initial_slice_author.py"
 spec = importlib.util.spec_from_file_location("ship_test_git_initial_slice_author", path)

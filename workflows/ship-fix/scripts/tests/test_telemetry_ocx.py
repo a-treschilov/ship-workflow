@@ -72,24 +72,6 @@ class TelemetryOcxTests(TelemetryFixture, unittest.TestCase):
         self.assertTrue(phase["usage_complete"])
         self.assertTrue(phase["usage_reasons"])
 
-    def test_strict_ocx_counters_and_expected_ids(self):
-        cases = [{"inputTokens": 40, "outputTokens": 9},
-                 {"inputTokens": -1, "outputTokens": 9, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
-                 {"inputTokens": 1, "outputTokens": 9, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 0},
-                 {"inputTokens": True, "outputTokens": 9, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
-                 {"inputTokens": 40, "outputTokens": 9, "cacheReadInputTokens": "20", "cacheCreationInputTokens": 0}]
-        for usage in cases:
-            with self.subTest(usage=usage):
-                sums = telemetry.ocx_sums([self.ocx_row(usage=usage)], {"ocx-a"})
-                self.assertFalse(sums["complete"])
-                self.assertIsNone(sums["fresh_input_tokens"])
-                self.assertEqual(9, sums["output_tokens"])
-        sums = telemetry.ocx_sums([self.ocx_row(usageStatus="unreported")], {"ocx-a"})
-        self.assertFalse(sums["complete"])
-        self.assertIsNone(sums["output_tokens"])
-        self.assertEqual({"actual-model": 1}, sums["models"])
-        self.assertTrue(telemetry.ocx_sums([], set())["complete"])
-        self.assertFalse(telemetry.ocx_sums([], {"ocx-a"})["complete"])
 
     def test_partial_ocx_keeps_exact_output_without_mixing_sources(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z")

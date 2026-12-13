@@ -15,10 +15,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_schedule import AutonomousScheduleTests, supervisor, workflow
+from autonomous_schedule_fixtures import AutonomousScheduleFixture, supervisor, workflow
 
 
-class SupervisorDeadlineGuardTests(AutonomousScheduleTests):
+class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase):
     def exercise_stuck_helper(self, action):
         seconds = 30 if action.startswith("deadline") or action in {"guard-crash", "guard-freeze-deadline"} else 120
         self.c["autonomy_deadline_at"] = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()

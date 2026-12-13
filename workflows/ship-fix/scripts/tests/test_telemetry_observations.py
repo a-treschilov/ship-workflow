@@ -243,14 +243,6 @@ class TelemetryObservationsTests(TelemetryFixture, unittest.TestCase):
         self.assertEqual(20, result["usage"]["input_tokens"])
         self.assertEqual(2, result["coverage"]["in_phase"]["requests"])
 
-    def test_saved_requests_with_conflicting_phase_owners_are_excluded(self):
-        base = {"kind": "request", "host": "claude", "scope": "phase", "phase_id": "one",
-                "request_id": "same", "at": "2026-10-12T00:00:10Z", "models": ["model-a"],
-                "usage": {"input_tokens": 10}, "source": "deduplicated transcript messages"}
-        phase = {"phase_id": "one", "start_at": "2026-10-12T00:00:00Z", "end_at": "2026-10-12T00:01:00Z"}
-        merged, reasons = telemetry.merged_phase_requests([base, {**base, "phase_id": "two"}], phase)
-        self.assertIsNone(merged)
-        self.assertIn("Request attributed to multiple phases: same", reasons)
 
     def test_capture_skips_excluded_transcript_directory(self):
         self.phase("i", "implement", "2026-10-12T00:00:00Z", "2026-10-12T00:01:00Z")

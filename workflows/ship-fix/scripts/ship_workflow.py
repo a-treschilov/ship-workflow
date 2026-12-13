@@ -29,13 +29,29 @@ slicer = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(slicer)
 
 
+# The helper must be shared even when this file is loaded through multiple aliases.
+# Key it by installation path so independently installed snapshots stay isolated.
+import _imp
+import sys
+
+_loader_path = Path(__file__).resolve().parent.parent / "lib" / "module_loader.py"
+_loader_key = "ship_module_loader:" + str(_loader_path)
+_imp.acquire_lock()
+try:
+    _loader = sys.modules.get(_loader_key)
+    if _loader is None:
+        _loader_spec = importlib.util.spec_from_file_location(_loader_key, _loader_path)
+        _loader = importlib.util.module_from_spec(_loader_spec)
+        _loader_spec.loader.exec_module(_loader)
+        sys.modules[_loader_key] = _loader
+finally:
+    _imp.release_lock()
+
+
 def _load_internal(name):
     """Load a bundled domain module beside the installed helper directory."""
     path = Path(__file__).resolve().parent.parent / "lib" / (name + ".py")
-    spec = importlib.util.spec_from_file_location("workflow_" + name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _loader.load("workflow_" + name, path)
 
 
 scope = _load_internal("scope")

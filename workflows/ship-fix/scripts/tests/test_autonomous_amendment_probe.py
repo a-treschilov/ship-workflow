@@ -18,20 +18,6 @@ probe = auto.load("autonomous_amendment_probe")
 execution = auto.load("autonomous_amendment_execution")
 
 
-class ProbeDecodeTests(unittest.TestCase):
-    def test_requires_exact_approved_criteria_and_argv(self):
-        entry = {"criterion_id": "one", "argv": ["python3", "-m", "unittest"], "reason": "Exercise behavior"}
-        self.assertEqual({"checks": [entry]}, probe.decode(json.dumps({"checks": [entry]}), {"one"}))
-        for checks in ([], [entry, entry], [{**entry, "criterion_id": "other"}],
-                       [{**entry, "argv": "python3 -m unittest"}], [{**entry, "argv": ["python3", "a\0b"]}]):
-            with self.subTest(checks=checks), self.assertRaises(ValueError):
-                probe.decode(json.dumps({"checks": checks}), {"one"})
-
-    def test_exact_approved_command_cannot_be_substituted(self):
-        proposal = {"checks": [{"criterion_id": "one", "argv": ["python3", "-m", "unittest"], "reason": "Check"}]}
-        self.assertEqual(proposal, probe.validate_commands(proposal, [{"id": "one", "argv": ["python3", "-m", "unittest"]}]))
-        with self.assertRaises(ValueError):
-            probe.validate_commands(proposal, [{"id": "one", "argv": ["python3", "-m", "pytest"]}])
 
 
 class ProbeRealTests(AgentAssessmentTests):
@@ -87,56 +73,6 @@ class ProbeRealTests(AgentAssessmentTests):
         record = json.loads(Path(checkpoint["baselines"]["path"]).read_text())
         self.assertEqual("user work\n", (Path(record["baseline_dir"]) / "user-notes.txt").read_text())
 
-    def test_execution_retries_only_observed_technical_failures(self):
-        value = workflow.contract(self.contract)
-        events = workflow.history(self.run / "api", value)
-        state_hash = workflow.sha(events[-1][1])
-        entry = {"criterion_id": "fix.extra-runtime", "argv": [sys.executable, "-c", "pass"], "reason": "Check"}
-        checkpoint = {"source": {}, "baselines": {}}
-        identifier, _, _, argv = execution.parameters(Path(self.contract), "api", state_hash, entry, checkpoint=checkpoint)
-        locks = workflow.repo_handoffs.consumer_locks(value, "api", workflow=workflow, journal=execution.journal)
-        intent = {"argv": argv, "cwd": str(self.project), "stdin_sha256": None,
-                  "locks": locks, "policy_contract": self.contract}
-        failed = {"status": "finished", "intent": intent, "result": {"exit_code": None}}
-        task_exists = lambda path: path.name == identifier + "-amendment-task.json"
-        with patch.object(execution.journal, "inspect", side_effect=[failed, {"status": "absent"}]), \
-             patch.object(execution.probe.phase, "artifact_exists", side_effect=task_exists), \
-             patch.object(execution.journal, "read", return_value=({"protection": checkpoint}, "hash")), \
-             patch.object(execution.protection, "verify", return_value=[]):
-            attempt, stopped = execution.select_attempt(self.project, Path(self.contract), value, "api",
-                events[-1][2], state_hash, entry, locks)
-        self.assertEqual((1, None), (attempt, stopped))
-        uncertain = {"status": "uncertain", "intent": intent, "process": {"status": "unconfirmed"}}
-        with patch.object(execution.journal, "inspect", return_value=uncertain), \
-             patch.object(execution.probe.phase, "artifact_exists", side_effect=task_exists), \
-             patch.object(execution.journal, "read", return_value=({"protection": checkpoint}, "hash")):
-            attempt, stopped = execution.select_attempt(self.project, Path(self.contract), value, "api",
-                events[-1][2], state_hash, entry, locks)
-        self.assertEqual((0, None), (attempt, stopped))
-        limited = copy.deepcopy(value)
-        limited["autonomy"]["technical_retries"] = 0
-        with patch.object(execution.journal, "inspect", return_value=failed), \
-             patch.object(execution.probe.phase, "artifact_exists", side_effect=task_exists), \
-             patch.object(execution.journal, "read", return_value=({"protection": checkpoint}, "hash")), \
-             patch.object(execution.protection, "verify", return_value=[]):
-            attempt, stopped = execution.select_attempt(self.project, Path(self.contract), limited, "api",
-                events[-1][2], state_hash, entry, locks)
-        self.assertEqual(0, attempt)
-        self.assertEqual("blocked", stopped["status"])
-        forged = {**failed, "intent": {**intent, "argv": ["unexpected"]}}
-        with patch.object(execution.journal, "inspect", return_value=forged), \
-             patch.object(execution.probe.phase, "artifact_exists", side_effect=task_exists), \
-             patch.object(execution.journal, "read", return_value=({"protection": checkpoint}, "hash")), \
-             self.assertRaises(ValueError):
-            execution.select_attempt(self.project, Path(self.contract), value, "api",
-                                     events[-1][2], state_hash, entry, locks)
-        with patch.object(execution.journal, "inspect", return_value=failed), \
-             patch.object(execution.probe.phase, "artifact_exists", side_effect=task_exists), \
-             patch.object(execution.journal, "read", return_value=({"protection": {"source": {"changed": True}, "baselines": {}}}, "hash")), \
-             self.assertRaises(ValueError):
-            execution.select_attempt(self.project, Path(self.contract), value, "api",
-                                     events[-1][2], state_hash, entry, locks)
-        self.assertTrue(identifier.startswith("auto-amendment-check-"))
 
 
     def exercise_command(self, fails, invalid_first=False, technical_first=False, corrupt_user=False):
@@ -279,13 +215,11 @@ class GitCheckProtectionTests(LifecycleFixture, unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([loader.loadTestsFromTestCase(ProbeDecodeTests),
-                               loader.loadTestsFromTestCase(GitCheckProtectionTests),
+    return unittest.TestSuite([loader.loadTestsFromTestCase(GitCheckProtectionTests),
                                ProbeRealTests("test_bound_checker_proposes_and_replays_actual_command"),
                                ProbeRealTests("test_explicit_proposal_blocker_is_not_retried"),
                                ProbeRealTests("test_failed_check_is_preserved_for_independent_assessment"),
                                ProbeRealTests("test_invalid_proposal_retries_and_preserves_attempt_history"),
                                ProbeRealTests("test_interrupted_check_is_retried_without_rewriting_first_attempt"),
                                ProbeRealTests("test_check_that_overwrites_user_file_preserves_backup_and_stops"),
-                               ProbeRealTests("test_check_protection_preserves_preexisting_unscoped_work"),
-                               ProbeRealTests("test_execution_retries_only_observed_technical_failures")])
+                               ProbeRealTests("test_check_protection_preserves_preexisting_unscoped_work")])

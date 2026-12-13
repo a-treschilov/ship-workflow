@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve()
 INSTALLED = HERE.parents[4].name == ".agents"
@@ -59,10 +60,12 @@ class ShipAgentsTests(unittest.TestCase):
             line(requestId="ocx-0002", status=200, usage={"inputTokens": 6000, "outputTokens": 0}),
             line(requestId="ocx-0003", status=200, usage={"inputTokens": 7000, "outputTokens": 20}),
         ]) + "\n")
+        override = patch.object(agents.telemetry, "OCX_LOG", self.ocx)
+        override.start()
+        self.addCleanup(override.stop)
 
     def run_main(self):
         target = self.root / "out.json"
-        agents.telemetry.OCX_LOG = self.ocx
         self.assertEqual(0, agents.main(["--subagents", str(self.subagents), "--ocx", str(self.ocx),
                                          "--agent-type", "implementer", "--json", str(target)]))
         return json.loads(target.read_text())["agents"]
@@ -97,7 +100,6 @@ class ShipAgentsTests(unittest.TestCase):
     def test_refuses_to_overwrite_output(self):
         target = self.root / "exists.json"
         target.write_text("{}")
-        agents.telemetry.OCX_LOG = self.ocx
         with self.assertRaises(SystemExit):
             agents.main(["--subagents", str(self.subagents), "--ocx", str(self.ocx), "--json", str(target)])
 

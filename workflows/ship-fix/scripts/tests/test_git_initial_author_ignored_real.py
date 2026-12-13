@@ -19,7 +19,7 @@ class GitInitialAuthorIgnoredTests(GitInitialAuthorReconciliationTests):
 
     def test_initial_author_can_directly_adopt_its_ignored_edit(self):
         (self.repo / "new-file.txt").write_text("original user work\n")
-        self.test_auto_completes_verified_fix_after_revising_invalid_proposal(adopt=True)
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal(adopt=True)
 
 
 def load_tests(loader, tests, pattern):

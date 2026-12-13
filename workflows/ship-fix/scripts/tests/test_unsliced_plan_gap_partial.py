@@ -4,7 +4,7 @@ import unittest
 import time
 from unittest.mock import patch
 
-import test_autonomous_gate_repair as gate_tests
+import autonomous_gate_repair_fixtures as gate_tests
 from test_unsliced_gate_partial_reproduction import UnslicedGatePartialTests
 
 
@@ -24,7 +24,7 @@ class UnslicedPlanGapPartialTests(UnslicedGatePartialTests):
             return result
         with patch.object(gate_tests, "gate_repair_script", return_value=script), \
              patch.object(gate_tests.gate_repair.gates, "advance", side_effect=wait_for_gate):
-            self.test_plan_gap_repair_is_bound_to_checker_and_charged_to_review_budget()
+            self.exercise_plan_gap_repair_is_bound_to_checker_and_charged_to_review_budget()
 
 
 def load_tests(loader, tests, pattern):

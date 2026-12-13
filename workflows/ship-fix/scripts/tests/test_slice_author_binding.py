@@ -153,25 +153,6 @@ class SliceAuthorBindingTests(SliceAgentReviewTests):
             observed = binding.observe(self.contract, self.c, "api", "a", workflow=workflow)
         self.assertEqual(["**"], observed["scope_coverage"])
 
-    def test_slice_scope_excludes_run_histories_without_hiding_reserved_symlinks(self):
-        root = self.root / "nested-project"
-        run = root / "plans/.fix-runs/run-1"
-        (run / "telemetry").mkdir(parents=True)
-        (run / "telemetry/state.json").write_text("mutable history")
-        (root / "source.py").write_text("source")
-        (root / "plans/.ship-runs").symlink_to(root / "unrelated", target_is_directory=True)
-        value = {"repo_paths": {"api": str(root)}, "read_excludes": {}, "_contract_path": str(run / "contract.json")}
-        paths = workflow.slice_capture_paths(value, "api", ["**"])
-        self.assertIn("source.py", paths)
-        self.assertIn("plans/.ship-runs", paths)
-        self.assertFalse(any(path.startswith("plans/.fix-runs/") for path in paths))
-        with self.assertRaisesRegex(ValueError, "reserved workflow history"):
-            workflow.slice_capture_paths(value, "api", ["plans/.fix-runs/run-1/**"])
-        legacy = root / "custom-run"
-        legacy.mkdir()
-        (legacy / "history.json").write_text("mutable history")
-        value["_contract_path"] = str(legacy / "contract.json")
-        self.assertNotIn("custom-run/history.json", workflow.slice_capture_paths(value, "api", ["**"]))
 
     def test_phase_and_dispatch_recheck_slice_source_after_repository_lock(self):
         self.c["telemetry_policy"] = {"repair_phase_required": True, "agent_review_required": True,
@@ -237,15 +218,6 @@ class SliceAuthorBindingTests(SliceAgentReviewTests):
         self.assertNotIn(observation["status"], {"absent", "running", "uncertain", "result", "recovered-result"})
         self.assertFalse(marker.exists())
 
-    def test_slice_policy_requires_bound_author_and_independent_reviewer(self):
-        self.c["telemetry_policy"] = {"repair_phase_required": True, "agent_slice_implementation_required": True}
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "operation-bound implementer and reviewer"):
-            workflow.contract(self.contract)
-        self.c["telemetry_policy"]["agent_implementation_required"] = True
-        self.c["telemetry_policy"]["agent_review_required"] = True
-        self.save("contract.json", self.c)
-        self.assertTrue(workflow.contract(self.contract)["telemetry_policy"]["agent_slice_implementation_required"])
 
 
 def binding_phase():

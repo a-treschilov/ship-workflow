@@ -19,16 +19,16 @@ class GitInitialAuthorGeneratedOutputTests(GitInitialAuthorReconciliationTests):
         self.automatic_check_code = "from pathlib import Path; Path('generated.log').write_text('test output\\n')"
 
     def test_ignored_gate_output_does_not_block_the_run(self):
-        self.test_auto_completes_verified_fix_after_revising_invalid_proposal()
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal()
         self.assert_protected_baseline()
 
     def test_ignored_gate_output_is_not_attributed_to_the_author_retry(self):
-        self.test_auto_completes_verified_fix_after_revising_invalid_proposal(reconcile=True)
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal(reconcile=True)
         self.assert_protected_baseline()
 
     def test_unregistered_protected_edit_does_not_destroy_original_content(self):
         self.overwrite_protected = True
-        self.test_auto_completes_verified_fix_after_revising_invalid_proposal()
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal()
         run = self.project / "plans/.fix-runs/from-automatic-input"
         starts = [json.loads(path.read_text()) for path in (run / "telemetry").glob("auto-implement-*-start.json")
                   if "-retry-" not in path.name]

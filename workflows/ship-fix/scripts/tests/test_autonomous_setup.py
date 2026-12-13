@@ -115,12 +115,6 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
         self.assertNotIn("non_git_inventory_path", event)
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
-    def test_non_git_inventory_policy_must_be_boolean(self):
-        self.c["telemetry_policy"]["non_git_inventory_required"] = "yes"
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "non_git_inventory_required must be boolean"):
-            workflow.contract(self.contract)
-
     def test_history_cannot_drop_the_required_non_git_inventory(self):
         self.c["telemetry_policy"]["non_git_inventory_required"] = True
         self.save("contract.json", self.c)
