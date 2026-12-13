@@ -19,7 +19,7 @@ class GitInitialAuthorProjectRootTests(GitInitialAuthorReconciliationTests):
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
 
     def test_completed_git_author_reconciles_with_in_repo_history(self):
-        self.test_auto_completes_verified_fix_after_revising_invalid_proposal(reconcile=True)
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal(reconcile=True)
 
 
 def load_tests(loader, tests, pattern):

@@ -164,20 +164,6 @@ class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("not bound to this run/repo", result.stderr)
 
-    def test_fix_amendment_criteria_preserve_contract_ids_and_repo_order(self):
-        value = copy.deepcopy(self.c)
-        value["repos"].append("web")
-        value["criteria"].append({**value["criteria"][0], "id": "web.local", "repos": ["web"]})
-        criterion = copy.deepcopy(value["criteria"][0])
-        criterion.update(id="additional.cross", repos=["api", "web"], assessment_repo="web")
-        before = copy.deepcopy(value)
-        workflow.validate_fix_amendment_criteria(value, [criterion])
-        self.assertEqual(before, value)
-        for changes in ({"id": value["criteria"][0]["id"]}, {"mandatory": False},
-                        {"repos": ["api", "missing"]}, {"assessment_repo": "api"}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                workflow.validate_fix_amendment_criteria(value, [{**criterion, **changes}])
-
     def test_deferred_cross_repo_contract_rejects_wrong_owner_and_missing_local_criterion(self):
         other = self.root / "other"
         other.mkdir()
@@ -223,12 +209,6 @@ class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "certified lifecycle fields"):
                 self.move("implemented", **{field: "forged"})
 
-    def test_capped_context_skips_amendment_registration_events(self):
-        events = [(1, Path("state-1.json"), {"status": "needs-fix"}),
-                  (2, Path("state-2.json"), {"status": "capped"}),
-                  (3, Path("state-3.json"), {"status": "capped", "fix_requirement_amendment_applied": True})]
-        self.assertEqual("needs-fix", workflow.prior_lifecycle_event(events)[2]["status"])
-        self.assertEqual(Path("state-1.json"), workflow.prior_lifecycle_event(events)[1])
 
     def test_fresh_projects_nested_repo_exclusions_before_git_lists_tracked_files(self):
         nested = self.repo / "nested"

@@ -6,11 +6,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_gate_repair import AutonomousGateRepairTests, gate_repair, gate_repair_script
+from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, gate_repair_script
 from lifecycle_context import workflow
 
 
-class UnslicedGatePartialTests(AutonomousGateRepairTests):
+class UnslicedGatePartialTests(AutonomousGateRepairFixture, unittest.TestCase):
     def finish_step(self, module, **kwargs):
         args = (self.project, self.contract, "api", "codex", str(self.executable))
         result = module.advance(*args, verify_models=False, **kwargs)

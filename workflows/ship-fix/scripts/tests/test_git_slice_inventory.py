@@ -1,11 +1,13 @@
 """Git reconciliation must not infer ownership of pre-existing user work."""
 
 import importlib.util
+import os
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from test_slice_recovery import workflow
+from lifecycle_context import workflow
 
 path = Path(__file__).resolve().parents[2] / "lib/git_slice_inventory.py"
 spec = importlib.util.spec_from_file_location("ship_test_git_slice_inventory", path)
@@ -15,7 +17,9 @@ spec.loader.exec_module(inventory)
 
 class GitSliceInventoryTests(unittest.TestCase):
     def setUp(self):
-        self.root = str(Path("/tmp/project").resolve())
+        temporary = tempfile.TemporaryDirectory(dir=os.environ.get("SHIP_TEST_TMPDIR"))
+        self.addCleanup(temporary.cleanup)
+        self.root = str(Path(temporary.name).resolve())
         self.names = workflow.state.PathNames(self.root)
         self.facade = SimpleNamespace(state=workflow.state, require=workflow.require, in_scope=workflow.in_scope,
                                       guard_path=lambda *args: None)

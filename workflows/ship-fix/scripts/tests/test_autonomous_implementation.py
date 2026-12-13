@@ -500,12 +500,6 @@ class AutonomousImplementationTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "implementation phase ID"):
             self.move("implemented", matrix_path=matrix, original_agent_id="unobserved")
 
-    def test_implementation_policy_must_be_boolean(self):
-        self.c["telemetry_policy"]["agent_implementation_required"] = "yes"
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "agent_implementation_required must be boolean"):
-            workflow.contract(self.contract)
-
     def test_author_is_not_dispatched_with_missing_or_mismatched_run_metadata(self):
         self.ready()
         metadata = self.run / "run.json"

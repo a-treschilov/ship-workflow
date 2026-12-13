@@ -6,7 +6,7 @@ import unittest
 from lifecycle_context import workflow
 from test_git_worktree_review_repair_real import GitWorktreeReviewRepairTests
 from test_gate_repair_preintent_reproduction import GateRepairPreintentTests
-from test_autonomous_gate_repair import gate_repair
+from autonomous_gate_repair_fixtures import gate_repair
 
 
 class GitGateAuthorPreintentTests(GateRepairPreintentTests):

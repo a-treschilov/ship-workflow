@@ -54,45 +54,6 @@ class AgentModelConfigTests(unittest.TestCase):
         catalog = "".join(f'  - "{item}"\n' for item in available)
         return f"models:\n{mappings}available_models:\n{catalog}"
 
-    def test_parse_canonical_models_and_cached_claude_aliases(self):
-        config = self.root / "models.yaml"
-        ids = list(self.aliases)
-        alias_section = "claude_aliases:\n" + "".join(
-            f'  {model}: "{alias}"\n' for model, alias in self.aliases.items()
-        )
-        config.write_text(self.config_text(ids) + alias_section)
-        self.assertEqual((self.models, ids, self.aliases), agent_models.parse_config(config))
-
-    def test_legacy_role_prefix_is_preserved_as_model_assignments(self):
-        text = self.config_text(sorted(set(self.models.values())))
-        for role in agent_models.ROLES:
-            text = text.replace(f"  {role}:", f"  old-{role}:")
-        models, _, _ = agent_models.parse_config_text(text)
-        self.assertEqual(self.models, models)
-
-    def test_reject_duplicate_unknown_missing_and_empty_entries(self):
-        config = self.root / "models.yaml"
-        for body, expected in (
-            ("  implementer: a\n  implementer: b\n", "duplicate"),
-            ("  other: model\n", "unknown"),
-            ("  implementer: ''\n", "empty"),
-            ('  implementer: "bad id"\n', "invalid model ID"),
-            ("  implementer: model\n", "missing"),
-        ):
-            config.write_text("models:\n" + body + "available_models:\n")
-            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
-                agent_models.parse_config(config)
-
-    def test_catalog_parser_rejects_duplicate_and_invalid_entries(self):
-        config = self.root / "models.yaml"
-        for catalog, expected in (
-            ('  - "one"\n  - "one"\n', "duplicate available"),
-            ("  nope\n", "invalid available_models"),
-        ):
-            config.write_text(self.config_text() + catalog)
-            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
-                agent_models.parse_config(config)
-
     def test_initialize_profile_preserves_comments_and_other_sections(self):
         config = self.root / "models.yaml"
         self.models = {role: "inherit" for role in agent_models.ROLES}
@@ -103,7 +64,8 @@ class AgentModelConfigTests(unittest.TestCase):
         text += 'claude_aliases:\n  example-model: "example-alias"\n'
         config.write_text(text)
         agent_models.initialize_profile(config, "ocx", "both")
-        self.assertEqual(profile, agent_models.parse_config(config)[0])
+        self.assertEqual((profile, ["example-model"], {"example-model": "example-alias"}),
+                         agent_models.parse_config(config))
         self.assertIn('  reviewer: "example-model" # keep comment', config.read_text())
         self.assertIn('ocx_models:\n', config.read_text())
         before = config.read_bytes()

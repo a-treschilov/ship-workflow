@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from lifecycle_context import workflow
-from test_autonomous_gate_repair import gate_repair
+from autonomous_gate_repair_fixtures import gate_repair
 from test_unsliced_gate_partial_reproduction import UnslicedGatePartialTests
 
 

@@ -8,10 +8,14 @@ import sys
 import time
 import unittest
 
-from test_autonomous_gate_repair import AutonomousGateRepairTests, gate_repair, gate_repair_script, workflow
+from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, gate_repair_script, workflow
+
+ship_test_independent_load_tests = True
 
 
-class AmendmentPlanGapRealTests(AutonomousGateRepairTests):
+class AmendmentPlanGapRealTests(AutonomousGateRepairFixture, unittest.TestCase):
+    ship_test_batch_size = 1
+
     def evidence(self, identifier, *args, **kwargs):
         path = super().evidence(identifier, *args, **kwargs)
         if identifier == "early.tests" and self.c["pre_review_checks"]["api"][0].get("argv"):

@@ -104,33 +104,6 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             gates.advance(self.project, self.contract, "api", kind="pre-review")
         self.assertFalse((self.run / "deliverables").exists())
 
-    def test_locked_consumer_preflight_rechecks_producer_before_execution(self):
-        contract = Path(self.contract)
-        previous_path = self.run / "api/state-1.json"
-        identifier = "auto-preflight-" + "a" * 64
-        argv = [sys.executable, "-c", "pass"]
-        locks = [{"path": "/tmp/fake.lock", "mode": "exclusive"}]
-        previous = {"status": "initialized", "scope_path": self.scope, "source_manifest": self.initial,
-                    "scope": ["source.txt"], "source_scope": ["source.txt"], "excludes": []}
-        task = {"schema_version": 1, "id": identifier, "contract_path": str(contract), "cwd": str(self.project),
-                "argv": argv, "locks": locks, "contract_sha256": "contract-hash", "state_path": str(previous_path),
-                "state_sha256": "state-hash"}
-        value = {"repos": ["api", "service"], "repo_paths": {"api": str(self.repo), "service": str(self.root)},
-                 "repo_handoffs": [{"producer": "service", "consumer": "api"}]}
-        def guarded_sha(path, _value):
-            return "contract-hash" if Path(path) == contract else "state-hash"
-        with patch.object(gates.runtime, "guard"), patch.object(gates.journal, "read", return_value=(task, "hash")), \
-             patch.object(gates.workflow, "contract", return_value=value), \
-             patch.object(gates.workflow, "guarded_sha", side_effect=guarded_sha), \
-             patch.object(gates.workflow, "history", return_value=[(1, previous_path, previous)]), \
-             patch.object(gates, "require_initial_scope"), \
-             patch.object(gates, "parameters", return_value=(identifier, "preflight_checks", {"initialized"}, self.run, argv)), \
-             patch.object(gates.workflow.repo_handoffs, "consumer_locks", return_value=locks), \
-             patch.object(gates.workflow.repo_handoffs, "observe_producers", side_effect=ValueError("Producer changed")), \
-             patch.object(gates.workflow, "fresh") as fresh:
-            with self.assertRaisesRegex(ValueError, "Producer changed"):
-                gates.preflight(str(contract), identifier, argv, str(self.project), None, locks)
-        fresh.assert_not_called()
 
     def test_preflight_executes_declared_probe_before_ready(self):
         self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",

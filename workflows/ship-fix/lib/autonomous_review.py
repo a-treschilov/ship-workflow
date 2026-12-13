@@ -14,12 +14,27 @@ import subprocess
 import sys
 
 
+# The helper must be shared even when this file is loaded through multiple aliases.
+# Key it by installation path so independently installed snapshots stay isolated.
+import _imp
+
+_loader_path = Path(__file__).resolve().with_name("module_loader.py")
+_loader_key = "ship_module_loader:" + str(_loader_path)
+_imp.acquire_lock()
+try:
+    _loader = sys.modules.get(_loader_key)
+    if _loader is None:
+        _loader_spec = importlib.util.spec_from_file_location(_loader_key, _loader_path)
+        _loader = importlib.util.module_from_spec(_loader_spec)
+        _loader_spec.loader.exec_module(_loader)
+        sys.modules[_loader_key] = _loader
+finally:
+    _imp.release_lock()
+
+
 def load(name):
     path = Path(__file__).with_name(name + ".py")
-    spec = importlib.util.spec_from_file_location("ship_auto_" + name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _loader.load("ship_auto_" + name, path)
 
 
 phase = load("agent_phase")

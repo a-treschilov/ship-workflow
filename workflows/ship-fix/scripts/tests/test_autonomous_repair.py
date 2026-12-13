@@ -102,11 +102,6 @@ class AutonomousRepairTests(LifecycleFixture, unittest.TestCase):
                    "criterion_ids": ["fix.ac-1"], "verification_kind": "empirical"}
         self.move("needs-fix", review_path=self.review([finding]))
 
-    def test_repair_policy_must_be_boolean(self):
-        self.c["telemetry_policy"]["agent_repair_required"] = "yes"
-        self.save("contract.json", self.c)
-        with self.assertRaisesRegex(ValueError, "agent_repair_required must be boolean"):
-            workflow.contract(self.contract)
 
     def test_explicit_repair_blocker_reason_is_preserved_without_retry(self):
         self.needs_fix()

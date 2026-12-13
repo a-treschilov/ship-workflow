@@ -6,10 +6,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_gate_repair import AutonomousGateRepairTests, gate_repair, gate_repair_script, workflow
+from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, gate_repair_script, workflow
 
 
-class GateRepairPreintentTests(AutonomousGateRepairTests):
+class GateRepairPreintentTests(AutonomousGateRepairFixture, unittest.TestCase):
     def failed_launch(self, *, technical_retries=3, resume=False):
         self.c["autonomy"]["technical_retries"] = technical_retries
         self.c["author_rotation"] = "resume" if resume else "capsule"
@@ -132,7 +132,7 @@ class GateRepairPreintentTests(AutonomousGateRepairTests):
             return None
         with patch.object(gate_repair.phase.agent_operation, "start", side_effect=intercept), \
              patch.object(gate_repair.gates, "advance", side_effect=wait_for_gate):
-            self.test_plan_gap_repair_is_bound_to_checker_and_charged_to_review_budget()
+            self.exercise_plan_gap_repair_is_bound_to_checker_and_charged_to_review_budget()
 
     def test_pre_review_author_retries_before_intent_and_rechecks(self):
         actual_start = gate_repair.phase.agent_operation.start
@@ -147,7 +147,7 @@ class GateRepairPreintentTests(AutonomousGateRepairTests):
             (directory / (identifier + "-worker-stderr")).write_text("pre-review repair failed before intent")
             return None
         with patch.object(gate_repair.phase.agent_operation, "start", side_effect=intercept):
-            self.test_failed_pre_review_is_repaired_and_checked_again()
+            self.exercise_failed_pre_review_is_repaired_and_checked_again()
 
 
 def load_tests(loader, tests, pattern):

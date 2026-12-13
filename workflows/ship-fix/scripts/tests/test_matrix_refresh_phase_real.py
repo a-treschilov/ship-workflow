@@ -10,10 +10,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_autonomous_gate_repair import AutonomousGateRepairTests, gate_repair, workflow
+from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, workflow
 
 
-class MatrixRefreshPhaseTests(AutonomousGateRepairTests):
+class MatrixRefreshPhaseTests(AutonomousGateRepairFixture, unittest.TestCase):
     def exercise_matrix_response(self, *, pre_intent_failure=False, legacy=False, unimplemented=False,
                                  legacy_rejoin=False, legacy_preparation=False, tamper_dispatch=False):
         check = self.c["pre_review_checks"]["api"][0]
