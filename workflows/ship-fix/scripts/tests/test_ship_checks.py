@@ -154,6 +154,23 @@ class CheckTests(unittest.TestCase):
         self.assertEqual("0", (out / "gate.tests.exit").read_text().strip())
         self.assertFalse((out / "gate.tests-record.json").exists())
 
+    def test_empirical_only_preflight_does_not_execute_static_argv(self):
+        marker = self.root / "must-not-run"
+        static = {"id": "env.static", "kind": "static", "verification": "inspect configuration",
+                  "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]}
+        self.contract["preflight_checks"]["api"].append(static)
+        self.persist()
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "checks",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(self.run_dir / "mixed-preflight"), "--group", "preflight_checks",
+            "--empirical-only", "--format", "json"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("incomplete", summary["status"])
+        self.assertEqual("passed", summary["repos"]["api"]["checks"]["env.tests"]["status"])
+        self.assertEqual("unsupported", summary["repos"]["api"]["checks"]["env.static"]["status"])
+        self.assertFalse(marker.exists())
+
     def test_runner_refuses_output_inside_another_run(self):
         other = self.root / "plans/.fix-runs/other"
         other.mkdir(parents=True)

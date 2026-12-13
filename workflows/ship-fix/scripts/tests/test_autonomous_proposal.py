@@ -165,6 +165,15 @@ class AutonomousProposalTests(unittest.TestCase):
         self.assertEqual(text, result["description"])
         self.assertNotIn("plan_path", result["contract"])
 
+    def test_new_fix_cannot_silently_drop_declared_scenario_probes(self):
+        candidate = copy.deepcopy(self.proposal)
+        text = "Fix the original behavior"
+        candidate["source_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        candidate["contract"]["acceptance"] = {"mode": "improvement", "scenario_probes": {}}
+        with self.assertRaisesRegex(ValueError, "Scenario probes require scenario-probe mode"):
+            self.compile(candidate, workflow="fix", run_dir=str(self.root / "plans/.fix-runs/run-2"),
+                         original_request=text, plan_path=None, approved_plan=None)
+
     def test_multiple_authorized_repositories_cannot_be_silently_dropped(self):
         other = self.root / "other"
         other.mkdir()
@@ -433,27 +442,49 @@ class AutonomousProposalTests(unittest.TestCase):
         source.write_text(json.dumps(self.proposal))
         self.assertEqual("prepared", prepare.prepare(*args, plan_path=str(self.plan_path))["status"])
 
-    def test_auto_prepare_rejects_unsupported_checks_before_creating_run(self):
+    def test_auto_prepare_accepts_declared_static_checks(self):
         (self.root / ".agents/workflows").mkdir(parents=True)
         (self.root / ".agents/workflows/ship-fix").symlink_to(MODULE.parent.parent, target_is_directory=True)
         source = self.root / "proposal.json"
         source.write_text(json.dumps(self.proposal))
         args = (self.root, self.run, "ship", "Implement approved plan", "Run autonomously",
                 "2026-01-01T00:00:00Z", self.repos, {"read_excludes": {}, "inherited_read_policy": None}, source)
-        with self.assertRaisesRegex(prepare.InvalidProposal, "preflight_checks/env.static"):
-            prepare.prepare(*args, plan_path=str(self.plan_path), require_automatable_checks=True)
-        self.assertFalse(self.run.exists())
-        corrected = copy.deepcopy(self.proposal)
-        for group in ("preflight_checks", "pre_review_checks", "required_gates"):
-            for check in corrected["contract"][group]["app"]:
-                check["kind"] = "empirical"
-                check["argv"] = [sys.executable, "-I", "-B", "-c", "print('checked')"]
-        check = corrected["contract"]["preflight_checks"]["app"][0]
-        del check["argv"]
-        check["command"] = "printf checked | cat"
-        source.write_text(json.dumps(corrected))
         self.assertEqual("prepared", prepare.prepare(*args, plan_path=str(self.plan_path),
                                                      require_automatable_checks=True)["status"])
+
+    def test_auto_prepare_accepts_static_preflight_with_empirical_later_checks(self):
+        (self.root / ".agents/workflows").mkdir(parents=True)
+        (self.root / ".agents/workflows/ship-fix").symlink_to(MODULE.parent.parent, target_is_directory=True)
+        proposal = copy.deepcopy(self.proposal)
+        declared_input = self.root / "static-input.txt"
+        declared_input.write_text("configured input\n")
+        proposal["contract"]["preflight_checks"]["app"][0]["input_paths"] = [str(declared_input)]
+        store = self.root / "static-store"
+        store.mkdir()
+        store_input = store / "config.txt"
+        store_input.write_text("stored input\n")
+        info = store.stat()
+        proposal["contract"]["external_stores"] = {"data": {"path": str(store), "device": info.st_dev, "inode": info.st_ino}}
+        proposal["contract"]["preflight_checks"]["app"][0]["input_paths"].append(str(store_input))
+        proposal["contract"]["preflight_checks"]["app"][0]["external_input_stores"] = {str(store_input): "data"}
+        proposal["contract"]["prerequisites"] = [{"id": "prereq.static", "repo": "app", "kind": "static",
+            "verification": "Inspect the declared input", "autonomous_check": True,
+            "input_paths": [str(store_input)], "external_input_stores": {str(store_input): "data"}}]
+        for group in ("required_gates",):
+            for check in proposal["contract"][group]["app"]:
+                check["kind"] = "empirical"
+                check["argv"] = [sys.executable, "-I", "-B", "-c", "print('checked')"]
+        source = self.root / "proposal.json"
+        source.write_text(json.dumps(proposal))
+        result = prepare.prepare(self.root, self.run, "ship", "Implement approved plan", "Run autonomously",
+            "2026-01-01T00:00:00Z", self.repos, {"read_excludes": {}, "inherited_read_policy": None}, source,
+            plan_path=str(self.plan_path), require_automatable_checks=True)
+        self.assertEqual("prepared", result["status"])
+        recorded = json.loads((self.run / "contract.json").read_text())
+        self.assertEqual("static", recorded["preflight_checks"]["app"][0]["kind"])
+        self.assertEqual("static", recorded["pre_review_checks"]["app"][0]["kind"])
+        self.assertEqual([str(declared_input), str(store_input)], recorded["preflight_checks"]["app"][0]["input_paths"])
+        self.assertTrue(recorded["prerequisites"][0]["autonomous_check"])
 
     def test_precreation_validation_binds_real_plan_bytes(self):
         candidate = self.compile()

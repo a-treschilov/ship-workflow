@@ -76,8 +76,161 @@ def checks_module():
     return module
 
 
+def scenario_module():
+    source = HELPER.parent.parent / "lib" / "scenario_observation.py"
+    spec = importlib.util.spec_from_file_location("run_checks_scenario_observation", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def write_text_once(state, path, text):
     state.write_text_exclusive(path, text)
+
+
+def scenario_dependencies(workflow, value, contract, repo, boundary, directory):
+    """Capture the current source of every other repository in the same scenario."""
+    scenario_ids = set(value["acceptance"]["criterion_ids"])
+    participants = {item for criterion in value["criteria"]
+                    if criterion["id"] in scenario_ids and repo in criterion["repos"]
+                    for item in criterion["repos"]} - {repo}
+    root = contract.parent
+    policies = workflow.read_policy(value)
+    observations = {}
+    for dependency in sorted(participants):
+        events = workflow.history(root / dependency, value)
+        workflow.require(events and (boundary != "before" or events[-1][2].get("status") == "initialized"),
+                         "Scenario dependency must be initialized before any scenario edits")
+        workflow.validate_history(str(contract), dependency)
+        state_path, state = events[-1][1:]
+        initial = events[0][2]
+        workflow.require(initial.get("status") == "initialized", "Missing initialized scenario dependency")
+        dependencies, exclusions = initial.get("source_scope", []), initial.get("excludes", [])
+        scope = sorted(set(state.get("scope", [])) | set(state.get("source_scope", [])) | set(dependencies))
+        workflow.fresh(value, dependency, state["source_manifest"], scope, exclusions)
+        stem = "dependency-" + workflow.state.digest(dependency)
+        before, after = directory / (stem + "-before.json"), directory / (stem + "-after.json")
+        capture(workflow.state, value["repo_paths"][dependency], scope, before, exclusions,
+                workflow.repo_read_excludes(value, dependency), policies)
+        workflow.state.match_source(workflow.manifest(value, dependency, str(before)),
+                                    workflow.event_manifest(value, dependency, state),
+                                    workflow.repo_read_excludes(value, dependency))
+        observations[dependency] = {"state_path": str(state_path), "state_sha256": workflow.guarded_sha(state_path, value),
+                                    "before_manifest": str(before), "after_manifest": str(after),
+                                    "before_sha256": workflow.guarded_sha(before, value),
+                                    "scope": scope, "excludes": exclusions}
+    return observations
+
+
+def finish_scenario_dependencies(workflow, value, contract, observations):
+    """Reject source or lifecycle drift while retaining both dependency observations."""
+    policies = workflow.read_policy(value)
+    artifacts = []
+    for repo, item in observations.items():
+        workflow.require(workflow.guarded_sha(item["before_manifest"], value) == item["before_sha256"],
+                         "Scenario dependency observation changed during execution")
+        capture(workflow.state, value["repo_paths"][repo], item["scope"], Path(item["after_manifest"]),
+                item["excludes"], workflow.repo_read_excludes(value, repo), policies)
+        workflow.state.match_source(workflow.manifest(value, repo, item["before_manifest"]),
+                                    workflow.manifest(value, repo, item["after_manifest"]),
+                                    workflow.repo_read_excludes(value, repo))
+        events = workflow.history(contract.parent / repo, value)
+        workflow.require(events and str(events[-1][1]) == item["state_path"]
+                         and workflow.guarded_sha(events[-1][1], value) == item["state_sha256"],
+                         "Scenario dependency state changed during observation")
+        workflow.validate_history(str(contract), repo)
+        workflow.fresh(value, repo, item["after_manifest"], item["scope"], item["excludes"])
+        artifacts.extend([item["before_manifest"], item["after_manifest"], item["state_path"]])
+    return artifacts
+
+
+def observe_scenario(contract_path, repo, out_dir, boundary):
+    """Observe a declared scenario on the current source without publishing lifecycle evidence."""
+    workflow = workflow_module()
+    value = workflow.contract(contract_path)
+    workflow.require(value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe",
+                     "Scenario observation requires a scenario-probe fix contract")
+    workflow.require(repo in value["repos"] and repo in value["acceptance"]["scenario_probes"],
+                     "Unknown scenario probe repository")
+    workflow.require(boundary in {"before", "after"}, "Scenario observation requires a boundary")
+    contract = workflow.guarded_resolve(contract_path, value)
+    root = contract.parent
+    workflow.require(isinstance(out_dir, str) and Path(out_dir).is_absolute(), "Scenario output must be absolute")
+    directory = workflow.guarded_resolve(Path(out_dir), value)
+    allowed = workflow.guarded_resolve(root / "scenario-observations" / repo, value)
+    workflow.require(allowed != root and allowed.is_relative_to(root) and directory.parent == allowed
+                     and directory.name not in {"", ".", ".."},
+                     "Scenario output must be a unique directory under this run and repository")
+    workflow.state.relative_path(directory.name)
+    policies = workflow.read_policy(value)
+    workflow.state.guard_excluded_paths(directory, policies, pinned=bool(policies))
+    events = workflow.history(root / repo, value)
+    expected_status = "initialized" if boundary == "before" else "gates-passed"
+    workflow.require(events and events[-1][2].get("status") == expected_status,
+                     "Scenario observation requires its current source state")
+    previous_path, previous = events[-1][1:]
+    previous_hash = workflow.guarded_sha(previous_path, value)
+    contract_hash = workflow.guarded_sha(contract, value)
+    workflow.validate_history(str(contract), repo)
+    initial = events[0][2]
+    workflow.require(initial.get("status") == "initialized", "Missing initialized scenario source")
+    dependencies, exclusions = initial.get("source_scope", []), initial.get("excludes", [])
+    scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])) | set(dependencies))
+    workflow.fresh(value, repo, previous["source_manifest"], scope, exclusions)
+    workflow.require(not workflow.guarded_exists(directory, value), "Scenario output already exists")
+    workflow.mark_work_started(str(contract), repo)
+    with workflow.state.open_directory(allowed, create=True) as parent:
+        os.mkdir(directory.name, dir_fd=parent)
+    before, after = directory / "before.json", directory / "after.json"
+    capture(workflow.state, value["repo_paths"][repo], scope, before, exclusions,
+            workflow.repo_read_excludes(value, repo), policies)
+    workflow.state.match_source(workflow.manifest(value, repo, str(before)),
+                                workflow.event_manifest(value, repo, previous), workflow.repo_read_excludes(value, repo))
+    before_hash = workflow.guarded_sha(before, value)
+    dependencies = scenario_dependencies(workflow, value, contract, repo, boundary, directory)
+    probe = value["acceptance"]["scenario_probes"][repo]
+    check = {**probe, "id": "scenario.probe"}
+    inputs_dir = directory / "inputs"
+    inputs, input_observation = workflow.before_check_inputs(value, repo, check, inputs_dir,
+                                                              pinned_out_dir=inputs_dir)
+    input_hashes_before = workflow.seal_files(inputs, value)
+    result = scenario_module().execute(probe, boundary, value["repo_paths"][repo], sanitize=checks_module().sanitize)
+    scenario_module().verify_result(probe, boundary, result, stdout=result["stdout"], stderr=result["stderr"])
+    stdout, stderr = directory / "stdout.log", directory / "stderr.log"
+    write_text_once(workflow.state, stdout, result.pop("stdout"))
+    write_text_once(workflow.state, stderr, result.pop("stderr"))
+    inputs, input_bindings = workflow.after_check_inputs(value, check, inputs, input_observation)
+    capture(workflow.state, value["repo_paths"][repo], scope, after, exclusions,
+            workflow.repo_read_excludes(value, repo), policies)
+    workflow.state.match_source(workflow.manifest(value, repo, str(before)), workflow.manifest(value, repo, str(after)),
+                                workflow.repo_read_excludes(value, repo))
+    current = workflow.contract(str(contract))
+    current_events = workflow.history(root / repo, current)
+    workflow.require(workflow.guarded_sha(contract, current) == contract_hash and current_events
+                     and current_events[-1][1] == previous_path
+                     and workflow.guarded_sha(previous_path, current) == previous_hash,
+                     "Scenario contract or state changed during observation")
+    workflow.validate_history(str(contract), repo)
+    workflow.require(workflow.guarded_sha(before, current) == before_hash,
+                     "Scenario source observation changed during execution")
+    workflow.check_seals(input_hashes_before, current)
+    workflow.fresh(current, repo, str(after), scope, exclusions)
+    dependency_artifacts = finish_scenario_dependencies(workflow, current, contract, dependencies)
+    artifacts = [str(before), str(after), str(stdout), str(stderr), *inputs, *dependency_artifacts]
+    local_inputs = [path for path in probe.get("input_paths", [])
+                    if path not in probe.get("external_input_stores", {})]
+    local_binding = workflow.artifact_reference(inputs_dir / "manifest.json", current) if local_inputs else None
+    observation = {"schema_version": 2, "run_id": value["run_id"], "repo": repo, "boundary": boundary,
+                   "scenario": value["acceptance"]["original_scenario"], "probe_sha256": workflow.state.digest(probe),
+                   "contract_sha256": contract_hash, "state_path": str(previous_path), "state_sha256": previous_hash,
+                   "before_manifest": str(before), "before_sha256": before_hash, "after_manifest": str(after),
+                   "input_snapshot_hashes": input_hashes_before, "stdout_log": str(stdout),
+                   "stderr_log": str(stderr), "input_bindings": input_bindings, "local_input_binding": local_binding,
+                   "dependencies": dependencies, **result,
+                   "artifact_hashes": workflow.seal_files(artifacts, current)}
+    output = directory / "observation.json"
+    workflow.state.write_once(output, observation, pinned=True)
+    return observation, str(output), workflow.guarded_sha(output, current)
 
 
 def group_checks(contract, repo, group):
@@ -89,7 +242,7 @@ def group_checks(contract, repo, group):
 
 
 def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail, *,
-              deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None):
+              deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None, empirical_only=False):
     repo_path = contract["repo_paths"][repo]
     workflow = workflow_module()
     if (contract.get("external_stores") or workflow.staged_deliverables(contract, repo) or deliverable_manifest
@@ -100,7 +253,8 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
     policies = workflow.read_policy(contract)
     workflow.state.guard_excluded_paths(Path(out_dir).absolute(), policies)
     source_scope = workflow.scope_input(Path(scope).absolute(), contract)
-    checks = [c for c in group_checks(contract, repo, group) if ("argv" in c or (c.get("kind") == "empirical" and "command" in c))
+    checks = [c for c in group_checks(contract, repo, group) if (not empirical_only or c.get("kind") == "empirical")
+              and ("argv" in c or (c.get("kind") == "empirical" and "command" in c))
               and (c["id"] in wanted or (not wanted and progress is None))]
     if wanted and {c["id"] for c in checks} != wanted:
         raise SystemExit("Unknown or non-executable check id requested")
@@ -214,7 +368,7 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
     return results
 
 
-def summarize_checks(contract, repo, group, wanted):
+def summarize_checks(contract, repo, group, wanted, *, empirical_only=False):
     """Prepare status entries without claiming execution or evidence success."""
     checks = group_checks(contract, repo, group)
     identifiers = {item["id"] for item in checks}
@@ -224,7 +378,7 @@ def summarize_checks(contract, repo, group, wanted):
     for check in checks:
         selected = not wanted or check["id"] in wanted
         entry = {"selected": selected, "status": "not-selected", "exit_code": None}
-        if selected and ("argv" in check or (check.get("kind") == "empirical" and "command" in check)):
+        if selected and (not empirical_only or check.get("kind") == "empirical") and ("argv" in check or (check.get("kind") == "empirical" and "command" in check)):
             entry.update(status="not-run", reason="execution did not complete")
         elif selected:
             action = ("Run the declared command independently and record evidence with record-evidence"
@@ -417,17 +571,20 @@ def report_required(gate_results, stop_on_fail):
 
 
 def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=False,
-          session_id=None, at=None, summary=None):
+          session_id=None, at=None, summary=None, independent_static=False):
     contract = json.loads(Path(contract_path).read_text())
     if repo not in contract["repo_paths"]:
         raise SystemExit("Unknown repo")
     workflow = workflow_module()
     wanted = {i for i in ids.split(",") if i}
     checks = contract["required_gates"][repo]
-    selected, gate_results = required_results(contract, repo, wanted)
+    if independent_static and (wanted or contract.get("autonomy") is None):
+        raise ValueError("Independent static gates require an autonomous whole-repository run")
+    gate_results = summarize_checks(contract, repo, "required_gates", wanted, empirical_only=independent_static)
+    selected = {cid for cid, item in gate_results.items() if item["selected"]}
     if summary is not None:
         summary.update(repo=repo, phase_id=phase_id, phase_status=None,
-                       checks=summarize_checks(contract, repo, "required_gates", wanted))
+                       checks=summarize_checks(contract, repo, "required_gates", wanted, empirical_only=independent_static))
     workflow.mark_work_started(contract_path, repo)
     run_dir = Path(contract_path).resolve().parent
     start_path = run_dir / "telemetry" / f"{phase_id}-start.json"
@@ -435,10 +592,47 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
     record_gate_boundary(workflow, contract_path, start_path, phase_id=phase_id, phase="gates",
                          event="phase-start", repo=repo, session_id=session_id, at=at)
     try:
+        if independent_static:
+            value = workflow.contract(contract_path)
+            events = workflow.history(run_dir / repo, value)
+            workflow.require(events and events[-1][2].get("status") in {"reviewed", "reviewed-with-findings"},
+                             "Independent static gates require reviewed source")
+            previous_path, previous = events[-1][1:]
+            state_hash = workflow.guarded_sha(previous_path, value)
+            capture_scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
+            current = workflow.fresh(value, repo, previous["source_manifest"], capture_scope, previous.get("excludes", []))
+            binding = workflow.check_delivery(value, repo, "required_gates")
+            for check in checks:
+                if check.get("kind") != "static":
+                    continue
+                identifier = "auto-static-gates-" + state_hash
+                path = run_dir / "static-checks" / repo / identifier / (workflow.state.digest(check["id"]) + "-evidence.json")
+                workflow._load_internal("static_check_proof").validate(value, repo, str(path), current, check["id"],
+                                                                        delivery=binding)
+                reference = workflow.artifact_reference(path, value)
+                gate_results[check["id"]] = {"selected": True, "status": "passed", "exit_code": None,
+                                              "evidence": reference}
+                if summary is not None:
+                    summary["checks"][check["id"]] = dict(gate_results[check["id"]])
         runnable = {cid for cid in selected if gate_results[cid]["status"] == "not-run"}
         results = run_group(contract_path, contract, repo, scope, out_dir, "required_gates", runnable, stop_on_fail,
-                            progress=gate_results, summary=summary["checks"] if summary is not None else None) if runnable else {}
+                            progress=gate_results, summary=summary["checks"] if summary is not None else None,
+                            empirical_only=independent_static) if runnable or independent_static else {}
+        if independent_static:
+            current = workflow.fresh(value, repo, previous["source_manifest"], capture_scope, previous.get("excludes", []))
+            binding = workflow.check_delivery(value, repo, "required_gates")
+            for check in checks:
+                if check.get("kind") == "static":
+                    reference = gate_results[check["id"]]["evidence"]
+                    workflow._load_internal("static_check_proof").validate(value, repo, reference["path"], current,
+                                                                            check["id"], delivery=binding)
     except (Exception, SystemExit) as error:
+        if independent_static:
+            for check in checks:
+                if check.get("kind") == "static" and gate_results[check["id"]].get("status") == "passed":
+                    gate_results[check["id"]].update(status="unverified", reason="Gate operation did not complete")
+                    if summary is not None:
+                        summary["checks"][check["id"]] = dict(gate_results[check["id"]])
         report_required(gate_results, stop_on_fail)
         record_gate_boundary(workflow, contract_path, end_path, phase_id=phase_id, phase="gates",
                              event="phase-end", repo=repo, status="blocked",
@@ -516,7 +710,7 @@ def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template=
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", choices=("checks", "gates", "amendment-evidence",
-                                                       "recovery-evidence"), default="checks")
+                                                       "recovery-evidence", "scenario-observe"), default="checks")
     parser.add_argument("--contract", required=True)
     parser.add_argument("--repo")
     parser.add_argument("--repos", help="Comma-separated repo names for a batched gates run")
@@ -530,6 +724,8 @@ def main():
     parser.add_argument("--group", choices=["preflight_checks", "pre_review_checks", "required_gates"])
     parser.add_argument("--ids", default="")
     parser.add_argument("--stop-on-fail", action="store_true")
+    parser.add_argument("--empirical-only", action="store_true", help="Run only empirical checks")
+    parser.add_argument("--independent-static", action="store_true", help="Use bound independent static gate evidence")
     parser.add_argument("--phase-id")
     parser.add_argument("--criterion")
     parser.add_argument("--recovery-phase-id")
@@ -537,12 +733,25 @@ def main():
     parser.add_argument("--assertion")
     parser.add_argument("--environment")
     parser.add_argument("--data-scope")
+    parser.add_argument("--boundary", choices=("before", "after"))
     parser.add_argument("--argv-json", help="Absolute path to a JSON array of command arguments")
     parser.add_argument("--phase-id-template", default="{repo}-gates-1")
     parser.add_argument("--session-id")
     parser.add_argument("--at")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args()
+    if args.command == "scenario-observe":
+        if not args.repo or not args.boundary:
+            raise SystemExit("scenario-observe requires --repo and --boundary")
+        if any((args.repos, args.all_repos, args.scope, args.deliverable_manifest, args.slice, args.schedule,
+                args.scope_dir, args.group, args.ids, args.stop_on_fail, args.phase_id, args.criterion,
+                args.recovery_phase_id, args.finding_id, args.assertion, args.environment, args.data_scope,
+                args.argv_json, args.session_id, args.at, args.empirical_only, args.independent_static)) or args.phase_id_template != "{repo}-gates-1":
+            raise SystemExit("scenario-observe does not accept check, phase or scope options")
+        observation, path, digest = observe_scenario(args.contract, args.repo, args.out_dir, args.boundary)
+        print(json.dumps({"status": observation["status"], "observation_path": path,
+                          "observation_sha256": digest}, ensure_ascii=True))
+        sys.exit(0 if observation["status"] == ("reproduced" if args.boundary == "before" else "observed-success") else 1)
     if args.format == "text":
         execute(args)
         return
@@ -579,6 +788,10 @@ def main():
 
 
 def execute(args, summary=None):
+    if args.independent_static and (args.command != "gates" or not args.repo or args.all_repos or args.repos):
+        raise SystemExit("--independent-static requires gates --repo")
+    if args.empirical_only and (args.command != "checks" or args.group not in {"preflight_checks", "pre_review_checks"}):
+        raise SystemExit("--empirical-only requires preflight or pre-review checks")
     if args.command == "recovery-evidence":
         if not all((args.repo, args.recovery_phase_id, args.finding_id, args.phase_id, args.argv_json,
                     args.assertion, args.environment, args.data_scope)):
@@ -614,7 +827,7 @@ def execute(args, summary=None):
             if summary is not None:
                 summary["repos"][args.repo] = repo_summary
             _, status = gates(args.contract, args.repo, args.scope, args.out_dir, args.phase_id,
-                              args.ids, args.stop_on_fail, args.session_id, args.at, repo_summary)
+                              args.ids, args.stop_on_fail, args.session_id, args.at, repo_summary, args.independent_static)
             sys.exit(0 if status == "passed" else 1)
         if args.all_repos or args.repos:
             run_dir = Path(args.contract).resolve().parent
@@ -632,7 +845,7 @@ def execute(args, summary=None):
     wanted = {i for i in args.ids.split(",") if i}
     check_summary = None
     if summary is not None:
-        check_summary = summarize_checks(contract, args.repo, args.group, wanted)
+        check_summary = summarize_checks(contract, args.repo, args.group, wanted, empirical_only=args.empirical_only)
         summary["repos"][args.repo] = {"repo": args.repo, "group": args.group, "checks": check_summary}
     if args.group == "required_gates":
         selected, gate_results = required_results(contract, args.repo, wanted)
@@ -655,7 +868,7 @@ def execute(args, summary=None):
         sys.exit(0 if all(gate_results[cid]["status"] == "passed" for cid in selected) else 1)
     results = run_group(args.contract, contract, args.repo, args.scope, args.out_dir,
                         args.group, wanted, args.stop_on_fail, deliverable_manifest=args.deliverable_manifest,
-                        slice_id=args.slice, schedule=args.schedule, summary=check_summary)
+                        slice_id=args.slice, schedule=args.schedule, summary=check_summary, empirical_only=args.empirical_only)
     if check_summary is not None and args.stop_on_fail and any(code != 0 for code, _ in results.values()):
         for entry in check_summary.values():
             if entry["status"] == "not-run":

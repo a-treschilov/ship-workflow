@@ -105,12 +105,15 @@ def verify_prior_attempts(contract, value, repo, slice_id, previous_path, previo
         entry = repos.get(repo) if isinstance(repos, dict) and set(repos) == {repo} else None
         results = entry.get("checks") if isinstance(entry, dict) else None
         declared = {item["id"] for item in value["pre_review_checks"][repo]}
+        static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                      if value.get("autonomy") is not None and item.get("kind") == "static"}
         workflow.require(isinstance(summary, dict) and summary.get("command") == "checks"
                          and summary.get("status") == "failed" and summary.get("exit_code") == 1
                          and isinstance(entry, dict) and entry.get("group") == "pre_review_checks"
                          and isinstance(results, dict) and set(results) == declared
                          and all(isinstance(item, dict) and item.get("selected") is True
-                                 and item.get("status") in {"passed", "failed"} for item in results.values())
+                                 and item.get("status") in ({"unsupported"} if check_id in static_ids else {"passed", "failed"})
+                                 for check_id, item in results.items())
                          and any(item["status"] == "failed" for item in results.values()),
                          "Prior slice check did not justify a retry")
     return last_end
@@ -360,6 +363,8 @@ def verify_historical(contract, value, repo, slice_id, path, expected_sha, previ
     workflow.require(isinstance(failures, list) and failures, "Slice failure has no checks")
     ids = []
     allowed = {item["id"] for item in value["pre_review_checks"][repo]}
+    static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                  if value.get("autonomy") is not None and item.get("kind") == "static"}
     summary = workflow.guarded_load(stdout_path, value)
     repos = summary.get("repos") if isinstance(summary, dict) else None
     entry = repos.get(repo) if isinstance(repos, dict) and set(repos) == {repo} else None
@@ -368,7 +373,8 @@ def verify_historical(contract, value, repo, slice_id, path, expected_sha, previ
                      and summary.get("exit_code") == 1 and isinstance(entry, dict)
                      and entry.get("group") == "pre_review_checks" and isinstance(results, dict)
                      and set(results) == allowed and all(isinstance(item, dict) and item.get("selected") is True
-                         and item.get("status") in {"passed", "failed"} for item in results.values()),
+                         and item.get("status") in ({"unsupported"} if check_id in static_ids else {"passed", "failed"})
+                         for check_id, item in results.items()),
                      "Slice failure output does not contain complete check results")
     for failure in failures:
         workflow.require(isinstance(failure, dict) and set(failure) == {

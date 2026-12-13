@@ -105,8 +105,9 @@ def validate_contract_checks(
         external = entry.get("external_input_stores", {})
         require(isinstance(external, dict) and set(external) <= set(inputs), "Invalid external_input_stores")
         if external:
-            require(entry["kind"] == "empirical" and ("argv" in entry or "command" in entry),
-                    "STORE check inputs require an empirical executable check")
+            require((entry["kind"] == "empirical" and ("argv" in entry or "command" in entry))
+                    or (entry["kind"] == "static" and value.get("autonomy") is not None),
+                    "STORE check inputs require an executable check or autonomous static inspection")
         for input_path, name in external.items():
             store_file(value, input_path, name)
         if value.get("external_stores"):
@@ -141,8 +142,7 @@ def validate_contract_checks(
         require(entry.get("repo") in repos, "Prerequisite needs an included repo")
         state.text(entry.get("verification"), "prerequisite verification")
         if entry.get("autonomous_check") is True:
-            require(value.get("autonomy") is not None and entry["kind"] == "empirical",
-                    "Autonomous prerequisite requires an empirical check and autonomy")
+            require(value.get("autonomy") is not None, "Autonomous prerequisite requires autonomy")
             require("evidence_paths" not in entry or entry["evidence_paths"] == [],
                     "Autonomous prerequisite cannot predeclare evidence")
             require(entry["id"] not in ids and all(entry["id"] != check["id"]

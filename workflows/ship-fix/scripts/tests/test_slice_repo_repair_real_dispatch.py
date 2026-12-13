@@ -55,7 +55,7 @@ class SliceRepoRealDispatchTests(AutonomousSliceImplementationTests):
         self.assertEqual("accepted", slice_accept.advance(self.project, self.contract, "api", "b")["status"])
         self.assertEqual("implemented", integration.advance(self.project, self.contract, "api")["status"])
         result = gates.advance(self.project, self.contract, "api", kind="pre-review")
-        until = time.monotonic() + 180
+        until = time.monotonic() + (900 if getattr(self, "static_dependency_test", False) else 180)
         while result["status"] in {"running", "uncertain"} and time.monotonic() < until:
             time.sleep(.1)
             result = gates.advance(self.project, self.contract, "api", kind="pre-review")
@@ -385,7 +385,7 @@ repo_applied=repo_call("applied",str(repo_input)).split("applied: ",1)[1]
                 checkpoints[0].write_bytes(saved)
             return
         result = dispatch.advance(*args, verify_models=False)
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + (900 if getattr(self, "static_dependency_test", False) else 180)
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
             time.sleep(.1)
             result = dispatch.advance(*args, verify_models=False)
@@ -414,7 +414,7 @@ repo_applied=repo_call("applied",str(repo_input)).split("applied: ",1)[1]
         aligned = checkpoint.publish(self.contract, "api", "b", workflow=workflow, journal=workflow._load_internal("operation_journal"))
         self.assertEqual("dependency-recheck", aligned["record"]["mode"])
         result = slice_checks.advance(self.project, self.contract, "api", "b", integration_path=aligned["path"])
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + (900 if getattr(self, "static_dependency_test", False) else 180)
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
             time.sleep(.1)
             result = slice_checks.advance(self.project, self.contract, "api", "b", integration_path=aligned["path"])

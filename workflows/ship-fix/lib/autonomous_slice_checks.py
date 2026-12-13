@@ -43,6 +43,8 @@ def parameters(contract, value, repo, slice_id, previous, state_hash, attempt=0)
     argv = [sys.executable, "-I", "-B", RUNNER, "checks", "--contract", str(contract), "--repo", repo,
             "--scope", str(scope), "--out-dir", str(out_dir), "--group", "pre_review_checks",
             "--slice", slice_id, "--schedule", schedule]
+    if value.get("autonomy") is not None and any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+        argv += ["--empirical-only"]
     if previous.get("deliverable_manifest_path"):
         argv += ["--deliverable-manifest", previous["deliverable_manifest_path"]]
     argv += ["--format", "json"]
@@ -166,10 +168,13 @@ def check_attempt(contract, value, repo, slice_id, state_hash):
         entry = repos.get(repo) if isinstance(repos, dict) and set(repos) == {repo} else None
         checks = entry.get("checks") if isinstance(entry, dict) else None
         declared = {item["id"] for item in value["pre_review_checks"][repo]}
+        static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                      if value.get("autonomy") is not None and item.get("kind") == "static"}
         if (not isinstance(entry, dict) or entry.get("group") != "pre_review_checks"
                 or not isinstance(checks, dict) or set(checks) != declared
                 or not all(isinstance(item, dict) and item.get("selected") is True
-                           and item.get("status") in {"passed", "failed"} for item in checks.values())
+                           and item.get("status") in ({"unsupported"} if check_id in static_ids else {"passed", "failed"})
+                           for check_id, item in checks.items())
                 or not any(item["status"] == "failed" for item in checks.values())):
             return attempt
     raise ValueError("Slice check retry selection failed")
@@ -274,13 +279,16 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
     entry = repos.get(repo) if isinstance(repos, dict) else None
     checks = entry.get("checks") if isinstance(entry, dict) else None
     declared = {item["id"] for item in value["pre_review_checks"][repo]}
+    static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                  if value.get("autonomy") is not None and item.get("kind") == "static"}
     valid = (isinstance(summary, dict) and summary.get("command") == "checks"
-             and summary.get("status") == "passed" and summary.get("exit_code") == 0
+             and summary.get("status") == ("incomplete" if static_ids else "passed") and summary.get("exit_code") == 0
              and (actual_exit == 0 or observation["status"] == "uncertain")
              and isinstance(repos, dict) and set(repos) == {repo} and isinstance(entry, dict)
              and entry.get("group") == "pre_review_checks" and isinstance(checks, dict) and set(checks) == declared
-             and all(isinstance(item, dict) and item.get("selected") is True and item.get("status") == "passed"
-                     for item in checks.values()))
+             and all(isinstance(item, dict) and item.get("selected") is True
+                     and item.get("status") == ("unsupported" if check_id in static_ids else "passed")
+                     for check_id, item in checks.items()))
     evidence = {}
     if isinstance(checks, dict):
         for check_id, item in checks.items():
@@ -297,7 +305,26 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
             if workflow.guarded_sha(path, value) != reference.get("sha256"):
                 raise ValueError("Slice check evidence changed after execution")
             evidence[check_id] = str(path)
+    static_phase = "auto-static-pre-review-" + state_hash
+    for check_id in static_ids:
+        path = contract.parent / "static-checks" / repo / static_phase / (workflow.state.digest(check_id) + "-evidence.json")
+        runtime.guard(contract, [path])
+        if not phase.artifact_exists(path):
+            valid = False
+        else:
+            evidence[check_id] = str(path)
     valid = valid and set(evidence) == declared
+    if valid and static_ids:
+        try:
+            _, check_source = load("autonomous_static_checks").slice_source(
+                contract, value, repo, slice_id, static_phase, previous, create=False,
+                expected_source_path=integration["start_manifest"] if integration else None)
+            item = workflow.selected_slice(value, repo, slice_id, value["slice_schedules"][repo]["path"])
+            binding, _ = workflow.deliverable_binding(value, repo, previous.get("deliverable_manifest_path"), slice_item=item)
+            workflow.check_set(value, repo, "pre_review_checks", [evidence[item["id"]]
+                               for item in value["pre_review_checks"][repo]], check_source, delivery=binding, slice_id=slice_id)
+        except (ValueError, OSError, KeyError):
+            valid = False
     phase_status = "passed" if valid else "failed" if isinstance(summary, dict) and summary.get("status") == "failed" else "blocked"
     phase.helper(project, contract, identifier, "phase-end", {"phase": "pre-review", "repo": repo, "slice_id": slice_id,
                  "status": phase_status, "end_reason": "done" if phase_status != "blocked" else "unknown"})
@@ -314,7 +341,8 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
                 and isinstance(repos, dict) and set(repos) == {repo} and isinstance(entry, dict)
                 and entry.get("group") == "pre_review_checks" and isinstance(checks, dict)
                 and set(checks) == declared and all(isinstance(item, dict) and item.get("selected") is True
-                    and item.get("status") in {"passed", "failed"} for item in checks.values())):
+                    and item.get("status") in ({"unsupported"} if check_id in static_ids else {"passed", "failed"})
+                    for check_id, item in checks.items())):
             for check_id in sorted(declared):
                 item = checks[check_id]
                 if item.get("status") != "failed":

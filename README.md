@@ -23,12 +23,15 @@ After completion, inspect `git status` and `git diff`, then run `./ship-view` fr
 ## Autonomous mode: current limits
 
 New `/ship` and `/fix` runs use the autonomous controller. Parallel slice batches and sliced cross-repository
-handoffs are not automated. Preparation rejects unsupported repository coupling and non-executable declared
-checks; other unsupported stages may stop a run later without certifying completion.
+handoffs are not automated. Preparation rejects unsupported repository coupling and checks it cannot execute
+or independently inspect; other unsupported stages may stop a run later without certifying completion.
 Declared empirical checks may use an argument array or a legacy shell command; the controller records the
 declared command, actual result, logs and source and input bindings.
-An explicitly declared executable prerequisite runs during preflight, before implementation, and its evidence
-is bound to the initialized source and that preflight attempt.
+An explicitly declared autonomous prerequisite is executed or independently inspected during preflight, before
+implementation, with evidence bound to initialized source and the corresponding operation.
+The fix scenario probe mode runs its initial probes before preflight and seals their observations into the ready
+state. It reruns the same scenario after gates, and the independent checker must use its empirical evidence;
+verified state and completion retain both observations and their source and input bindings.
 Existing runs retain their original history and recovery instructions, and explicit `--from-review` uses the
 historical workflow. See the [protocol](workflows/ship-fix/PROTOCOL.md) for supported operations and recovery.
 
@@ -171,8 +174,10 @@ without reopening the plan or starting a worker.
 The non-resetting 24-hour deadline starts with preparation and carries through the lifecycle run.
 An invalid proposed contract can be revised up to three times before a run is created; revisions retain the
 original input and share the technical retry budget.
-Automatic bootstrap also asks for revision when its executor cannot run a declared check. Static inspection
-and other unsupported checks still block if an equivalent executable check cannot be established.
+Automatic bootstrap also asks for revision when its executor cannot run a declared check. Source-bound static
+preflight, pre-review checks and required gates can use an independent inspector, captured local inputs and
+STORE version observations. A static dependency recheck after slice integration binds its inspection to the
+authorized checkpoint and its captured source before the dependent slice can pass review again.
 For new autonomous contracts, declared local check inputs are snapshotted and rechecked before a result is
 reported complete, including inputs outside the changed source scope.
 Supported unsliced pre-review also snapshots declared deliverables and binds them to the check evidence.

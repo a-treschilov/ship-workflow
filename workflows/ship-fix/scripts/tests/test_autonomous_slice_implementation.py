@@ -29,6 +29,10 @@ checks_path = Path(__file__).resolve().parents[2] / "lib/autonomous_slice_checks
 checks_spec = importlib.util.spec_from_file_location("ship_test_slice_implementation_checks", checks_path)
 slice_checks = importlib.util.module_from_spec(checks_spec)
 checks_spec.loader.exec_module(slice_checks)
+static_path = Path(__file__).resolve().parents[2] / "lib/autonomous_static_checks.py"
+static_spec = importlib.util.spec_from_file_location("ship_test_slice_static_checks", static_path)
+slice_static = importlib.util.module_from_spec(static_spec)
+static_spec.loader.exec_module(slice_static)
 repair_path = Path(__file__).resolve().parents[2] / "lib/autonomous_slice_repair.py"
 repair_spec = importlib.util.spec_from_file_location("ship_test_autonomous_slice_repair", repair_path)
 slice_repair = importlib.util.module_from_spec(repair_spec)
@@ -197,6 +201,87 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         self.assertEqual("reviewed", reviewed["status"], reviewed)
         self.assertEqual("accepted", slice_accept.advance(self.project, self.contract, "api", "a")["status"])
         self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
+
+    def test_independent_static_slice_observation_binds_full_check_scope(self):
+        self.c["pre_review_checks"]["api"][0]["kind"] = "static"
+        dependency = self.root / "slice-input.txt"
+        dependency.write_text("input\n")
+        self.c["pre_review_checks"]["api"][0]["input_paths"] = [str(dependency)]
+        args, reviewer_script = self.prepare_run(check_code="print('must not execute')")
+        self.assertEqual("implemented", self.run_step(auto, args)["status"])
+        state_path = workflow.history(self.run / "api/slices/a")[-1][1]
+        identifier = "auto-static-pre-review-" + workflow.sha(state_path)
+        snapshot = self.run / "static-checks/api" / identifier / (workflow.state.digest("early.tests") + "-inputs") / "0.input"
+        (self.project / ".codex/agents/plan-checker.toml").write_text(
+            'name = "plan-checker"\ndeveloper_instructions = "Inspect independently"\n')
+        self.executable.write_text(reviewer_script)
+        self.response.write_text(json.dumps({"checks": [{"id": "early.tests", "status": "passed",
+            "assertion": "The captured slice source is correct", "sites": ["a.txt", str(snapshot)], "reason": "Inspected source and input"}]}))
+        call = lambda: slice_static.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                            stage="pre-review", slice_id="a", verify_models=False)
+        result, deadline = call(), time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            time.sleep(.05)
+            result = call()
+        self.assertEqual("observed", result["status"], result)
+        evidence = json.loads(Path(result["evidence_paths"]["early.tests"]).read_text())
+        self.assertEqual("a", evidence["static_check_slice_id"])
+        source = json.loads(Path(evidence["after_manifest"]).read_text())
+        self.assertTrue({"a.txt", "b.txt"} <= set(source["files"]))
+        with self.assertRaisesRegex(ValueError, "different slice"):
+            workflow.check_set(workflow.contract(self.contract), "api", "pre_review_checks",
+                               [result["evidence_paths"]["early.tests"]], source, delivery=None, slice_id="b")
+        checked = self.run_step(slice_checks, (self.project, self.contract, "api", "a"))
+        self.assertEqual("pre-review-passed", checked["status"], checked)
+        self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
+
+    def test_scheduler_dispatches_static_slice_before_its_pre_review_transition(self):
+        self.c["pre_review_checks"]["api"][0]["kind"] = "static"
+        self.c["pre_review_checks"]["api"].append({"id": "early.exec", "kind": "empirical",
+            "verification": "execute fixture", "argv": [sys.executable, "-c", "print('slice check passed')"]})
+        args, reviewer_script = self.prepare_run(check_code="raise SystemExit('must not run')")
+        self.assertEqual("implemented", self.run_step(auto, args)["status"])
+        (self.project / ".codex/agents/plan-checker.toml").write_text(
+            'name = "plan-checker"\ndeveloper_instructions = "Inspect independently"\n')
+        self.executable.write_text(reviewer_script)
+        self.response.write_text(json.dumps({"checks": [{"id": "early.tests", "status": "passed",
+            "assertion": "The slice is correct", "sites": ["a.txt"], "reason": "Inspected source"}]}))
+        schedule_path = Path(__file__).resolve().parents[2] / "lib/autonomous_schedule.py"
+        spec = importlib.util.spec_from_file_location("ship_test_static_slice_schedule", schedule_path)
+        scheduler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scheduler)
+        original_load = scheduler.load
+        def module_for(name):
+            return slice_static if name == "autonomous_static_checks" else original_load(name)
+        result, deadline = {"status": "running"}, time.monotonic() + 120
+        with patch.object(scheduler, "load", side_effect=module_for), patch.object(slice_static.review, "ensure_models"):
+            while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+                result = scheduler.step(self.project, self.contract, "codex", str(self.executable))
+                time.sleep(.05)
+        self.assertEqual("pre-review-passed", result.get("status"), result)
+        event = workflow.history(self.run / "api/slices/a")[-1][2]
+        records = [json.loads(Path(path).read_text()) for path in event["pre_review_evidence_paths"]]
+        evidence = next(item for item in records if item["kind"] == "static")
+        self.assertEqual({("early.tests", "checker"), ("early.exec", "orchestrator")},
+                         {(item["criterion_id"], item["producer"]) for item in records})
+        self.assertEqual(("static", "checker", "a"),
+                         (evidence["kind"], evidence["producer"], evidence["static_check_slice_id"]))
+        self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
+        with self.assertRaisesRegex(ValueError, "independent of static"):
+            workflow.require_independent_author(self.contract, workflow.contract(self.contract), "reviewer-id")
+        inspection = Path(evidence["static_check_inspection_path"])
+        original = inspection.read_bytes()
+        inspection.write_text('{}')
+        with self.assertRaises(ValueError):
+            workflow.audit_slice_history(self.contract, "api", "a", strict=True)
+        inspection.write_bytes(original)
+        body = json.loads(Path(self.slice_review("a", ["a.txt"], 1)).read_text())
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        reviewed = self.run_step(slice_review, args)
+        self.assertEqual("reviewed", reviewed["status"], reviewed)
+        self.assertEqual("accepted", slice_accept.advance(self.project, self.contract, "api", "a")["status"])
+        self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
+
     def test_slice_repair_dispatch_rechecks_reviewed_source_after_phase_start(self):
         args, reviewer_script = self.prepare_run(check_code="print('slice check passed')")
         self.assertEqual("implemented", self.run_step(auto, args)["status"])
@@ -568,13 +653,30 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
             binding.publish(Path(self.project), Path(self.contract), value, "api", "a",
                             workflow=workflow, checks=slice_checks)
 
-    def test_slice_failure_preserves_earlier_check_attempts(self):
+    def test_slice_failure_with_static_check_preserves_earlier_attempts(self):
+        self.test_slice_failure_preserves_earlier_check_attempts(static=True)
+
+    def test_slice_failure_preserves_earlier_check_attempts(self, static=False):
         path = Path(__file__).resolve().parents[2] / "lib/slice_gate_failure.py"
         spec = importlib.util.spec_from_file_location("ship_test_slice_failure_retry_history", path)
         binding = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(binding)
-        args, _ = self.prepare_run(check_code="raise SystemExit(4)", technical_retries=1)
+        if static:
+            self.c["pre_review_checks"]["api"].append({"id": "early.static", "kind": "static", "verification": "inspect"})
+        args, reviewer_script = self.prepare_run(check_code="raise SystemExit(4)", technical_retries=1)
         self.assertEqual("implemented", self.run_step(auto, args)["status"])
+        if static:
+            (self.project / ".codex/agents/plan-checker.toml").write_text(
+                'name = "plan-checker"\ndeveloper_instructions = "Inspect independently"\n')
+            self.executable.write_text(reviewer_script)
+            self.response.write_text(json.dumps({"checks": [{"id": "early.static", "status": "passed",
+                "assertion": "Source is present", "sites": ["a.txt"], "reason": "Inspected source"}]}))
+            deadline, observed = time.monotonic() + 90, {"status": "running"}
+            while observed.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+                observed = slice_static.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                                stage="pre-review", slice_id="a", verify_models=False)
+                time.sleep(.05)
+            self.assertEqual("observed", observed.get("status"), observed)
         result = self.run_step(slice_checks, (self.project, self.contract, "api", "a"))
         self.assertEqual("blocked", result["status"], result)
         self.assertTrue(result["phase_id"].endswith("-retry-1"))

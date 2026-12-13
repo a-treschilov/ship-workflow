@@ -194,12 +194,13 @@ def apply_edit_transition(context, *, access, edit_actions):
         require(
             lineage.summary(data["gate_fix_count"])["remaining_attempts"] > 0, "Gate-fix budget exhausted"
         )
-        sealed += gate_failure_proof(value, repo, request.get("gate_failure_path"), previous)
         if request.get("gate_repair_task_path") is not None or value.get("telemetry_policy", {}).get("agent_gate_repair_required"):
             require(before in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"} and not recovery_path,
                     "Bound gate repair requires a whole-repository implementation or reviewed state")
             sealed += access.agent_gate_repair_proof(contract_path, value, repo, events[-1][1], previous,
                                                      {**request, "at": data["at"]}, final)
+        else:
+            sealed += gate_failure_proof(value, repo, request.get("gate_failure_path"), previous)
         data["gate_fix_count"] += 1
     for key in ("gate_evidence_paths", "assessment_path"):
         data.pop(key, None)

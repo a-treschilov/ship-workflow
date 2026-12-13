@@ -60,19 +60,27 @@ class EvidenceBindings:
             isinstance(binding, dict) and set(binding) == {"before", "after"},
             "External check needs input bindings before and after execution",
         )
-        execution_path = self.artifacts.checked_local_artifact(value, record.get("execution_record"))
-        self.state.require(
-            str(execution_path) in record["artifact_paths"], "External input execution record must be sealed"
-        )
-        execution = self.guarded_load(execution_path, value)
-        check_id = execution.get("check_id")
+        static_inspection = (record.get("kind") == "static" and record.get("producer") == "checker"
+                             and record.get("static_check_phase_id"))
+        if static_inspection:
+            self.state.require(len(claimed) == 1, "Static STORE observation needs one declared check")
+            check_id = next(iter(claimed))
+            self.state.require(checks[check_id].get("kind") == "static", "Static STORE check has the wrong kind")
+        else:
+            execution_path = self.artifacts.checked_local_artifact(value, record.get("execution_record"))
+            self.state.require(
+                str(execution_path) in record["artifact_paths"], "External input execution record must be sealed"
+            )
+            execution = self.guarded_load(execution_path, value)
+            check_id = execution.get("check_id")
         self.state.require(
             check_id in checks and claimed <= {check_id}, "Evidence has the wrong external input check"
         )
         check = checks[check_id]
-        self.state.require(
-            record.get("command") == self.check_command(check), "Wrong command for external check inputs"
-        )
+        if not static_inspection:
+            self.state.require(
+                record.get("command") == self.check_command(check), "Wrong command for external check inputs"
+            )
         by_boundary = {}
         for boundary, reference in binding.items():
             path = self.checked_reference(value, reference)
@@ -135,9 +143,12 @@ class EvidenceBindings:
         check = checks[identifier]
         registry = self.checked_reference(value, binding)
         self.state.require(str(registry) in record.get("artifact_paths", []), "Local input registry must be sealed")
-        execution = self.guarded_load(self.artifacts.checked_local_artifact(value, record.get("execution_record")), value)
-        self.state.require(execution.get("check_id") == identifier and record.get("command") == self.check_command(check),
-                           "Local input binding has the wrong check")
+        static_inspection = (check.get("kind") == "static" and record.get("kind") == "static"
+                             and record.get("producer") == "checker" and record.get("static_check_phase_id"))
+        if not static_inspection:
+            execution = self.guarded_load(self.artifacts.checked_local_artifact(value, record.get("execution_record")), value)
+            self.state.require(execution.get("check_id") == identifier and record.get("command") == self.check_command(check),
+                               "Local input binding has the wrong check")
         rows = self.guarded_load(registry, value)
         local = [path for path in check["input_paths"] if path not in check.get("external_input_stores", {})]
         self.state.require(isinstance(rows, list) and all(isinstance(row, dict) and set(row) == {"path", "snapshot", "sha256"}

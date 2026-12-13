@@ -2,6 +2,7 @@
 
 import importlib.util
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -107,6 +108,56 @@ def matrix_refresh_anchor(contract, repo):
             "review_source_policy": "bound"}
 
 
+def static_check_prefix(value, repo, action, slice_id, previous_path, previous, checkpoint=None):
+    identity = {"repo": repo, "slice_id": slice_id, "stage": action, "state_path": str(previous_path),
+                "source_manifest": previous["source_manifest"]}
+    if checkpoint is not None:
+        identity["integration_checkpoint"] = checkpoint
+    return "Bound static inspection inputs (JSON):\n" + json.dumps(identity, sort_keys=True, ensure_ascii=True) + "\n\n"
+
+
+def static_check_anchor(contract, repo, action, slice_id=None, integration_path=None):
+    """Bind a read-only static inspection to its exact lifecycle predecessor."""
+    path = Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py"
+    spec = importlib.util.spec_from_file_location("ship_static_check_anchor_workflow", path)
+    workflow = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(workflow)
+    value = workflow.contract(str(contract))
+    statuses = {"preflight": {"initialized"}, "pre-review": {"implemented", "edited-unverified"},
+                "gates": {"reviewed", "reviewed-with-findings"}}
+    if value.get("autonomy") is None or repo not in value["repos"] or action not in statuses:
+        raise ValueError("Static inspection requires an autonomous repository and check stage")
+    directory = Path(contract).parent / repo
+    if slice_id is not None:
+        if action != "pre-review":
+            raise ValueError("Slice static inspection requires pre-review")
+        workflow.state.relative_path(slice_id)
+        workflow.selected_slice(value, repo, slice_id, value.get("slice_schedules", {}).get(repo, {}).get("path"))
+        directory = directory / "slices" / slice_id
+    events = workflow.history(directory, value)
+    if integration_path is not None and (slice_id is None or action != "pre-review"):
+        raise ValueError("Static integration inspection requires a slice pre-review")
+    expected_status = {"accepted"} if integration_path is not None else statuses[action]
+    if not events or events[-1][2].get("status") not in expected_status:
+        raise ValueError("Static inspection requires the current check-stage source")
+    previous_path, previous = events[-1][1:]
+    anchor = {"previous_state_path": str(previous_path), "previous_state_sha256": workflow.guarded_sha(previous_path, value),
+              "review_source_policy": "bound"}
+    reference = None
+    if integration_path is not None:
+        checkpoint = Path(integration_path)
+        workflow.guard_path(checkpoint, value)
+        digest = workflow.guarded_sha(checkpoint, value)
+        saved = agent_operation.load("autonomous_slice_checks").integration_checkpoint(contract, value, repo, slice_id,
+                                                                                         str(checkpoint), digest)
+        if (saved.get("mode") != "dependency-recheck" or saved.get("previous_state_path") != str(previous_path)
+                or saved.get("previous_state_sha256") != anchor["previous_state_sha256"]):
+            raise ValueError("Static integration checkpoint differs from the accepted slice")
+        anchor.update(integration_checkpoint_path=str(checkpoint), integration_checkpoint_sha256=digest)
+        reference = {"path": str(checkpoint), "sha256": digest}
+    return anchor, static_check_prefix(value, repo, action, slice_id, previous_path, previous, reference)
+
+
 def artifact_exists(path):
     try:
         with journal.open_directory(path.parent) as parent:
@@ -206,6 +257,14 @@ def start(project_root, contract, identifier, phase, repo, host, executable, pro
         for key, value in matrix_refresh_anchor(contract, repo).items():
             if key in fields and fields[key] != value:
                 raise ValueError("Matrix refresh state anchor differs from the current state")
+            fields[key] = value
+    elif phase == "static-check":
+        anchor, prefix = static_check_anchor(contract, repo, fields.get("action"), fields.get("slice_id"),
+                                              fields.get("integration_checkpoint_path"))
+        prompt = prefix + prompt
+        for key, value in anchor.items():
+            if key in fields and fields[key] != value:
+                raise ValueError("Static inspection state anchor differs from the current state")
             fields[key] = value
     elif phase == "implement":
         agent_operation.runtime_access.guard(contract, [contract])

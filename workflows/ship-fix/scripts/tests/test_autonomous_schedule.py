@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from lifecycle_fixtures import LifecycleFixture
 from lifecycle_context import workflow
@@ -108,6 +109,7 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
                   "control_device": control_path.stat().st_dev, "control_inode": control_path.stat().st_ino}
         supervisor.journal.publish(directory / "supervisor-config.json", config)
         result = {"status": "blocked", "reason": "scope retries exhausted", "unregistered_paths": ["new.txt"],
+                  "scenario_observation": "unavailable",
                   "technical_retries_used": 0, "scope_reconciliation_retries_used": 2,
                   "scope_reconciliation_retries_limit": 2}
         with patch.object(supervisor.schedule, "step", return_value=result):
@@ -752,6 +754,140 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("blocked", result["status"])
         self.assertIn("after lifecycle work started", result["reason"])
         setup_step.assert_not_called()
+
+    def test_scheduler_blocks_unverified_static_prerequisite(self):
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('ready')"], "verification": "runtime works"}]
+        self.c["prerequisites"] = [{"id": "prereq.static", "repo": "api", "kind": "static",
+            "verification": "inspect configuration", "autonomous_check": True}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        self.response.write_text(json.dumps({"checks": [{"id": "prereq.static", "status": "unverified",
+            "assertion": "Configuration is safe", "sites": ["source.txt"], "reason": "Source cannot establish this"}]}))
+        result, deadline = {"status": "running"}, time.monotonic() + 60
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("blocked", result.get("status"), result)
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+        self.assertFalse(list((self.run / "operations").glob("auto-preflight-*-gate-task.json")))
+        self.assertFalse(list((self.run / "static-checks").rglob("*-evidence.json")))
+
+    def test_static_prerequisite_dispatches_with_only_empirical_preflight_checks(self):
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('ready')"], "verification": "runtime works"}]
+        self.c["prerequisites"] = [{"id": "prereq.static", "repo": "api", "kind": "static",
+            "verification": "inspect source", "autonomous_check": True}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        self.response.write_text(json.dumps({"checks": [{"id": "prereq.static", "status": "passed",
+            "assertion": "The source contains the prerequisite", "sites": ["source.txt"], "reason": "Inspected source"}]}))
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("ready", result.get("status"), result)
+        event = workflow.history(self.run / "api")[-1][2]
+        report = json.loads(Path(event["preflight_path"]).read_text())
+        record = json.loads(Path(report["prerequisite_evidence_paths"]["prereq.static"]).read_text())
+        self.assertEqual(("static", "checker", "passed"), (record["kind"], record["producer"], record["status"]))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_scheduler_observes_scenario_before_entering_preflight(self):
+        self.c["acceptance"]["mode"] = "scenario-probe"
+        self.c["acceptance"]["scenario_probes"] = {"api": {
+            "argv": [sys.executable, "-c", "import sys; print('original symptom'); sys.exit(2)"],
+            "failure": {"exit_code": 2, "stream": "stdout", "contains": "original symptom"}}}
+        self.c["preflight_checks"]["api"] = [{"id": "env.runtime", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('environment ready')"], "verification": "environment ready"}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.step()
+        self.assertEqual(("running", "scenario-before"), (result["status"], result["stage"]))
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+        limit = time.monotonic() + 35
+        while result.get("status") == "running" and time.monotonic() < limit:
+            time.sleep(0.05)
+            result = self.step()
+        self.assertEqual("ready", result.get("status"), result)
+        ready = workflow.history(self.run / "api")[-1][2]
+        selection = self.run / "scenario-observations/initial-selection.json"
+        self.assertEqual(workflow.sha(selection), ready["artifact_hashes"][str(selection)])
+        workflow.validate_history(self.contract, "api")
+        resumed = self.step()
+        self.assertEqual(("blocked", "ready"), (resumed["status"], resumed["stage"]))
+        self.assertIn("operation-bound implementation policy", resumed["reason"])
+
+    def test_scheduler_seals_independent_static_and_empirical_preflight(self):
+        marker = self.root / "static-command-must-not-run"
+        prereq_marker = self.root / "static-prerequisite-must-not-run"
+        store = self.root / "static-preflight-store"
+        store.mkdir()
+        store_input = store / "config.txt"
+        store_input.write_text("configured\n")
+        info = store.stat()
+        self.c["external_stores"] = {"data": {"path": str(store), "device": info.st_dev, "inode": info.st_ino}}
+        self.c["preflight_checks"]["api"][0]["input_paths"] = [str(store_input)]
+        self.c["preflight_checks"]["api"][0]["external_input_stores"] = {str(store_input): "data"}
+        self.c["preflight_checks"]["api"][0]["argv"] = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+        self.c["preflight_checks"]["api"].append({"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('environment ready')"], "verification": "runtime works"})
+        self.c["prerequisites"] = [
+            {"id": "prereq.static", "repo": "api", "kind": "static", "verification": "inspect configuration",
+             "autonomous_check": True, "argv": [sys.executable, "-c", f"open({str(prereq_marker)!r}, 'w').write('ran')"],
+             "input_paths": [str(store_input)], "external_input_stores": {str(store_input): "data"}},
+            {"id": "prereq.exec", "repo": "api", "kind": "empirical", "verification": "fixture is available",
+             "autonomous_check": True, "argv": [sys.executable, "-c", "print('fixture ready')"]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        self.response.write_text(json.dumps({"checks": [{"id": "env.runtime", "status": "passed",
+            "assertion": "The source and input have the expected fixtures", "sites": ["source.txt", str(store_input)],
+            "reason": "Inspected source and STORE input"}, {"id": "prereq.static", "status": "passed",
+            "assertion": "The configuration is present", "sites": [str(store_input)], "reason": "Inspected the input"}]}))
+        result = {"status": "running"}
+        limit = time.monotonic() + 60
+        while result.get("status") == "running" and time.monotonic() < limit:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("ready", result.get("status"), result)
+        self.assertFalse(marker.exists())
+        self.assertFalse(prereq_marker.exists())
+        events = workflow.history(self.run / "api")
+        ready = events[-1][2]
+        report = json.loads(Path(ready["preflight_path"]).read_text())
+        records = [json.loads(Path(path).read_text()) for path in report["evidence_paths"]]
+        self.assertEqual({("env.runtime", "checker", "static"), ("env.exec", "orchestrator", "empirical")},
+                         {(item["criterion_id"], item["producer"], item["kind"]) for item in records})
+        prerequisites = {name: json.loads(Path(path).read_text()) for name, path in report["prerequisite_evidence_paths"].items()}
+        self.assertEqual({"prereq.static", "prereq.exec"}, set(prerequisites))
+        self.assertEqual(("checker", "static"), (prerequisites["prereq.static"]["producer"], prerequisites["prereq.static"]["kind"]))
+        self.assertEqual(("orchestrator", "empirical"), (prerequisites["prereq.exec"]["producer"], prerequisites["prereq.exec"]["kind"]))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        inspection = Path(prerequisites["prereq.static"]["static_check_inspection_path"])
+        original = inspection.read_bytes()
+        inspection.write_text('{}')
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
+        inspection.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "independent of static preflight"):
+            workflow.require_independent_author(self.contract, workflow.contract(self.contract), "reviewer-id")
+
+    def test_scheduler_waits_for_final_scenario_before_independent_checker(self):
+        value = {"repos": ["api"], "workflow": "fix", "acceptance": {"mode": "scenario-probe",
+                 "scenario_probes": {"api": {}}}, "telemetry_policy": {"agent_checker_required": True}}
+        events = [(1, self.run / "api/state-1.json", {"status": "gates-passed"})]
+        probe = Mock(side_effect=[{"status": "running", "stage": "scenario-after"}, None])
+        with patch.object(schedule.workflow, "digest", return_value={"status": "ok", "current_status": "gates-passed"}), \
+             patch.object(schedule.workflow, "history", return_value=events), \
+             patch.object(schedule.workflow, "validate_history"), \
+             patch.object(schedule, "load", return_value=SimpleNamespace(advance_final=probe)), \
+             patch.object(schedule.assessment, "advance", return_value={"status": "running", "phase_id": "checker"}) as checker:
+            first = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
+            self.assertEqual("scenario-after", first["stage"])
+            checker.assert_not_called()
+            second = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
+            self.assertEqual("checker", second["phase_id"])
+            checker.assert_called_once()
 
     def test_scheduler_advances_next_explicitly_independent_repository(self):
         value = {"repos": ["api", "service"], "independent_repos": True}
@@ -1734,6 +1870,175 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual((1, 0), (events[-1][2]["review_fix_count"], events[-1][2]["gate_fix_count"]))
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
+    def test_scheduler_seals_static_and_empirical_gates(self):
+        marker = self.root / "static-gate-must-not-run"
+        store = self.root / "gate-store"
+        store.mkdir()
+        input_path = store / "config.txt"
+        input_path.write_text("configured\n")
+        info = store.stat()
+        self.c["external_stores"] = {"data": {"path": str(store), "device": info.st_dev, "inode": info.st_ino}}
+        self.c["required_gates"]["api"].append({"id": "gate.static", "kind": "static", "verification": "inspect",
+            "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+            "input_paths": [str(input_path)], "external_input_stores": {str(input_path): "data"}})
+        self.save("contract.json", self.c)
+        self.ready()
+        self.implement()
+        body = json.loads(Path(self.review()).read_text())
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        deadline = time.monotonic() + 90
+        result = {"status": "running"}
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("reviewed", result.get("status"), result)
+        self.response.write_text(json.dumps({"checks": [{"id": "gate.static", "status": "passed",
+            "assertion": "The source and configuration meet the gate", "sites": ["source.txt", str(input_path)],
+            "reason": "Inspected the source and STORE input"}]}))
+        deadline = time.monotonic() + 90
+        result = {"status": "running"}
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("gates-passed", result.get("status"), result)
+        self.assertFalse(marker.exists())
+        event = workflow.history(self.run / "api")[-1][2]
+        records = [json.loads(Path(path).read_text()) for path in event["gate_evidence_paths"]]
+        self.assertEqual({("gate.static", "checker", "static"), ("gate.tests", "orchestrator", "empirical")},
+                         {(item["criterion_id"], item["producer"], item["kind"]) for item in records})
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        self.assertFalse(workflow.stale_binding(workflow.contract(self.contract), "api", event))
+        input_path.write_text("changed\n")
+        self.assertTrue(workflow.stale_binding(workflow.contract(self.contract), "api", event))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_static_gate_binds_the_reviewed_deliverable(self):
+        self.c["deliverables"] = {"api": [{"id": "result", "path": str(self.source),
+            "criterion_ids": ["fix.ac-1"], "required_at": {"scope": "repo"}}]}
+        self.c["pre_review_checks"]["api"][0].pop("command")
+        self.c["pre_review_checks"]["api"][0]["argv"] = [sys.executable, "-c", "print('checked')"]
+        self.c["required_gates"]["api"] = [{"id": "gate.static", "kind": "static", "verification": "inspect"}]
+        self.save("contract.json", self.c)
+        self.ready()
+        self.source.write_text("after\n")
+        matrix = self.save("matrix.json", self.artifact(criteria=[{
+            "criterion_id": "fix.ac-1", "implementation": "source.txt", "assertion": "correct output",
+            "status": "unverified", "reason": "independent acceptance pending", "evidence_paths": []}]))
+        self.move("implemented", matrix_path=matrix, original_agent_id="original-1")
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("pre-review-passed", result.get("status"), result)
+        body = json.loads(Path(self.review()).read_text())
+        delivered = workflow.history(self.run / "api")[-1][2]["deliverable_manifest_path"]
+        body["deliverable_binding"] = {"path": delivered, "sha256": workflow.sha(delivered)}
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("reviewed", result.get("status"), result)
+        reviewed = workflow.history(self.run / "api")[-1][2]
+        self.response.write_text(json.dumps({"checks": [{"id": "gate.static", "status": "passed",
+            "assertion": "The source has the expected structure", "sites": ["source.txt"], "reason": "Inspected source"}]}))
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("gates-passed", result.get("status"), result)
+        event = workflow.history(self.run / "api")[-1][2]
+        records = [json.loads(Path(path).read_text()) for path in event["gate_evidence_paths"]]
+        for record in records:
+            self.assertEqual(reviewed["deliverable_manifest_path"], record["deliverable_binding"]["path"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_empirical_gate_cannot_invalidate_static_gate_and_pass(self):
+        store = self.root / "changing-gate-store"
+        store.mkdir()
+        input_path = store / "config.txt"
+        input_path.write_text("configured\n")
+        info = store.stat()
+        self.c["external_stores"] = {"data": {"path": str(store), "device": info.st_dev, "inode": info.st_ino}}
+        self.c["required_gates"]["api"][0]["argv"] = [sys.executable, "-c",
+            f"from pathlib import Path; Path({str(input_path)!r}).write_text('changed')"]
+        self.c["required_gates"]["api"].append({"id": "gate.static", "kind": "static", "verification": "inspect",
+            "input_paths": [str(input_path)], "external_input_stores": {str(input_path): "data"}})
+        self.save("contract.json", self.c)
+        self.ready()
+        self.implement()
+        body = json.loads(Path(self.review()).read_text())
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("reviewed", result.get("status"), result)
+        self.response.write_text(json.dumps({"checks": [{"id": "gate.static", "status": "passed",
+            "assertion": "The configuration is present", "sites": [str(input_path)], "reason": "Inspected input"}]}))
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("blocked", result.get("status"), result)
+        self.assertEqual("blocked", result.get("phase_status"), result)
+        self.assertEqual("unverified", result["gate_results"]["gate.static"]["status"])
+        self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_scheduler_seals_static_and_empirical_pre_review(self):
+        marker = self.root / "static-pre-review-must-not-run"
+        store = self.root / "pre-review-store"
+        store.mkdir()
+        store_input = store / "settings.txt"
+        store_input.write_text("settings\n")
+        info = store.stat()
+        self.c["external_stores"] = {"data": {"path": str(store), "device": info.st_dev, "inode": info.st_ino}}
+        self.c["deliverables"] = {"api": [{"id": "result", "path": str(self.source),
+            "criterion_ids": ["fix.ac-1"], "required_at": {"scope": "repo"}}]}
+        static = self.c["pre_review_checks"]["api"][0]
+        static.update(kind="static", argv=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+        static.pop("command", None)
+        static["input_paths"] = [str(store_input)]
+        static["external_input_stores"] = {str(store_input): "data"}
+        self.c["pre_review_checks"]["api"].append({"id": "early.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('checked')"], "verification": "run check"})
+        self.save("contract.json", self.c)
+        self.ready()
+        self.source.write_text("after\n")
+        matrix = self.save("matrix.json", self.artifact(criteria=[{
+            "criterion_id": "fix.ac-1", "implementation": "source.txt", "assertion": "correct output",
+            "status": "unverified", "reason": "independent acceptance pending", "evidence_paths": []}]))
+        self.move("implemented", matrix_path=matrix, original_agent_id="original-1")
+        self.response.write_text(json.dumps({"checks": [{"id": "early.tests", "status": "passed",
+            "assertion": "The corrected source has the expected structure", "sites": ["source.txt", str(store_input)],
+            "reason": "Inspected source and STORE input"}]}))
+        result = {"status": "running"}
+        deadline = time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step()
+            time.sleep(.05)
+        self.assertEqual("pre-review-passed", result.get("status"), result)
+        self.assertFalse(marker.exists())
+        event = workflow.history(self.run / "api")[-1][2]
+        records = [json.loads(Path(path).read_text()) for path in event["pre_review_evidence_paths"]]
+        self.assertEqual({("early.tests", "checker", "static"), ("early.exec", "orchestrator", "empirical")},
+                         {(item["criterion_id"], item["producer"], item["kind"]) for item in records})
+        for record in records:
+            self.assertEqual(event["deliverable_manifest_path"], record["deliverable_binding"]["path"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        inspection = Path(next(item for item in records if item["kind"] == "static")["static_check_inspection_path"])
+        original = inspection.read_bytes()
+        inspection.write_text('{}')
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
+        inspection.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "independent of static"):
+            workflow.require_independent_author(self.contract, workflow.contract(self.contract), "reviewer-id")
+        self.assertFalse(workflow.stale_binding(workflow.contract(self.contract), "api", event))
+        store_input.write_text("changed settings\n")
+        self.assertTrue(workflow.stale_binding(workflow.contract(self.contract), "api", event))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
     def test_controller_drives_implemented_source_through_pre_review_and_gates(self):
         self.c["pre_review_checks"]["api"][0].pop("command")
         self.c["pre_review_checks"]["api"][0]["argv"] = [sys.executable, "-I", "-B", "-c", "print('early passed')"]
@@ -1863,6 +2168,25 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         self.autonomous_prerequisite = True
         self.test_auto_completes_verified_fix_after_revising_invalid_proposal()
 
+    def test_installed_auto_certifies_original_scenario_with_static_checks_and_prerequisites(self):
+        self.scenario_probe = True
+        self.test_auto_completes_with_legacy_shell_gate()
+
+    def test_installed_auto_blocks_scenario_launch_error_without_claiming_reproduction(self):
+        self.scenario_probe = True
+        self.scenario_unavailable = "launch"
+        self.test_auto_completes_with_legacy_shell_gate()
+
+    def test_installed_auto_blocks_unavailable_scenario_environment(self):
+        self.scenario_probe = True
+        self.scenario_unavailable = "environment"
+        self.test_auto_completes_with_legacy_shell_gate()
+
+    def test_installed_auto_recovers_interrupted_scenario_without_reexecution(self):
+        self.scenario_probe = True
+        self.scenario_interruption = True
+        self.test_auto_completes_with_legacy_shell_gate()
+
     def test_auto_completes_verified_fix_after_revising_invalid_proposal(self, adopt=False, reconcile=False):
         original = "Fix the original observable behavior"
         run = self.project / "plans/.fix-runs/from-automatic-input"
@@ -1889,6 +2213,33 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
             proposal["contract"]["prerequisites"] = [{"id": "prereq.ready", "repo": "api",
                 "kind": "empirical", "verification": "required environment is available",
                 "autonomous_check": True, "argv": [sys.executable, "-c", "print('ready')"]}]
+        if getattr(self, "scenario_probe", False):
+            proposal["contract"]["criteria"][0]["kind"] = "empirical"
+            probe = ("from pathlib import Path; import sys; before=Path('source.txt').read_text().startswith('before'); "
+                     "print('original symptom' if before else 'corrected behavior'); sys.exit(2 if before else 0)")
+            if getattr(self, "scenario_interruption", False):
+                started_marker, release_marker = self.project / "scenario-started", self.project / "scenario-release"
+                self.addCleanup(release_marker.touch)
+                probe = ("from pathlib import Path\nimport sys,time\n"
+                    "before=Path('source.txt').read_text().startswith('before')\n"
+                    "if before:\n Path(" + repr(str(started_marker)) + ").touch()\n"
+                    " while not Path(" + repr(str(release_marker)) + ").exists(): time.sleep(.05)\n"
+                    "print('original symptom' if before else 'corrected behavior')\n"
+                    "sys.exit(2 if before else 0)\n")
+            proposal["contract"]["acceptance"].update(mode="scenario-probe", scenario_probes={"api": {
+                "argv": [sys.executable, "-c", probe], "failure": {"exit_code": 2, "stream": "stdout",
+                "contains": "original symptom"}, "success": {"stream": "stdout", "contains": "corrected behavior"},
+                "input_paths": [str(shared_input)]}})
+            if getattr(self, "scenario_unavailable", None) == "launch":
+                proposal["contract"]["acceptance"]["scenario_probes"]["api"]["argv"] = [str(self.project / "missing-probe")]
+            elif getattr(self, "scenario_unavailable", None) == "environment":
+                proposal["contract"]["acceptance"]["scenario_probes"]["api"]["argv"] = [sys.executable, "-c",
+                    "import sys; print('fixture unavailable'); sys.exit(3)"]
+            for group, identifier in (("preflight_checks", "env.static"), ("pre_review_checks", "early.static"),
+                                      ("required_gates", "gate.static")):
+                proposal["contract"][group]["api"].append({"id": identifier, "kind": "static", "verification": "inspect source"})
+            proposal["contract"]["prerequisites"].append({"id": "prereq.static", "repo": "api", "kind": "static",
+                "verification": "inspect source", "autonomous_check": True})
         proposal["contract"]["deliverables"] = {"api": [{"id": "result", "path": str(self.source.resolve()),
             "criterion_ids": ["fix.ac-1"], "required_at": {"scope": "repo"}}]}
         invalid = json.loads(json.dumps(proposal))
@@ -1924,6 +2275,20 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
                     '{"type":"item.completed","item":{"type":"agent_message","text":answer}},'
                     '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n'
                     '    sys.exit(0)\n')
+        if getattr(self, "scenario_probe", False):
+            static_dispatch = ('elif prompt.startswith("Bound static inspection inputs"):\n'
+                '    ctx=json.JSONDecoder().raw_decode(prompt.split("Inputs (JSON):\\n",1)[1])[0]\n'
+                '    answer=json.dumps({"checks":[{"id":c["id"],"status":"passed",'
+                '"assertion":"captured source inspected","sites":["source.txt"],"reason":"inspected source"}'
+                ' for c in ctx["checks"]]})\n    role="inspector-"+ctx["stage"]\n')
+            dispatch = dispatch.replace('elif prompt.startswith("Bound assessment inputs"):\n',
+                                        static_dispatch + 'elif prompt.startswith("Bound assessment inputs"):\n')
+            dispatch = dispatch.replace('    answer=json.dumps(' + repr(checked) + ')\n    role="checker-id"\n',
+                '    ctx=json.JSONDecoder().raw_decode(prompt.split("Inputs (JSON):\\n",1)[1])[0]\n'
+                '    evidence=ctx["SCENARIO_EVIDENCE_PATHS"]["fix.ac-1"]\n'
+                '    answer=json.dumps({"requirements_match":True,"criteria":[{"criterion_id":"fix.ac-1",'
+                '"implementation":"met","verification":"verified","reason":"scenario passed",'
+                '"evidence_paths":[evidence]}]})\n    role="checker-id"\n')
         writer = author_script()
         if getattr(self, "overwrite_protected", False):
             marker = self.root / "protected-author-executions"
@@ -1998,15 +2363,55 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
             time.sleep(.05)
         self.assertTrue((run / "operations/supervisor-config.json").exists(), "controller was not started")
         self.addCleanup(supervisor.stop, contract)
-        deadline = time.monotonic() + 480
+        if getattr(self, "scenario_interruption", False):
+            limit = time.monotonic() + 180
+            while time.monotonic() < limit and not started_marker.exists():
+                time.sleep(.1)
+            self.assertTrue(started_marker.exists(), "Scenario probe did not start")
+            process_files = list((run / "operations").glob("auto-scenario-*-process.json"))
+            self.assertEqual(1, len(process_files))
+            group = json.loads(process_files[0].read_text())["group"]
+            parent = subprocess.run(["ps", "-o", "ppid=", "-p", str(group)], capture_output=True, text=True, check=True)
+            worker_pid = int(parent.stdout.strip())
+            command = subprocess.run(["ps", "-o", "command=", "-p", str(worker_pid)], capture_output=True, text=True, check=True)
+            self.assertIn(str(self.project / ".agents/workflows/ship-fix/lib/operation_journal.py"), command.stdout)
+            os.kill(worker_pid, signal.SIGKILL)
+            release_marker.touch()
+        deadline = time.monotonic() + (1200 if getattr(self, "scenario_probe", False) else 480)
         outcome = {}
         while time.monotonic() < deadline:
             outcome = supervisor.status(contract)
             if outcome["status"] in {"blocked", "completed"}:
                 break
-            time.sleep(.05)
+            time.sleep(.5 if getattr(self, "scenario_probe", False) else .05)
         if getattr(self, "overwrite_protected", False):
             self.assertEqual("blocked", outcome["status"], outcome)
+            return
+        if getattr(self, "scenario_unavailable", None):
+            self.assertEqual(("blocked", "scenario-before"), (outcome.get("status"), outcome.get("stage")), outcome)
+            expected = "unavailable" if self.scenario_unavailable == "launch" else "unexpected-failure"
+            self.assertEqual(expected, outcome.get("scenario_observation"))
+            observations = list((run / "scenario-observations/api").glob("*/observation.json"))
+            self.assertEqual(1, len(observations))
+            observation = json.loads(observations[0].read_text())
+            self.assertEqual(expected, observation["status"])
+            if self.scenario_unavailable == "launch":
+                self.assertIsNone(observation["exit_code"])
+                self.assertTrue(observation["launch_error"])
+            else:
+                self.assertEqual(3, observation["exit_code"])
+                self.assertIsNone(observation["launch_error"])
+            self.assertEqual("before\n", self.source.read_text())
+            self.assertFalse((run / "completion.json").exists())
+            self.assertFalse((run / "scenario-observations/initial-selection.json").exists())
+            self.assertFalse(list((run / "operations").glob("auto-implement-*-task.json")))
+            for _ in range(2):
+                observed = subprocess.run([sys.executable, "-I", "-B",
+                    ".agents/workflows/ship-fix/scripts/ship_run.py", "status", "--contract", contract],
+                    cwd=self.project, capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, observed.returncode, observed.stderr)
+                status = json.loads(observed.stdout)
+                self.assertEqual(("blocked", expected), (status["status"], status.get("scenario_observation")))
             return
         self.assertEqual("completed", outcome["status"], outcome)
         self.assertEqual("after\n", self.source.read_text())
@@ -2039,12 +2444,32 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
             report = json.loads(Path(ready["preflight_path"]).read_text())
             proof = json.loads(Path(report["prerequisite_evidence_paths"]["prereq.ready"]).read_text())
             self.assertEqual(("passed", 0), (proof["status"], proof["exit_code"]))
+        if getattr(self, "scenario_probe", False):
+            initial = json.loads((run / "scenario-observations/initial-selection.json").read_text())
+            original_observation = json.loads(Path(initial["observations"]["api"]["observation_path"]).read_text())
+            final_paths = list((run / "scenario-observations/api").glob("*/final-selection.json"))
+            self.assertEqual(1, len(final_paths))
+            final = json.loads(final_paths[0].read_text())
+            corrected = json.loads(Path(final["observation_path"]).read_text())
+            self.assertEqual(("reproduced", "observed-success"), (original_observation["status"], corrected["status"]))
+            self.assertEqual(original_observation["probe_sha256"], corrected["probe_sha256"])
+            if getattr(self, "scenario_interruption", False):
+                original_id = initial["observations"]["api"]["phase_id"]
+                self.assertIn(str(run / "operations" / (original_id + "-process-end.json")), initial["artifact_hashes"])
+                self.assertNotIn(str(run / "operations" / (original_id + "-result.json")), initial["artifact_hashes"])
+                self.assertEqual(2, len(list((run / "scenario-observations/api").glob("*/observation.json"))))
+            self.assertEqual("checker", json.loads(Path(report["prerequisite_evidence_paths"]["prereq.static"]).read_text())["producer"])
         validations = list((self.project / "plans/.proposal-operations").glob("*/contract-validation.json"))
         self.assertEqual(1, len(validations))
         again = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=60)
         self.assertEqual(0, again.returncode, again.stderr)
         self.assertEqual("completed", json.loads(again.stdout)["status"])
         shared_input.write_text("changed dependency\n")
+        if getattr(self, "scenario_probe", False):
+            stale_status = subprocess.run([sys.executable, "-I", "-B",
+                ".agents/workflows/ship-fix/scripts/ship_run.py", "status", "--contract", contract],
+                cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(0, stale_status.returncode)
         stale = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(0, stale.returncode)
         reason = json.loads(stale.stderr)["reason"].lower()
@@ -2707,13 +3132,20 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("fixed\n", self.source.read_text())
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
-    def test_controller_repairs_failed_pre_review_before_independent_review(self):
+    def test_controller_repairs_failed_pre_review_with_static_check_and_deliverable(self):
+        self.test_controller_repairs_failed_pre_review_before_independent_review(static=True)
+
+    def test_controller_repairs_failed_pre_review_before_independent_review(self, static=False):
         self.c["telemetry_policy"].update(agent_implementation_required=True, agent_gate_repair_required=True)
         self.c["author_rotation"] = "capsule"
         check = self.c["pre_review_checks"]["api"][0]
         check.pop("command")
         check["argv"] = [sys.executable, "-I", "-B", "-c",
                          "import pathlib; assert pathlib.Path('source.txt').read_text() == 'fixed\\n'"]
+        if static:
+            self.c["pre_review_checks"]["api"].append({"id": "early.static", "kind": "static", "verification": "inspect source"})
+            self.c["deliverables"] = {"api": [{"id": "result", "path": str(self.source),
+                "criterion_ids": ["fix.ac-1"], "required_at": {"scope": "repo"}}]}
         self.save("contract.json", self.c)
         self.ready()
         body = json.loads(Path(self.review()).read_text())
@@ -2728,18 +3160,36 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
                       '{"type":"item.completed","item":{"type":"agent_message","text":answer}},'
                       '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n'
                       '    sys.exit(0)\n')
+        if static:
+            static_dispatch = ('\nif prompt.startswith("Bound static inspection inputs"):\n'
+                '    answer=json.dumps({"checks":[{"id":"early.static","status":"passed",'
+                '"assertion":"source inspected","sites":["source.txt"],"reason":"inspected source"}]})\n'
+                '    for e in [{"type":"thread.started","thread_id":"static-inspector"},'
+                '{"type":"item.completed","item":{"type":"agent_message","text":answer}},'
+                '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n    sys.exit(0)\n')
+            reviewer = ('    ctx=json.loads(prompt.splitlines()[1])\n'
+                '    state=json.loads(pathlib.Path(ctx["state_path"]).read_text())\n'
+                '    manifest=state["deliverable_manifest_path"]\n'
+                '    review=json.loads(pathlib.Path(' + repr(str(self.response)) + ').read_text())\n'
+                '    import hashlib\n'
+                '    review["review"]["deliverable_binding"]={"path":manifest,"sha256":hashlib.sha256(pathlib.Path(manifest).read_bytes()).hexdigest()}\n'
+                '    answer=json.dumps(review)\n')
+            dispatcher = static_dispatch + dispatcher.replace(
+                '    answer=pathlib.Path(' + repr(str(self.response)) + ').read_text()\n', reviewer)
         self.executable.write_text(author_script().replace("prompt = sys.stdin.read()\n", "prompt = sys.stdin.read()\n" + dispatcher))
         args = (self.project, self.contract, "codex", str(self.executable))
         self.assertEqual("running", supervisor.start(*args)["status"])
         self.addCleanup(supervisor.stop, self.contract)
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + (600 if static else 180)
         outcome = {}
         while time.monotonic() < deadline:
             outcome = supervisor.status(self.contract)
             if outcome["status"] == "blocked":
                 break
             time.sleep(.05)
-        self.assertEqual("gates-passed", outcome.get("stage"), outcome)
+        diagnostics = self.run / "operations/supervisor-stderr"
+        self.assertEqual("gates-passed", outcome.get("stage"),
+                         {**outcome, "supervisor_stderr": diagnostics.read_text()[-12000:] if diagnostics.exists() else ""})
         events = workflow.history(self.run / "api")
         self.assertEqual(["implemented", "edited-unverified", "pre-review-passed", "reviewed", "gates-passed"],
                          [event[2]["status"] for event in events[-5:]])

@@ -56,6 +56,12 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
             else:
                 workflow.require(prepared["status"] == "ready" and prepared["record"]["mode"] == "dependency-recheck",
                                  "Slice dependency recheck is not ready")
+                if any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+                    static = load("autonomous_static_checks").before_slice_checks(
+                        project, contract, value, repo, identifier, state_path, host, executable,
+                        verify_models=verify_models, integration_path=prepared["path"])
+                    if static is not None:
+                        return {**static, "slice_id": identifier, "stage": "slice-static-dependency-recheck"}
                 result = checks.advance(project, contract, repo, identifier, integration_path=prepared["path"])
             return {**result, "slice_id": identifier}
         checkpoint_path = (workflow.guarded_resolve(contract.parent.absolute(), value) / repo /
@@ -69,6 +75,11 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
         if status == "accepted":
             continue
         if status == "edited-unverified":
+            if any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+                static = load("autonomous_static_checks").before_slice_checks(
+                    project, contract, value, repo, identifier, state_path, host, executable, verify_models=verify_models)
+                if static is not None:
+                    return {**static, "slice_id": identifier, "stage": "slice-static-pre-review"}
             result = checks.advance(project, contract, repo, identifier)
         elif status == "pre-review-passed":
             result = slice_review.advance(project, contract, repo, identifier, host, executable, verify_models=verify_models)

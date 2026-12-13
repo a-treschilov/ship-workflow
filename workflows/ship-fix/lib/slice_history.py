@@ -8,6 +8,7 @@ class SliceHistoryAccess(NamedTuple):
     audit_agent_review: Callable[..., Any]
     audit_slice_implementation: Callable[..., Any]
     audit_slice_repair: Callable[..., Any]
+    audit_static_preflight: Callable[..., Any]
     audit_review_deferral: Callable[..., Any]
     bound: Callable[..., Any]
     budget_continuity: Callable[..., Any]
@@ -151,6 +152,7 @@ def audit_slice_history(
             "Continuity slice counter is inconsistent with events",
         )
         check_event_seals(old, repo, event, inherited, verified=verified_seals)
+        access.audit_static_preflight(source, old, repo, event, slice_id)
         access.audit_slice_implementation(source, old, repo, slice_id, events, index, cache=cache)
         access.audit_slice_repair(source, old, repo, slice_id, events, index, cache=cache)
         access.audit_agent_review(source, old, repo, slice_id, events, index)

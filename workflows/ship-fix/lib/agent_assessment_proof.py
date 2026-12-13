@@ -90,6 +90,42 @@ def validate(value, repo, path, assessment, previous_path, previous, final, *, a
         handoff = start.get("fix_checker_evidence_hashes")
         access.require(isinstance(handoff, dict) and inputs.get("CHECKER_EVIDENCE_PATHS") == sorted(handoff),
                        "Checker task does not bind the evidence handoff")
+    scenario_paths = []
+    if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
+            and repo in value["acceptance"]["scenario_probes"]):
+        marker = "Inputs (JSON):\n"
+        access.require(task["prompt"].count(marker) == 1, "Checker task lacks its scenario inputs")
+        try:
+            inputs = json.JSONDecoder().raw_decode(task["prompt"].split(marker, 1)[1])[0]
+        except (ValueError, TypeError) as error:
+            raise ValueError("Invalid checker scenario inputs") from error
+        selection = inputs.get("SCENARIO_FINAL_SELECTION") if isinstance(inputs, dict) else None
+        access.require(isinstance(selection, str) and Path(selection).is_absolute(),
+                       "Checker task lacks a final scenario selection")
+        selection_path = Path(selection)
+        access.require(selection_path.name == "final-selection.json"
+                       and selection_path.parent.parent == root / "scenario-observations" / repo
+                       and re.fullmatch(r"auto-scenario-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", selection_path.parent.name),
+                       "Checker scenario selection has an unexpected path")
+        handoff = start.get("fix_checker_evidence_hashes")
+        access.require(isinstance(handoff, dict) and inputs.get("CHECKER_EVIDENCE_PATHS") == sorted(handoff)
+                       and handoff.get(selection) == access.guarded_sha(access.absolute_file(selection, value), value),
+                       "Checker did not bind the final scenario selection")
+        selected = access.guarded_load(access.absolute_file(selection, value), value)
+        evidence = selected.get("evidence_paths") if isinstance(selected, dict) else None
+        seals = selected.get("artifact_hashes") if isinstance(selected, dict) else None
+        expected_ids = {item["id"] for item in value["criteria"] if item["id"] in value["acceptance"]["criterion_ids"]
+                        and item["mandatory"] and repo in item["repos"] and item.get("assessment_repo", repo) == repo}
+        access.require(isinstance(evidence, dict) and isinstance(seals, dict)
+                       and set(evidence) == expected_ids and inputs.get("SCENARIO_EVIDENCE_PATHS") == evidence,
+                       "Checker scenario evidence differs from its selection")
+        for criterion_id, evidence_path in evidence.items():
+            access.require(isinstance(criterion_id, str) and isinstance(evidence_path, str)
+                           and Path(evidence_path).parent == selection_path.parent
+                           and handoff.get(evidence_path) == seals.get(evidence_path)
+                           and handoff.get(evidence_path) == access.guarded_sha(access.absolute_file(evidence_path, value), value),
+                           "Checker did not bind scenario criterion evidence")
+        scenario_paths.extend([selection, *evidence.values()])
     cross_observation = None
     cross_paths = []
     if value.get("telemetry_policy", {}).get("cross_repo_checker_binding_required"):
@@ -186,4 +222,4 @@ def validate(value, repo, path, assessment, previous_path, previous, final, *, a
                 retry.validate(contract, value, repo, prior, previous_hash, workflow=access,
                                journal=agent.operation_journal, agent=agent)
                 prior_paths.extend(map(str, paths))
-    return [str(start_path), str(end_path), *operation_paths, *observations, *cross_paths, *prior_paths]
+    return [str(start_path), str(end_path), *operation_paths, *observations, *cross_paths, *prior_paths, *scenario_paths]

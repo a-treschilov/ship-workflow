@@ -225,8 +225,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         prerequisite = {"id": "prereq.safe", "repo": "api", "kind": "empirical",
                         "verification": "fixture is available", "autonomous_check": True,
                         "argv": [sys.executable, "-c", "print('ready')"]}
-        for changes, reason in [({"kind": "static"}, "requires an empirical check"),
-                                ({"argv": []}, "non-empty list"),
+        for changes, reason in [({"argv": []}, "non-empty list"),
                                 ({"command": "true"}, "exactly one"),
                                 ({"id": "env.runtime"}, "ID overlaps"),
                                 ({"evidence_paths": ["/invented"]}, "cannot predeclare evidence")]:
@@ -764,9 +763,21 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.move("reviewed", review_path=self.review())
         result = self.finish()
         self.assertEqual("blocked", result["status"])
-        self.assertEqual("blocked", result["phase_status"])
+        self.assertEqual("blocked", result.get("phase_status"), result)
         self.assertEqual("unsupported", result["gate_results"]["gate.static"]["status"])
         self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_retry_evidence_allows_only_the_static_observation_for_the_same_state(self):
+        self.c["required_gates"]["api"].append({"id": "gate.static", "kind": "static", "verification": "inspect"})
+        digest = "a" * 64
+        output = self.run / "gates/api" / ("auto-gates-" + digest + "-retry-1")
+        static = self.run / "static-checks/api" / ("auto-static-gates-" + digest) / (workflow.state.digest("gate.static") + "-evidence.json")
+        empirical = output / "gate.tests-record.json"
+        check = lambda paths: workflow.retry_evidence_location(self.contract, self.c, "api", digest,
+                                                                "required_gates", "gates", output, paths)
+        self.assertTrue(check([str(empirical), str(static)]))
+        self.assertFalse(check([str(static.parent.parent / ("auto-static-gates-" + "b" * 64) / static.name)]))
+        self.assertFalse(check([str(static.parent / "unrelated-evidence.json")]))
 
     def test_changed_source_is_not_accepted(self):
         self.reviewed("print('ok')")
