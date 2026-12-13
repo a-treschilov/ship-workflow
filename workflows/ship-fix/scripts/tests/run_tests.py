@@ -125,11 +125,14 @@ def main():
     if (args.discovery_buckets < 1 or args.shard_count % args.discovery_buckets
             or (args.fast and args.discovery_buckets != 1)):
         parser.error("--discovery-buckets must divide --shard-count and cannot be used with --fast")
+    if args.ids and not args.worker and (args.fast or args.discovery_buckets != 1):
+        parser.error("test identifiers cannot be combined with --fast or --discovery-buckets")
     os.chdir(HERE)
     sys.path.insert(0, str(HERE))
     if args.worker:
         return worker(args.ids, args.result)
     with tempfile.TemporaryDirectory(prefix="ship-tests-") as scratch:
+        scratch = str(Path(scratch).resolve())
         os.environ["SHIP_TEST_TMPDIR"] = scratch
         loader = unittest.TestLoader()
         shard_index, shard_count = args.shard_index, args.shard_count
@@ -143,7 +146,8 @@ def main():
             loader = PartitionedLoader(names)
             suite = loader.discover(str(HERE), "test_*.py")
         else:
-            suite = loader.loadTestsFromNames(FAST) if args.fast else loader.discover(str(HERE), "test_*.py")
+            suite = (loader.loadTestsFromNames(args.ids) if args.ids else
+                     loader.loadTestsFromNames(FAST) if args.fast else loader.discover(str(HERE), "test_*.py"))
         if loader.errors:
             return 0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1
         if args.jobs == 1 and args.shard_count == 1 and args.batch_size is None:

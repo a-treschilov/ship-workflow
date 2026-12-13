@@ -16,6 +16,7 @@ ACTIONS = {
     "pre-review-passed": "review",
     "needs-fix": "review-fix",
     "reviewed": "accept",
+    "reviewed-with-findings": "accept",
 }
 
 
@@ -62,7 +63,7 @@ def next_action(contract_path, value, repo, *, workflow):
         status = current[identifier]
         if status == "accepted":
             continue
-        if status in {"blocked", "capped", "reviewed-with-findings"}:
+        if status in {"blocked", "capped"}:
             return {"status": "blocked", "slice_id": identifier,
                     "reason": "Slice lifecycle is " + status}
         if status not in ACTIONS:

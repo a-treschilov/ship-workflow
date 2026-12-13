@@ -4,6 +4,7 @@ import importlib.util
 from collections import Counter
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,18 @@ spec.loader.exec_module(runner)
 
 
 class TestGroupingTests(unittest.TestCase):
+    def test_cli_runs_only_requested_identifier_and_rejects_unknown_name(self):
+        identifier = "test_test_grouping.TestGroupingTests.test_shards_partition_groups_including_duplicates"
+        for jobs in (1, 2):
+            result = subprocess.run([sys.executable, "-I", "-B", str(path), "--jobs", str(jobs), identifier],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn("Ran 1 test", result.stdout + result.stderr)
+        invalid = subprocess.run([sys.executable, "-I", "-B", str(path), "--jobs", "2", "no_such_test_module"],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(0, invalid.returncode)
+        self.assertIn("no_such_test_module", invalid.stdout + invalid.stderr)
+
     def test_isolated_tests_split_and_shared_class_remains_together(self):
         class Isolated(unittest.TestCase):
             ship_test_batch_size = 1

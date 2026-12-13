@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v2.0.1 - 2026-12-12
+
+### Bug Fixes
+
+- Continue autonomous slice acceptance and integration after a validated user decision accepts or defers all findings.
+- Report pending plan coverage review and archive publication accurately after certification.
+- Run the explicitly selected test identifiers and fail on invalid identifiers in the test runner.
 
 ### Improvements
 

@@ -692,6 +692,10 @@ class AutonomousScheduleTests(LifecycleFixture, unittest.TestCase):
         self.assertTrue(plan.is_file())
         self.assertEqual("not-archived", reviewed["archive_status"])
         self.assertEqual("completed", schedule.completion_status(Path(contract), workflow.contract(contract))["status"])
+        with patch.object(schedule.archive_review, "scope_status", return_value=None):
+            awaiting = schedule.completion_status(Path(contract), workflow.contract(contract))
+        self.assertEqual(("blocked", "archive"), (awaiting["status"], awaiting["stage"]))
+        self.assertEqual("Whole-plan coverage review and archival are pending", awaiting["reason"])
         pointer = run / "archive/scope-completion.json"
         pointer_bytes = pointer.read_bytes()
         altered = json.loads(pointer_bytes)

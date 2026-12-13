@@ -33,6 +33,8 @@ discovery bucket count, suite and revision identical across all shards. Partitio
 directly under the test directory and fails if nested test modules are present. It estimates bucket sizes from
 test method declarations and assigns more shards to larger buckets. This estimate does not measure runtime or
 dynamically generated tests, so individual shard durations can still vary.
+Run specific unittest module, class or method identifiers with `python3 -I -B workflows/ship-fix/scripts/tests/run_tests.py --jobs 4 test_module.Class.test_method`. Invalid identifiers fail the run. Explicit identifiers can be sharded but cannot be combined with `--fast` or partitioned discovery.
+
 The full `make test` remains required before completion and release. The package targets Python 3.11+ and has no third-party runtime
 dependencies. Tests must not require network access or a real model gateway.
 
