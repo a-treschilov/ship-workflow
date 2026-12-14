@@ -23,7 +23,7 @@ class PlanGapGateDispatchTests(unittest.TestCase):
             repo_event["slice_gate_reservation"] = gate
         def history(directory, value):
             return [(1, state, event)] if str(directory).endswith("/slices/a") else [(1, Path("/run/repo/state-6.json"), repo_event)]
-        contract = {"slice_schedules": {"repo": {}}, "telemetry_policy": {
+        contract = {"slice_schedules": {"repo": {}}, "pre_review_checks": {"repo": [{"kind": "empirical"}]}, "telemetry_policy": {
             "agent_slice_implementation_required": True, "agent_checker_required": True, "agent_plan_gap_required": True}}
         workflow = SimpleNamespace(contract=lambda path: contract, history=history,
             require=lambda condition, message: None if condition else self.fail(message),
@@ -71,7 +71,7 @@ class PlanGapGateDispatchTests(unittest.TestCase):
     def test_dependency_recheck_failure_is_routed_to_original_author(self):
         state = Path("/run/repo/slices/b/state-4.json")
         repo_state = Path("/run/repo/state-6.json")
-        value = {"slice_schedules": {"repo": {}}, "telemetry_policy": {
+        value = {"slice_schedules": {"repo": {}}, "pre_review_checks": {"repo": [{"kind": "empirical"}]}, "telemetry_policy": {
             "agent_slice_implementation_required": True, "agent_checker_required": True, "agent_plan_gap_required": True}}
         def history(directory, contract):
             return ([(4, state, {"status": "accepted"})] if str(directory).endswith("/slices/b") else

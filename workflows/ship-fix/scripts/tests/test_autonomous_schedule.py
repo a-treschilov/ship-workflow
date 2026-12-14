@@ -887,16 +887,15 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         counter = self.project / "detached-planner-counter"
         invalid_proposal = json.loads(json.dumps(proposal))
         del invalid_proposal["contract"]["criteria"][0]["environment"]
-        unsupported_proposal = json.loads(json.dumps(proposal))
-        unsupported_proposal["contract"]["preflight_checks"]["api"][0] = {
+        static_proposal = json.loads(json.dumps(proposal))
+        static_proposal["contract"]["preflight_checks"]["api"][0] = {
             "id": "env.tests", "kind": "static", "verification": "inspect runtime"}
         self.executable.write_text('#!' + sys.executable + '\nimport json,pathlib,sys,time\nprompt=sys.stdin.read()\n'
             'if prompt.startswith("RESULT_MODE=proposal"):\n'
             '    p=pathlib.Path(' + repr(str(counter)) + '); p.write_text(p.read_text()+"x" if p.exists() else "x")\n'
             '    if len(p.read_text()) == 1: sys.exit(1)\n'
-            'time.sleep(.4)\nanswer=(' + repr(json.dumps(proposal)) + ' if "Autonomous execution cannot run" in prompt else ('
-            + repr(json.dumps(unsupported_proposal)) + ' if "VALIDATION_FEEDBACK_JSON:" in prompt else '
-            + repr(json.dumps(invalid_proposal)) + ')) if prompt.startswith("RESULT_MODE=proposal") else "{}"\n'
+            'time.sleep(.4)\nanswer=(' + repr(json.dumps(static_proposal)) + ' if "VALIDATION_FEEDBACK_JSON:" in prompt else '
+            + repr(json.dumps(invalid_proposal)) + ') if prompt.startswith("RESULT_MODE=proposal") else "{}"\n'
             'for e in [{"type":"thread.started","thread_id":"agent-id"},'
             '{"type":"item.completed","item":{"type":"agent_message","text":answer}},'
             '{"type":"turn.completed"}]: print(json.dumps(e))\n')
@@ -941,12 +940,12 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         status_result = subprocess.run(status_args, cwd=self.project, capture_output=True, text=True, timeout=30)
         self.assertEqual(0, status_result.returncode, status_result.stderr)
         self.assertEqual(str(run / "contract.json"), json.loads(status_result.stdout).get("contract_path"))
-        self.assertEqual("xxxx", counter.read_text())
+        self.assertEqual("xxx", counter.read_text())
+        self.assertEqual("static", contract["preflight_checks"]["api"][0]["kind"])
         validations = list((self.project / "plans/.proposal-operations").glob("*/contract-validation.json"))
-        self.assertEqual(2, len(validations))
+        self.assertEqual(1, len(validations))
         reasons = [json.loads(path.read_text())["reason"] for path in validations]
         self.assertTrue(any("environment" in reason for reason in reasons))
-        self.assertTrue(any("preflight_checks/env.tests" in reason for reason in reasons))
 
     def test_bootstrap_recovers_exception_then_runs_real_preparation(self):
         run, directory, config = self.bootstrap_recovery_fixture()

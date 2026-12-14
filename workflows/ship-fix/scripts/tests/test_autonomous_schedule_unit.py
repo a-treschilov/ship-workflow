@@ -108,7 +108,8 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         capture.assert_not_called()
 
     def test_scheduler_preflights_consumer_after_verified_producer_but_does_not_sync(self):
-        value = {"repos": ["api", "service"], "repo_handoffs": [{"producer": "api", "consumer": "service"}],
+        value = {"repos": ["api", "service"], "preflight_checks": {"service": [{"kind": "empirical"}]},
+                 "repo_handoffs": [{"producer": "api", "consumer": "service"}],
                  "initialize_all_repos": True, "criteria": [], "telemetry_policy": {
                      "agent_handoff_binding_required": True, "agent_implementation_required": True,
                      "agent_checker_required": True}}

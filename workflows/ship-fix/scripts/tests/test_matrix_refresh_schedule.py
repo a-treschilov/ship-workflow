@@ -17,6 +17,7 @@ spec.loader.exec_module(schedule)
 class MatrixRefreshScheduleTests(unittest.TestCase):
     def test_scheduler_waits_for_refresh_and_passes_result_to_gate(self):
         value = {"repos": ["api"], "workflow": "fix", "_fix_amendments": [{"criteria": []}],
+                 "pre_review_checks": {"api": [{"kind": "empirical"}]},
                  "telemetry_policy": {"agent_gate_repair_required": True}}
         events = [(1, Path("/run/api/state-1.json"), {"status": "edited-unverified"})]
         refresh = Mock(return_value={"status": "running", "phase_id": "p"})
