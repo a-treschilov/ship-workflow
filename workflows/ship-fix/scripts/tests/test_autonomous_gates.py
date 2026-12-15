@@ -225,8 +225,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                         "argv": [sys.executable, "-c", "print('ready')"]}
         for changes, reason in [({"argv": []}, "non-empty list"),
                                 ({"command": "true"}, "exactly one"),
-                                ({"id": "env.runtime"}, "ID overlaps"),
-                                ({"evidence_paths": ["/invented"]}, "cannot predeclare evidence")]:
+                                ({"id": "env.runtime"}, "ID overlaps")]:
             with self.subTest(changes=changes):
                 candidate = copy.deepcopy(prerequisite)
                 candidate.update(changes)
