@@ -18,6 +18,18 @@ from unittest.mock import patch
 from lifecycle_fixtures import LifecycleFixture, SCRIPT, state, workflow
 
 class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
+    def test_historical_prerequisite_metadata_remains_evidence_backed(self):
+        evidence = self.evidence("legacy.runtime", "static")
+        self.c["prerequisites"] = [{"id": "legacy.runtime", "repo": "api", "kind": "static",
+                                    "verification": "runtime configuration is safe",
+                                    "evidence_paths": [evidence], "autonomous_check": True}]
+        self.save("contract.json", self.c)
+        value = workflow.contract(self.contract)
+        prerequisite = value["prerequisites"][0]
+        self.assertFalse(workflow.contract_rules.is_autonomous_prerequisite(prerequisite))
+        declared_checks = workflow._load_internal("autonomous_static_checks").declared_checks
+        self.assertNotIn("legacy.runtime", {item["id"] for item in declared_checks(value, "api", "preflight")})
+
     def test_completion_rejects_slice_directory_swapped_after_enumeration(self):
         self.ready()
         self.implement()

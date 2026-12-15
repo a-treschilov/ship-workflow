@@ -4,6 +4,12 @@ from pathlib import Path
 import re
 
 
+def is_autonomous_prerequisite(entry):
+    """Distinguish autonomous declarations from historical evidence-bearing metadata."""
+    return (isinstance(entry, dict) and entry.get("autonomous_check") is True
+            and not entry.get("evidence_paths"))
+
+
 def validate_contract_criteria(value, repos, *, state, unique_ids):
     """Validate frozen acceptance criteria and return their identifiers."""
     require = state.require
@@ -141,10 +147,8 @@ def validate_contract_checks(
         require(entry.get("kind") in {"static", "empirical"}, "Invalid prerequisite kind")
         require(entry.get("repo") in repos, "Prerequisite needs an included repo")
         state.text(entry.get("verification"), "prerequisite verification")
-        if entry.get("autonomous_check") is True:
+        if is_autonomous_prerequisite(entry):
             require(value.get("autonomy") is not None, "Autonomous prerequisite requires autonomy")
-            require("evidence_paths" not in entry or entry["evidence_paths"] == [],
-                    "Autonomous prerequisite cannot predeclare evidence")
             require(entry["id"] not in ids and all(entry["id"] != check["id"]
                     for group in ("required_gates", "pre_review_checks", "preflight_checks")
                     for check in value[group][entry["repo"]]), "Autonomous prerequisite ID overlaps")

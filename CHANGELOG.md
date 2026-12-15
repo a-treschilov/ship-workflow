@@ -9,6 +9,7 @@
 - Bind static dependency rechecks after slice integration to the authorized checkpoint, source and sibling history.
 - Require and seal independent static evidence before retrying or repairing a failed slice check in a mixed group.
 - Preserve existing autonomous static-check tasks across upgrades without silently restarting their old command.
+- Preserve evidence-backed historical prerequisites that already carry an `autonomous_check` extension field.
 - Revalidate failed-check inputs before dispatching a gate repair, then retain and audit the sealed failure
   evidence after the authorized repair changes a checked deliverable.
 - Observe a declared fix scenario against bound source and inputs before preflight, seal the originals in the

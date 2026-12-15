@@ -253,7 +253,7 @@ def require_independent_author(value, author):
     """Do not let an author reuse a sealed preflight inspector's identity."""
     if (not any(check.get("kind") == "static" for group in ("preflight_checks", "pre_review_checks", "required_gates")
                 for checks in value.get(group, {}).values() for check in checks)
-            and not any(item.get("kind") == "static" and item.get("autonomous_check") is True
+            and not any(item.get("kind") == "static" and workflow.contract_rules.is_autonomous_prerequisite(item)
                         for item in value.get("prerequisites", []))):
         return
     root = Path(value["_contract_path"]).parent

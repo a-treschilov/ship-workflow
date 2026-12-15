@@ -145,7 +145,8 @@ def parameters(contract, value, repo, previous, state_hash, kind, attempt=0, del
         argv += ["--group", group]
         static_checks = any(item.get("kind") == "static" for item in value[group][repo])
         static_prerequisites = kind == "preflight" and any(item.get("repo") == repo and item.get("kind") == "static"
-            and item.get("autonomous_check") is True for item in value.get("prerequisites", []))
+            and workflow.contract_rules.is_autonomous_prerequisite(item)
+            for item in value.get("prerequisites", []))
         if kind in {"preflight", "pre-review"} and (static_checks or static_prerequisites):
             argv += ["--empirical-only"]
         manifest = delivery_manifest if kind == "pre-review" else previous.get("deliverable_manifest_path")
@@ -367,7 +368,7 @@ def finish_preflight(project, contract, value, repo, previous, events, identifie
     entry = repos.get(repo) if isinstance(repos, dict) else None
     checks = entry.get("checks") if isinstance(entry, dict) else None
     prerequisites = [item for item in value.get("prerequisites", [])
-                     if item.get("repo") == repo and item.get("autonomous_check") is True]
+                     if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)]
     declared = {item["id"] for item in value["preflight_checks"][repo]} | {item["id"] for item in prerequisites}
     static_ids = {item["id"] for item in [*value["preflight_checks"][repo], *prerequisites] if item.get("kind") == "static"}
     valid = (isinstance(summary, dict) and summary.get("command") == "checks"
@@ -563,7 +564,7 @@ def validate_prerequisite_operation(value, repo, report_path, report):
                      "Autonomous prerequisite worker summary has the wrong repository")
     checks = repos[repo].get("checks")
     autonomous_items = [item for item in value.get("prerequisites", [])
-                        if item.get("repo") == repo and item.get("autonomous_check") is True]
+                        if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)]
     static_ids = {item["id"] for item in [*value["preflight_checks"][repo], *autonomous_items]
                   if item.get("kind") == "static"}
     workflow.require(summary.get("command") == "checks"
@@ -572,7 +573,7 @@ def validate_prerequisite_operation(value, repo, report_path, report):
                      "Autonomous prerequisite worker summary is invalid")
     declared = {item["id"] for item in value["preflight_checks"][repo]} | {
         item["id"] for item in value.get("prerequisites", [])
-        if item.get("repo") == repo and item.get("autonomous_check") is True}
+        if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)}
     workflow.require(set(checks) == declared and all(isinstance(item, dict) and item.get("selected") is True
                      and item.get("status") == ("unsupported" if check_id in static_ids else "passed")
                      for check_id, item in checks.items()),
@@ -804,7 +805,8 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
             flag = "--independent-static" if kind == "gates" else "--empirical-only"
             static = (any(item.get("kind") == "static" for item in value[group][repo]) or
                       (kind == "preflight" and any(item.get("repo") == repo and item.get("kind") == "static"
-                       and item.get("autonomous_check") is True for item in value.get("prerequisites", []))))
+                       and workflow.contract_rules.is_autonomous_prerequisite(item)
+                       for item in value.get("prerequisites", []))))
             if static and historical_retirement(contract, identifier, flag):
                 return {"status": "blocked", "phase_id": identifier,
                         "reason": "Historical static check retry requires reconciliation"}

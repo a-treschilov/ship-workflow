@@ -227,7 +227,8 @@ def _step(project, contract, value, host, executable, deadline):
             result = setup.advance(project, contract, repo, host, executable)
         elif current == "initialized":
             if ((any(item.get("kind") == "static" for item in value["preflight_checks"][repo])
-                 or any(item.get("repo") == repo and item.get("kind") == "static" and item.get("autonomous_check") is True
+                 or any(item.get("repo") == repo and item.get("kind") == "static"
+                        and workflow.contract_rules.is_autonomous_prerequisite(item)
                         for item in value.get("prerequisites", [])))
                     and not checks_started(contract, value, events, "preflight")):
                 static = load("autonomous_static_checks").advance(project, contract, repo, host, executable,

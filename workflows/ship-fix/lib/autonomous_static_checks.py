@@ -24,7 +24,7 @@ def declared_checks(value, repo, stage):
     checks = list(value[group][repo])
     if stage == "preflight":
         checks.extend(item for item in value.get("prerequisites", [])
-                      if item.get("repo") == repo and item.get("autonomous_check") is True)
+                      if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item))
     return [item for item in checks if item.get("kind") == "static"]
 
 

@@ -233,11 +233,11 @@ def observe_scenario(contract_path, repo, out_dir, boundary):
     return observation, str(output), workflow.guarded_sha(output, current)
 
 
-def group_checks(contract, repo, group):
+def group_checks(contract, repo, group, workflow):
     checks = list(contract[group][repo])
     if group == "preflight_checks":
         checks.extend(item for item in contract.get("prerequisites", [])
-                      if item.get("repo") == repo and item.get("autonomous_check") is True)
+                      if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item))
     return checks
 
 
@@ -246,14 +246,16 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
     repo_path = contract["repo_paths"][repo]
     workflow = workflow_module()
     if (contract.get("external_stores") or workflow.staged_deliverables(contract, repo) or deliverable_manifest
-            or any(item.get("autonomous_check") is True for item in contract.get("prerequisites", []))):
+            or any(workflow.contract_rules.is_autonomous_prerequisite(item)
+                   for item in contract.get("prerequisites", []))):
         contract = workflow.contract(contract_path)
     item = workflow.selected_slice(contract, repo, slice_id, schedule)
     read_excludes = workflow.repo_read_excludes(contract, repo)
     policies = workflow.read_policy(contract)
     workflow.state.guard_excluded_paths(Path(out_dir).absolute(), policies)
     source_scope = workflow.scope_input(Path(scope).absolute(), contract)
-    checks = [c for c in group_checks(contract, repo, group) if (not empirical_only or c.get("kind") == "empirical")
+    checks = [c for c in group_checks(contract, repo, group, workflow)
+              if (not empirical_only or c.get("kind") == "empirical")
               and ("argv" in c or (c.get("kind") == "empirical" and "command" in c))
               and (c["id"] in wanted or (not wanted and progress is None))]
     if wanted and {c["id"] for c in checks} != wanted:
@@ -370,7 +372,7 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
 
 def summarize_checks(contract, repo, group, wanted, *, empirical_only=False):
     """Prepare status entries without claiming execution or evidence success."""
-    checks = group_checks(contract, repo, group)
+    checks = group_checks(contract, repo, group, workflow_module())
     identifiers = {item["id"] for item in checks}
     if not wanted <= identifiers:
         raise SystemExit("Unknown check id requested")

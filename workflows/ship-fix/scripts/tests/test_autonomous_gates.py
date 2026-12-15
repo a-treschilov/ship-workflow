@@ -156,6 +156,31 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
             workflow.validate_history(self.contract, "api")
 
+    def test_preflight_keeps_legacy_prerequisite_evidence_alongside_new_probe(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-I", "-B", "-c", "print('runtime')"]}
+        legacy = self.evidence("legacy.runtime", "static")
+        self.c["prerequisites"] = [
+            {"id": "legacy.runtime", "repo": "api", "kind": "static",
+             "verification": "legacy environment evidence remains valid", "evidence_paths": [legacy],
+             "autonomous_check": True},
+            {"id": "prereq.new", "repo": "api", "kind": "empirical",
+             "verification": "new runtime probe succeeds", "autonomous_check": True,
+             "argv": [sys.executable, "-I", "-B", "-c", "print('available')"]},
+        ]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.finish_preflight()
+        self.assertEqual("ready", result["status"], result)
+        ready = workflow.history(self.run / "api")[-1][2]
+        report = json.loads(Path(ready["preflight_path"]).read_text())
+        self.assertEqual({"prereq.new"}, set(report["prerequisite_evidence_paths"]))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
     def test_failed_autonomous_prerequisite_blocks_before_implementation(self):
         self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
                               "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,

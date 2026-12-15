@@ -3,11 +3,11 @@
 from pathlib import Path
 
 
-def declared_checks(value, repo):
+def declared_checks(value, repo, is_autonomous_prerequisite):
     return [check for group in ("preflight_checks", "pre_review_checks", "required_gates")
             for check in value.get(group, {}).get(repo, [])] + [
                 item for item in value.get("prerequisites", [])
-                if item.get("repo") == repo and item.get("autonomous_check") is True]
+                if item.get("repo") == repo and is_autonomous_prerequisite(item)]
 
 
 def execution_references(artifacts, inputs, delivery, local_inputs=None):
@@ -25,7 +25,8 @@ def execution_references(artifacts, inputs, delivery, local_inputs=None):
 class EvidenceBindings:
     """Verify execution and input bindings through guarded artifact operations."""
 
-    def __init__(self, state, artifacts, inputs, check_command, bound, guarded_sha, guarded_load):
+    def __init__(self, state, artifacts, inputs, check_command, bound, guarded_sha, guarded_load,
+                 is_autonomous_prerequisite):
         self.state = state
         self.artifacts = artifacts
         self.inputs = inputs
@@ -33,6 +34,7 @@ class EvidenceBindings:
         self.bound = bound
         self.guarded_sha = guarded_sha
         self.guarded_load = guarded_load
+        self.is_autonomous_prerequisite = is_autonomous_prerequisite
 
     def checked_reference(self, value, reference):
         self.state.require(
@@ -49,7 +51,7 @@ class EvidenceBindings:
         self.validate_local_input_binding(value, repo, record, historical=historical)
         checks = {
             check["id"]: check
-            for check in declared_checks(value, repo)
+            for check in declared_checks(value, repo, self.is_autonomous_prerequisite)
             if check.get("external_input_stores")
         }
         claimed = {claim["id"] for claim in record["claims"]}.intersection(checks)
@@ -131,7 +133,7 @@ class EvidenceBindings:
                 self.inputs.check_inputs_unchanged([registry], value)
 
     def validate_local_input_binding(self, value, repo, record, *, historical=False):
-        checks = {check["id"]: check for check in declared_checks(value, repo)
+        checks = {check["id"]: check for check in declared_checks(value, repo, self.is_autonomous_prerequisite)
                   if any(path not in check.get("external_input_stores", {}) for path in check.get("input_paths", []))}
         claimed = {claim["id"] for claim in record["claims"]}.intersection(checks)
         binding = record.get("local_input_binding")

@@ -742,11 +742,18 @@ def verify_repair_source(task):
                                                                     phase.get("capsule_path"), failures)
             if not task.get("prompt", "").startswith(prefix):
                 raise ValueError("Gate author prompt does not bind its failures")
+            gate_repair = load("autonomous_gate_repair")
+            author_ids = [base if number == 0 else base + "-retry-" + str(number)
+                          for number in range(attempt)]
+            prior_dispatched = any(gate_repair.gate_author_dispatched(
+                contract_path, value, repo, previous_path, previous, plan, plan.get("prior_capsule"), author_id)
+                for author_id in author_ids)
             for failure in failures:
                 path = failure.get("path") if isinstance(failure, dict) else None
                 if not isinstance(path, str) or workflow.guarded_sha(path, value) != failure.get("sha256"):
                     raise ValueError("Gate author failure evidence changed")
-                (workflow.sealed_gate_failure_proof if attempt else workflow.gate_failure_proof)(value, repo, path, previous)
+                (workflow.sealed_gate_failure_proof if prior_dispatched else workflow.gate_failure_proof)(
+                    value, repo, path, previous)
         if (phase.get("phase") == "implement" and slice_id is None
                 and value.get("telemetry_policy", {}).get("agent_handoff_binding_required")
                 and any(item.get("consumer") == repo for item in value.get("repo_handoffs", []))):

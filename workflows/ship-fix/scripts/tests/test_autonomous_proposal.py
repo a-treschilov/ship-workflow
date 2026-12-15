@@ -86,6 +86,15 @@ class AutonomousProposalTests(unittest.TestCase):
         self.assertEqual(str(self.run / "approved-plan.md"), contract["approved_snapshot"])
         self.assertFalse(self.run.exists())
 
+    def test_new_autonomous_prerequisite_cannot_fall_back_to_predeclared_evidence(self):
+        proposal = copy.deepcopy(self.proposal)
+        proposal["contract"]["prerequisites"] = [{"id": "prereq.runtime", "repo": "app",
+            "kind": "empirical", "verification": "runtime probe succeeds", "autonomous_check": True,
+            "argv": [sys.executable, "-I", "-B", "-c", "raise SystemExit(1)"],
+            "evidence_paths": [str(self.root / "fabricated-proof.json")]}]
+        with self.assertRaisesRegex(ValueError, "cannot predeclare evidence"):
+            self.compile(proposal)
+
     def test_candidate_binds_caller_deadline_and_rejects_proposal_override(self):
         from datetime import datetime, timedelta, timezone
         deadline = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()

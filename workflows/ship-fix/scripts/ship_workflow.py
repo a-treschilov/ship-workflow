@@ -1515,7 +1515,7 @@ def artifact_reference(path, value=None):
 
 def evidence_binding_service():
     return evidence_bindings.EvidenceBindings(state, _artifact_access, _check_inputs, check_command, bound,
-                                               guarded_sha, guarded_load)
+                                               guarded_sha, guarded_load, contract_rules.is_autonomous_prerequisite)
 
 
 def checked_reference(value, reference):
@@ -1742,7 +1742,7 @@ def audit_static_preflight(contract_path, value, repo, event, slice_id=None):
     items = list(value.get(group, {}).get(repo, []))
     if group == "preflight_checks":
         items.extend(item for item in value.get("prerequisites", [])
-                     if item.get("repo") == repo and item.get("autonomous_check") is True)
+                     if item.get("repo") == repo and contract_rules.is_autonomous_prerequisite(item))
     for item in items:
         if item.get("kind") != "static":
             continue
@@ -2025,14 +2025,15 @@ def preflight(value, repo, path, initial, *, verify_autonomous_operation=True):
                                           workflow=facade, journal=journal)
             sealed.append(str(state_path))
         autonomous_prerequisites = [item for item in value.get("prerequisites", [])
-                                    if item["repo"] == repo and item.get("autonomous_check") is True]
+                                    if item["repo"] == repo
+                                    and contract_rules.is_autonomous_prerequisite(item)]
         supplied = result.get("prerequisite_evidence_paths", {}) if autonomous_prerequisites else {}
         if autonomous_prerequisites:
             require(isinstance(supplied, dict) and set(supplied) == {item["id"] for item in autonomous_prerequisites},
                     "Autonomous prerequisite evidence does not match the contract")
         for item in value.get("prerequisites", []):
             if item["repo"] == repo:
-                if item.get("autonomous_check") is True:
+                if contract_rules.is_autonomous_prerequisite(item):
                     evidence_path = supplied[item["id"]]
                     if item.get("kind") == "static":
                         sealed += _load_internal("static_check_proof").validate(value, repo, evidence_path, initial, item["id"])

@@ -517,16 +517,18 @@ assessment and all source bindings. Omit `assessment_repo` for legacy behavior. 
 sealed contract to add it. Checks that depend on a later operation (such as consumer sync) belong to a
 separate criterion assessed after that operation, not to an earlier repo's acceptance.
 Prerequisites have id, repo, kind, verification and evidence_paths, verified independently before edits.
-An autonomous empirical prerequisite may instead declare `autonomous_check: true` and exactly one `argv` or
-legacy `command`, together with any declared `input_paths` and `external_input_stores`. The controller runs it
-as part of preflight against the initialized source, records its real result and supplies its evidence in the
-preflight report's `prerequisite_evidence_paths` map. A failed, unavailable, interrupted or stale observation
+New autonomous prerequisites declare `autonomous_check: true`, omit populated `evidence_paths`, and use exactly
+one `argv` or legacy `command`, together with any declared `input_paths` and `external_input_stores`. The
+controller runs it during preflight against initialized source, records its real result, and supplies evidence in
+the preflight report's `prerequisite_evidence_paths` map. A failed, unavailable, interrupted or stale observation
 cannot advance the repository to `ready`. The transition validates and seals the preflight task, process output,
 phase boundaries and its result or recovered process observations; each empirical prerequisite must bind that
 attempt's record. Historical prerequisites continue to use their recorded evidence paths.
 An autonomous static prerequisite may declare `autonomous_check: true` without an executable command.
 An independent inspector must establish it against captured source and declared inputs before edits; its
 source-bound operation and evidence are sealed into the same preflight report. An unverified inspection blocks.
+For compatibility, a historical prerequisite that has populated `evidence_paths` remains evidence-backed even
+if it also has an `autonomous_check` extension field; the controller does not reinterpret or execute it.
 Excluded required repos remain gaps: do not silently remove them from criteria to satisfy repo validation.
 
 For ship, add `plan_path`, `approved_snapshot` (immutable full approved plan copy), `plan_sha256`,
