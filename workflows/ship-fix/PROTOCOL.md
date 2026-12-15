@@ -154,6 +154,9 @@ independent observations for static checks in preflight, pre-review and gates. U
 are returned for revision before run creation; the planner may replace one only with an equivalent justified
 check, and must report a blocker when that cannot be established.
 Direct `prepare` and `launch` retain their existing contract compatibility.
+An existing autonomous static check task created with the earlier runner command is never rewritten or
+restarted. A running or uncertain worker is observed; an unstarted, completed or retired task blocks for
+reconciliation. Automatic migration of that historical task to an independent static inspection is not supported.
 An autonomous contract may set `independent_repos: true` only when the approved input establishes that
 repositories require no shared build, synchronization, external store or cross-repository criterion. Roots
 must be disjoint. The scheduler processes them sequentially and rechecks every previously verified repository;
@@ -298,8 +301,9 @@ For slice pre-review checks, a recorded failed check operation may be rerun agai
 within `autonomy.technical_retries`. Every attempt has separate operation, phase and evidence paths; retry selection
 rechecks preceding failure records and the unchanged source. Unknown, unsupported or still-running outcomes do not
 authorize another attempt. When the same group contains static checks, their independent evidence must also
-validate against that slice state and its checkpoint before a failed executable check can be retried. Exhaustion
-preserves the failure and leaves the slice unadvanced until a supported
+validate against that slice state and its checkpoint before a failed executable check can be retried or sent for
+repair. Failure records seal this evidence for historical audit. Exhaustion preserves the failure and leaves the
+slice unadvanced until a supported
 repair is recorded; only real passing evidence permits pre-review to pass.
 When retries are exhausted, the controller reports `repairable_failures` only for complete, independently recorded
 failed check commands whose evidence matches the original slice and the current complete check capture scope. The

@@ -77,6 +77,7 @@ def validate(value, repo, evidence_path, final, check_id, *, historical_seals=No
             or not workflow.timestamp(previous["at"]) <= workflow.timestamp(start["at"]) <= workflow.timestamp(end["at"])):
         raise ValueError("Static checker predecessor changed")
     integration = None
+    provenance = []
     if integration_ref is not None:
         checkpoint_path = integration_ref["path"]
         runtime.guard(contract, [Path(checkpoint_path)])
@@ -243,8 +244,8 @@ def validate(value, repo, evidence_path, final, check_id, *, historical_seals=No
             or not {str(inspection), str(start_path), str(end_path), *operation_paths} <= set(evidence.get("artifact_paths", []))):
         raise ValueError("Static evidence differs from the checker response")
     if stage in {"pre-review", "gates"}:
-        return workflow.proof(value, repo, evidence_path, final, check_id, "checker", historical_seals=historical_seals,
-                              delivery=delivery)
+        return [*workflow.proof(value, repo, evidence_path, final, check_id, "checker", historical_seals=historical_seals,
+                               delivery=delivery), *provenance]
     return workflow.proof(value, repo, evidence_path, final, check_id, "checker", historical_seals=historical_seals)
 
 

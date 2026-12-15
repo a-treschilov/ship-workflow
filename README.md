@@ -34,6 +34,8 @@ state. It reruns the same scenario after gates, and the independent checker must
 verified state and completion retain both observations and their source and input bindings.
 Existing runs retain their original history and recovery instructions, and explicit `--from-review` uses the
 historical workflow. See the [protocol](workflows/ship-fix/PROTOCOL.md) for supported operations and recovery.
+An already-created historical autonomous static-check task is never restarted; if it is no longer running, it
+blocks for reconciliation because automatic migration of that task is not supported.
 
 An active supervising host agent diagnoses blockers and applies available authorized corrections. The detached
 controller alone cannot resolve arbitrary failures; external dependencies and unsupported operations may still

@@ -22,6 +22,43 @@ review = load("autonomous_review")
 workflow = review.workflow
 journal = review.journal
 runtime = review.phase.agent_operation.runtime_access
+
+
+def historical_static_argv(saved, expected, flag):
+    """Recognize only the former exact command for an already declared operation."""
+    return (isinstance(saved, list) and isinstance(expected, list) and expected.count(flag) == 1
+            and saved == [item for item in expected if item != flag])
+
+
+def historical_static_status(contract, task_path, task, flag):
+    """Observe an old task without changing it or launching its old command again."""
+    runtime.guard(contract, [task_path])
+    if not review.phase.artifact_exists(task_path):
+        return None
+    saved, _ = journal.read(task_path)
+    if (not isinstance(saved, dict) or not historical_static_argv(saved.get("argv"), task["argv"], flag)
+            or saved != {**task, "argv": saved["argv"]}):
+        return None
+    identifier = task["id"]
+    observed = journal.inspect(contract.parent / "operations", identifier)
+    status = observed.get("status")
+    if status == "running" or (status == "uncertain" and observed.get("process", {}).get("status") != "exited"):
+        return {"status": status, "phase_id": identifier,
+                "reason": "Observing an existing historical static check operation"}
+    return {"status": "blocked", "phase_id": identifier,
+            "reason": "Historical static check requires reconciliation before independent inspection"}
+
+
+def historical_retirement(contract, identifier, flag):
+    """Leave old retired tasks intact when their retry chain needs reconciliation."""
+    path = contract.parent / "operations" / (identifier + "-gate-task.json")
+    runtime.guard(contract, [path])
+    if not review.phase.artifact_exists(path):
+        return False
+    task, _ = journal.read(path)
+    return isinstance(task, dict) and isinstance(task.get("argv"), list) and flag not in task["argv"]
+
+
 preintent_retry = load("preflight_preintent_retry")
 gate_preintent_retry = load("gate_preintent_retry")
 preflight_recovery = load("preflight_recovery")
@@ -580,6 +617,13 @@ def preflight_attempt(contract, value, repo, state_hash):
     base = "auto-preflight-" + state_hash
     for attempt in range(limit + 1):
         identifier = base if attempt == 0 else base + "-retry-" + str(attempt)
+        task_path = operations / (identifier + "-gate-task.json")
+        runtime.guard(contract, [task_path])
+        if review.phase.artifact_exists(task_path):
+            task, _ = journal.read(task_path)
+            canonical = parameters(contract, value, repo, events[-1][2], state_hash, "preflight", attempt)[-1]
+            if isinstance(task, dict) and historical_static_argv(task.get("argv"), canonical, "--empirical-only"):
+                return attempt
         start_path = contract.parent / "telemetry" / (identifier + "-start.json")
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         marker, *_ = preintent_retry.paths(contract, identifier)
@@ -706,6 +750,11 @@ def check_attempt(contract, value, repo, state_hash, *, kind):
         identifier = base if attempt == 0 else base + "-retry-" + str(attempt)
         marker, *_ = retry.paths(contract, identifier)
         runtime.guard(contract, [marker])
+        flag = "--empirical-only" if kind == "pre-review" else "--independent-static"
+        group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+        if (review.phase.artifact_exists(marker) and any(item.get("kind") == "static" for item in value[group][repo])
+                and historical_retirement(contract, identifier, flag)):
+            return attempt
         if not review.phase.artifact_exists(marker):
             for directory in (contract.parent / "telemetry", contract.parent / "operations"):
                 runtime.guard(contract, [directory])
@@ -752,6 +801,13 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
         marker, *_ = retirement.paths(contract, identifier)
         runtime.guard(contract, [marker])
         if review.phase.artifact_exists(marker):
+            flag = "--independent-static" if kind == "gates" else "--empirical-only"
+            static = (any(item.get("kind") == "static" for item in value[group][repo]) or
+                      (kind == "preflight" and any(item.get("repo") == repo and item.get("kind") == "static"
+                       and item.get("autonomous_check") is True for item in value.get("prerequisites", []))))
+            if static and historical_retirement(contract, identifier, flag):
+                return {"status": "blocked", "phase_id": identifier,
+                        "reason": "Historical static check retry requires reconciliation"}
             if attempt < value.get("autonomy", {}).get("technical_retries", 0):
                 return {"status": "running", "phase_id": identifier}
             return {"status": "blocked", "phase_id": identifier,
@@ -780,6 +836,10 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
     task = {"schema_version": 1, "id": identifier, "contract_path": str(contract),
             "contract_sha256": workflow.guarded_sha(contract, value), "state_path": str(previous_path),
             "state_sha256": state_hash, "cwd": str(project), "argv": argv, "locks": locks}
+    old = historical_static_status(contract, declaration, task,
+                                   "--independent-static" if kind == "gates" else "--empirical-only")
+    if old is not None:
+        return old
     review.review.publish_once(declaration, task)
     observation = journal.inspect(operations, identifier)
     if observation["status"] == "absent":

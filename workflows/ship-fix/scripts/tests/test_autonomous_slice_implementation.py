@@ -695,6 +695,14 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         self.assertIn(str(output), record["artifact_hashes"])
         args = (Path(self.contract), value, "api", "a", published["path"], published["sha256"], record["state_path"])
         self.assertEqual(record, binding.verify_historical(*args, workflow=workflow, checks=slice_checks))
+        if static:
+            self.assertIn(str(evidence_path), record["artifact_hashes"])
+            (self.repo / "a.txt").write_text("authorized later change\n")
+            self.assertEqual(record, binding.verify_historical(*args, workflow=workflow, checks=slice_checks))
+            evidence_path.write_text("{}")
+            with self.assertRaises(ValueError):
+                binding.verify_historical(*args, workflow=workflow, checks=slice_checks)
+            evidence_path.write_bytes(original_evidence)
         output.write_text("{}")
         with self.assertRaises(ValueError):
             binding.verify_historical(*args, workflow=workflow, checks=slice_checks)

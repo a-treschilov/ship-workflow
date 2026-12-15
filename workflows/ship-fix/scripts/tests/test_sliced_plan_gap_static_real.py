@@ -9,12 +9,18 @@ import unittest
 from unittest.mock import patch
 
 from test_sliced_plan_gap_coordinator_real import SlicedPlanGapCoordinatorRealTests
-from test_sliced_dependency_gate_real import dependency_host
+from test_sliced_dependency_gate_real import dependency_check_code, dependency_host
 from test_autonomous_slice_implementation import auto, slice_accept, slice_checks, slice_review, workflow
 
 
 class SlicedPlanGapStaticRealTests(SlicedPlanGapCoordinatorRealTests):
     def test_plan_gap_rechecks_static_evidence_at_dependency_checkpoint(self):
+        self.exercise_static_dependency_recheck()
+
+    def test_failed_dependency_recheck_seals_static_retry_evidence(self):
+        self.exercise_static_dependency_recheck(failed_check=True)
+
+    def exercise_static_dependency_recheck(self, failed_check=False):
         self.c["criteria"].append({**self.c["criteria"][0], "id": "fix.ac-2", "kind": "static",
                                    "requirement": "dependent result"})
         schedule_file = Path(self.schedule)
@@ -25,7 +31,8 @@ class SlicedPlanGapStaticRealTests(SlicedPlanGapCoordinatorRealTests):
         self.c["slice_schedules"]["api"]["sha256"] = workflow.sha(self.schedule)
         self.c["pre_review_checks"]["api"].append({"id": "early.static", "kind": "static",
             "verification": "Inspect captured source"})
-        self.prepare_run(check_code="print('slice check passed')", gate_code="print('gate passed')",
+        check = dependency_check_code(self.run / "api/slices/a") if failed_check else "print('slice check passed')"
+        self.prepare_run(check_code=check, gate_code="print('gate passed')",
                          checker=True, complete_inventory=True, full_repair_policy=True)
         code = dependency_host()
         anchor = 'bound=json.loads(prompt.splitlines()[1])\n'
@@ -75,6 +82,28 @@ class SlicedPlanGapStaticRealTests(SlicedPlanGapCoordinatorRealTests):
                     break
                 time.sleep(.1)
         events = workflow.history(self.run / "api/slices/b")
+        if failed_check:
+            self.assertTrue(any(event.get("action") == "gate-fix" for _, _, event in events), result)
+            failures = [json.loads(path.read_text()) for path in (self.run / "api/slices/b/gate-failures").glob("*.json")]
+            bound = next(record for record in failures if record.get("dependency_checkpoint"))
+            static_paths = [Path(path) for path in bound["artifact_hashes"]
+                            if "/static-checks/" in path and path.endswith("-evidence.json")]
+            self.assertTrue(static_paths, bound)
+            saved = static_paths[0].read_bytes()
+            static_paths[0].write_text("{}")
+            with self.assertRaises(ValueError):
+                workflow.audit_slice_history(self.contract, "api", "b", strict=True)
+            static_paths[0].write_bytes(saved)
+            sibling = next(Path(path) for path in bound["artifact_hashes"]
+                           if "/slices/a/state-" in path)
+            saved_sibling = sibling.read_bytes()
+            sibling.write_text("{}")
+            with self.assertRaises(ValueError):
+                workflow.audit_slice_history(self.contract, "api", "b", strict=True)
+            sibling.write_bytes(saved_sibling)
+            self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "b", strict=True)["status"])
+            self.assertEqual("accepted", events[-1][2].get("status"), result)
+            return
         self.assertEqual(("accepted", "dependency-recheck"),
                          (events[-1][2].get("status"), events[-1][2].get("action")), result)
         dependency = next(event for _, _, event in events if event.get("action") == "dependency-recheck")
@@ -91,4 +120,6 @@ class SlicedPlanGapStaticRealTests(SlicedPlanGapCoordinatorRealTests):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([SlicedPlanGapStaticRealTests("test_plan_gap_rechecks_static_evidence_at_dependency_checkpoint")])
+    return unittest.TestSuite(SlicedPlanGapStaticRealTests(name) for name in (
+        "test_plan_gap_rechecks_static_evidence_at_dependency_checkpoint",
+        "test_failed_dependency_recheck_seals_static_retry_evidence"))

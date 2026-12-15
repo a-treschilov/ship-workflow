@@ -197,6 +197,11 @@ def prepare(project, contract, value, repo, slice_id, *, workflow, checks):
             paths.append(path)
         evidence = workflow.guarded_load(failure["path"], value)
         paths.extend(Path(item) for item in evidence.get("artifact_hashes", {}))
+    static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                  if value.get("autonomy") is not None and item.get("kind") == "static"}
+    if static_ids:
+        paths.extend(map(Path, checks.static_retry_proof(contract, value, repo, slice_id, previous, state_sha,
+            static_ids, integration=dependency["record"] if dependency else None)))
     workflow.require(identifiers == sorted(set(identifiers)), "Slice failures must be uniquely ordered")
     hashes = {str(path): workflow.guarded_sha(path, value) for path in paths}
     after = workflow.history(contract.parent / repo / "slices" / slice_id, value)
@@ -261,10 +266,18 @@ def verify_historical(contract, value, repo, slice_id, path, expected_sha, previ
                      "Invalid slice failure predecessor")
     dependency = record.get("dependency_checkpoint")
     if previous.get("status") == "accepted":
-        verify_dependency_checkpoint(contract, repo, slice_id, previous_path, record["state_sha256"], dependency,
-                                     seals, workflow=workflow)
+        integration = verify_dependency_checkpoint(contract, repo, slice_id, previous_path, record["state_sha256"], dependency,
+                                                    seals, workflow=workflow)
     else:
+        integration = None
         workflow.require(dependency is None, "Unexpected dependency failure checkpoint")
+    static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                  if value.get("autonomy") is not None and item.get("kind") == "static"}
+    if static_ids:
+        paths = checks.static_retry_proof(contract, value, repo, slice_id, previous, record["state_sha256"],
+                                          static_ids, integration=integration, historical_seals=seals)
+        workflow.require(all(str(item) in seals and workflow.guarded_sha(item, value) == seals[str(item)]
+                             for item in paths), "Static retry evidence is not fully sealed")
     workflow.require(record.get("schedule_path") == value.get("slice_schedules", {}).get(repo, {}).get("path"),
                      "Slice failure schedule differs")
     match = re.fullmatch(r"auto-slice-pre-review-([0-9a-f]{64})(?:-retry-([1-9][0-9]*))?", phase_id)
