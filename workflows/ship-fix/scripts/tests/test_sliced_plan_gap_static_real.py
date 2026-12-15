@@ -97,7 +97,9 @@ class SlicedPlanGapStaticRealTests(SlicedPlanGapCoordinatorRealTests):
             sibling = next(Path(path) for path in bound["artifact_hashes"]
                            if "/slices/a/state-" in path)
             saved_sibling = sibling.read_bytes()
-            sibling.write_text("{}")
+            altered_sibling = json.loads(saved_sibling)
+            altered_sibling["tampered"] = True
+            sibling.write_text(json.dumps(altered_sibling))
             with self.assertRaises(ValueError):
                 workflow.audit_slice_history(self.contract, "api", "b", strict=True)
             sibling.write_bytes(saved_sibling)

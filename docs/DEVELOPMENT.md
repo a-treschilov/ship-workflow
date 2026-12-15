@@ -242,7 +242,9 @@ retry accounting and finding outcomes need integration tests when its caller cha
 repository lock and advances only with validated gate evidence. A lost worker does not imply a failed check;
 the guarded process group can finish and its phase result and evidence remain subject to normal validation.
 The supervisor obtains source-bound independent static inspections before running empirical gates;
-unsupported or unverified gates still block the transition.
+unsupported or unverified gates still block the transition. A historical autonomous static-check task with the
+older runner command is observed without rewriting or restarting it; an unstarted, completed or retired task
+blocks for reconciliation because automatic migration is not supported.
 For a supported unsliced pre-review, the scheduler snapshots declared deliverables and binds the selected
 manifest to the predecessor state and the pre-review evidence. A changed deliverable is not reused as the
 same snapshot. For the new checker policy, materialized static assessment evidence is bound to the sealed
@@ -650,8 +652,9 @@ Helpers are intentionally narrow:
   empirical evidence in the checker response; verified state seals the complete selection and its artifacts.
   Completion status rechecks the source and declared inputs against the final observation.
   The source-bound `static-check` agent phase, dispatcher and response parser can observe declared static
-  checks independently and record checker evidence. Autonomous preflight, whole-repository pre-review and gates combine source-bound static
-  observations with executable checks and seal them into the ready state. Local inputs are snapshotted before
+  checks independently and record checker evidence. Autonomous preflight, whole-repository pre-review and gates
+  combine source-bound static observations with executable checks and seal them into their respective lifecycle
+  states. Local inputs are snapshotted before
   dispatch, named in the task and inspected sites, and rechecked while current. STORE input versions are
   observed before and after inspection and checked again when current evidence is used. Pre-review observations
   and gate observations also bind selected deliverables. Slice pre-review observations bind the slice state and
