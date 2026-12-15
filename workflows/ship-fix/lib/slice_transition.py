@@ -335,7 +335,7 @@ def validate_transition_evidence(context, *, access):
             data["pre_review_source_manifest"] = path
             sealed.append(path)
         sealed += paths + check_set(value, repo, "pre_review_checks", request.get("pre_review_evidence_paths"),
-                                    check_source, delivery=delivery)
+                                    check_source, delivery=delivery, slice_id=slice_id)
     if status in {"needs-fix", "reviewed"} and continuation_limit is None and not deferring:
         data.pop("deferred_finding_ids", None)
         data.pop("review_deferral_paths", None)

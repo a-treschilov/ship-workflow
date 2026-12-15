@@ -1,6 +1,7 @@
 """Run bounded, journaled repairs of failed checks or assessed plan gaps."""
 
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -32,6 +33,34 @@ def budget_output(text):
     if not isinstance(value, dict) or raw[end:].strip() not in {"", "OK: review-budget"}:
         raise ValueError("Gate repair precheck returned unexpected output")
     return value
+
+
+def gate_author_dispatched(contract, value, repo, previous_path, previous, plan, prior_capsule, identifier):
+    """Authenticate the author's durable intent before treating failure evidence as historical."""
+    operations = contract.parent / "operations"
+    intent_path = operations / (identifier + "-intent.json")
+    runtime.guard(contract, [intent_path])
+    if not workflow.guarded_exists(intent_path, value):
+        return False
+    task = phase.agent_operation.load_task(operations, identifier, check_live_role=False)
+    declaration_path = operations / (identifier + "-dispatch.json")
+    start_path = contract.parent / "telemetry" / (identifier + "-start.json")
+    runtime.guard(contract, [declaration_path, start_path])
+    declaration, _ = journal.read(declaration_path)
+    start, _ = journal.read(start_path)
+    intent, _ = journal.read(intent_path)
+    phase.agent_operation.validate_dispatch(task, declaration, start)
+    prefix = response.bound_gate_prompt(value, repo, previous_path, previous,
+        contract.parent / "tasks" / (identifier + ".json"), prior_capsule, plan["failures"])
+    if (task.get("role") != "implementer" or not task.get("prompt", "").startswith(prefix)
+            or start.get("phase") != "gate-fix" or start.get("repo") != repo
+            or start.get("previous_state_sha256") != workflow.guarded_sha(previous_path, value)
+            or not isinstance(intent, dict) or intent.get("id") != identifier
+            or intent.get("argv") != task.get("argv") or intent.get("cwd") != task.get("cwd")
+            or intent.get("locks") != task.get("locks") or intent.get("policy_contract") != str(contract)
+            or intent.get("stdin_sha256") != hashlib.sha256(task["prompt"].encode()).hexdigest()):
+        raise ValueError("Gate author intent does not bind the checked failure")
+    return True
 
 
 def prepare_plan(project, contract, value, repo, previous_path, previous, path, prior_capsule, matrix_refresh=None):
@@ -108,6 +137,14 @@ def prepare_plan(project, contract, value, repo, previous_path, previous, path, 
             or not isinstance(plan.get("failures"), list) or not plan["failures"]):
         raise ValueError("Recorded gate repair precheck differs from the current state")
     declared = {item["id"] for item in value[group][repo]}
+    author_id = path.parent.name
+    base_author = re.sub(r"-retry-[1-9][0-9]*$", "", author_id)
+    match = re.fullmatch(re.escape(base_author) + r"-retry-([1-9][0-9]*)", author_id)
+    attempts = int(match.group(1)) if match else 0
+    identifiers = [base_author if number == 0 else base_author + "-retry-" + str(number)
+                   for number in range(attempts + 1)]
+    dispatched = any(gate_author_dispatched(contract, value, repo, previous_path, previous, plan, prior_capsule, item)
+                     for item in identifiers)
     seen = []
     for item in plan["failures"]:
         if not isinstance(item, dict) or item.get("id") not in declared or item["id"] in seen:
@@ -116,7 +153,7 @@ def prepare_plan(project, contract, value, repo, previous_path, previous, path, 
         runtime.guard(contract, [failure])
         if item.get("path") != str(failure) or item.get("sha256") != journal.file_sha256(failure):
             raise ValueError("Recorded gate failure changed")
-        workflow.gate_failure_proof(value, repo, str(failure), previous)
+        (workflow.sealed_gate_failure_proof if dispatched else workflow.gate_failure_proof)(value, repo, str(failure), previous)
         seen.append(item["id"])
     if seen != sorted(seen):
         raise ValueError("Gate failures must be uniquely ordered")

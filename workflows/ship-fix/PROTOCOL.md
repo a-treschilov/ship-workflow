@@ -149,10 +149,14 @@ retain their original run-relative deadline.
 If pre-creation contract validation rejects a proposal, the bootstrap records the reason and requests up to
 three revised proposals while retaining the original input and a shared technical-retry budget. No run is
 created until validation passes. A change to the original input during bootstrap stops preparation.
-For `auto-step` and `auto`, the current executor requires empirical argv checks in preflight, pre-review and
-gates. Unsupported check declarations are returned for revision before run creation; the planner may replace
-one only with an equivalent justified check, and must report a blocker when that cannot be established.
+For `auto-step` and `auto`, the current executor runs empirical `argv` or legacy `command` checks and obtains
+independent observations for static checks in preflight, pre-review and gates. Unsupported check declarations
+are returned for revision before run creation; the planner may replace one only with an equivalent justified
+check, and must report a blocker when that cannot be established.
 Direct `prepare` and `launch` retain their existing contract compatibility.
+An existing autonomous static check task created with the earlier runner command is never rewritten or
+restarted. A running or uncertain worker is observed; an unstarted, completed or retired task blocks for
+reconciliation. Automatic migration of that historical task to an independent static inspection is not supported.
 An autonomous contract may set `independent_repos: true` only when the approved input establishes that
 repositories require no shared build, synchronization, external store or cross-repository criterion. Roots
 must be disjoint. The scheduler processes them sequentially and rechecks every previously verified repository;
@@ -296,7 +300,10 @@ force, and files created later do not acquire a fabricated starting baseline. Ex
 For slice pre-review checks, a recorded failed check operation may be rerun against the same audited slice state
 within `autonomy.technical_retries`. Every attempt has separate operation, phase and evidence paths; retry selection
 rechecks preceding failure records and the unchanged source. Unknown, unsupported or still-running outcomes do not
-authorize another attempt. Exhaustion preserves the failure and leaves the slice unadvanced until a supported
+authorize another attempt. When the same group contains static checks, their independent evidence must also
+validate against that slice state and its checkpoint before a failed executable check can be retried or sent for
+repair. Failure records seal this evidence for historical audit. Exhaustion preserves the failure and leaves the
+slice unadvanced until a supported
 repair is recorded; only real passing evidence permits pre-review to pass.
 When retries are exhausted, the controller reports `repairable_failures` only for complete, independently recorded
 failed check commands whose evidence matches the original slice and the current complete check capture scope. The
@@ -510,6 +517,18 @@ assessment and all source bindings. Omit `assessment_repo` for legacy behavior. 
 sealed contract to add it. Checks that depend on a later operation (such as consumer sync) belong to a
 separate criterion assessed after that operation, not to an earlier repo's acceptance.
 Prerequisites have id, repo, kind, verification and evidence_paths, verified independently before edits.
+New autonomous prerequisites declare `autonomous_check: true`, omit populated `evidence_paths`, and use exactly
+one `argv` or legacy `command`, together with any declared `input_paths` and `external_input_stores`. The
+controller runs it during preflight against initialized source, records its real result, and supplies evidence in
+the preflight report's `prerequisite_evidence_paths` map. A failed, unavailable, interrupted or stale observation
+cannot advance the repository to `ready`. The transition validates and seals the preflight task, process output,
+phase boundaries and its result or recovered process observations; each empirical prerequisite must bind that
+attempt's record. Historical prerequisites continue to use their recorded evidence paths.
+An autonomous static prerequisite may declare `autonomous_check: true` without an executable command.
+An independent inspector must establish it against captured source and declared inputs before edits; its
+source-bound operation and evidence are sealed into the same preflight report. An unverified inspection blocks.
+For compatibility, a historical prerequisite that has populated `evidence_paths` remains evidence-backed even
+if it also has an `autonomous_check` extension field; the controller does not reinterpret or execute it.
 Excluded required repos remain gaps: do not silently remove them from criteria to satisfy repo validation.
 
 For ship, add `plan_path`, `approved_snapshot` (immutable full approved plan copy), `plan_sha256`,
@@ -519,10 +538,42 @@ partial work, never complete. The checker confirms extraction correctness. Plan 
 block completion. Execution status/handoff edits and archival happen only after the completion certificate;
 they do not rewrite approved snapshot/requirements.
 
-For fix, acceptance mode is `reproduced-bug`, `improvement`, or `unavailable-baseline` (requires reason).
+For fix, acceptance mode is `reproduced-bug`, `improvement`, `unavailable-baseline` (requires reason),
+or `scenario-probe` described below.
 A reproduced bug records `before_evidence: {repo: absolute_evidence_path}` on the initial source state.
 Before and after evidence share the exact `scenario` string. Before failure is historical evidence, not
 proof of final code; never invent it. Each criterion_id refers to an actual acceptance criterion.
+
+The `scenario-probe` mode declares a probe per repository participating in the original
+empirical scenario. Each probe has an exact `argv` or `command`, a `failure` object with expected nonzero
+`exit_code`, `stream` (`stdout` or `stderr`) and nonempty `contains`, and an optional `success` object with
+`stream` and `contains`. Optional `input_paths` and `external_input_stores` follow check input rules. An
+observation alone is not evidence or a reproduced-bug claim. Preflight validates the complete original
+selection and seals its operation and observation artifacts into the ready state. Acceptance requires the final
+empirical evidence selected by the independent checker; existing contracts keep their historical semantics.
+The autonomous scheduler initializes all repositories and runs every initial scenario probe before preflight.
+It holds exclusive locks on scenario participants while each worker runs, and revalidates the journal and
+observation under those locks. An unavailable, unexpected or unfinished observation cannot authorize edits.
+A worker that fails before publishing an intent may be retired only under its dispatch lock with its task,
+launch request and nonempty diagnostic preserved. A new attempt consumes the original technical retry budget,
+and the resulting selection seals every retired attempt. A running or uncertain operation is never retired;
+an unavailable probe or an unexpected symptom remains a blocker, not a technical retry or reproduction.
+If the final worker result is missing but the guarded process group is confirmed exited, the controller may
+recover a complete observation only when the retained output hashes, task, command, symptom and input/source
+bindings all validate. It records the process boundary rather than inventing a worker exit code and does not
+recover a deadline-terminated process.
+After gates the controller reruns the same declared probe on the current source, binds its observation to the
+initial selection and records empirical evidence per applicable criterion. The checker phase start hashes the
+selection and evidence, and its operation proof binds those hashes to its prompt. An unavailable or unsuccessful
+final probe blocks the checker. Acceptance revalidates both operations, the current source and inputs, and seals
+the complete evidence in verified state; completion status rechecks those current bindings.
+When a scenario observation blocks, controller status retains its classification in `scenario_observation`,
+including `unavailable` or `unexpected-failure`, without reporting either as reproduction.
+For diagnostic work only, `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py scenario-observe --contract CONTRACT --repo REPO --boundary before --out-dir RUN_DIR/scenario-observations/REPO/UNIQUE_ATTEMPT`
+executes the declared probe against the initialized source. It records its actual command, status, logs,
+source and input snapshots in a write-once observation. A missing executable, signal, mismatched symptom,
+changed input or changed source is not reproduction. The `after` boundary requires a `gates-passed` state;
+neither boundary advances the lifecycle or substitutes for independent acceptance.
 
 For each new run validate before use, including every declared slice schedule, with a unique attempt ID:
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_state.py validate-run --contract CONTRACT_PATH --attempt-id ATTEMPT_ID`.
@@ -803,8 +854,9 @@ Write bound `preflight.json` with status passed/blocked, evidence_paths and bloc
 preflight requires independent evidence for every declared preflight check and prerequisite. Unknown or
 unavailable environment is blocked. A user-authorized code-only continuation records bound authorization
 JSON with `user_authorization`; it can reach implemented, never verified/completed/archive. No silent waiver.
-For an already initialized repository, the internal scheduler can journal supported declared `argv` preflight
-probes and advance to ready after validating every required probe and prerequisite. Unsupported or failed
+For an already initialized repository, the internal scheduler can journal supported empirical `argv` and legacy
+`command` preflight probes, obtain independent static observations, and advance to ready after validating every
+required probe and prerequisite. Unsupported or failed
 preflight checks do not start an author. A recorded failed probe may be retried up to the authorized technical
 retry limit with a new operation and phase each time; unsupported or exhausted checks remain blocked, and
 resuming does not reset the attempt count.
@@ -851,7 +903,7 @@ To bind these observations to the run, declare them as `argv` checks in the cont
 mount, effective DSN/database, and idle probes that exit non-zero when the scratch is busy) and run them with
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run_checks.py --contract C --repo R --scope SCOPE --out-dir NEW_DIR --group preflight_checks`
 immediately before the DB-backed gates (also usable with `--group required_gates` / `pre_review_checks`). It runs each declared argv
-unchanged, saves the log and real exit code, captures before/after manifests and records orchestrator evidence through
+unchanged or a legacy `command` as described below, saves the log and real exit code, captures before/after manifests and records orchestrator evidence through
 `record-evidence`, keeping failed results with a `reason`. Output directories are write-once; use a new one per run.
 Ordinary check IDs retain their existing artifact names. IDs unsuitable for file names use deterministic hashed
 subdirectories; evidence and check results retain the original declared ID.
@@ -859,9 +911,10 @@ Undecodable command-output bytes are replaced in the sanitized log; the actual e
 
 Both `gates` and `checks --group required_gates` report every required ID, its selection and status. For
 `gates`, phase-end includes `gate_results` for every required ID, with selection, status and actual exit code.
-The phase passes only when all required checks passed in that invocation. An unsupported `command` check requires
-an independent execution and evidence via `record-evidence`; a static check requires independent inspection and
-evidence. The runner does not execute shell strings. A successful `--ids` subset exits zero for the selected checks
+The phase passes only when all required checks passed in that invocation. An empirical check declared with the
+legacy `command` field runs its exact contract string through the system shell, with the same source, input,
+log and exit-code bindings as an `argv` check. Do not synthesize a shell command from an `argv` check. A static
+check requires independent inspection and evidence. A successful `--ids` subset exits zero for the selected checks
 and records the incomplete phase as blocked. Failed checks make the phase failed; unsupported or unselected checks
 make an otherwise incomplete phase blocked. Evidence for every required ID remains necessary for certification.
 The batch summary labels selected-check results when `--ids` is used and reports each repo's phase status.
@@ -1540,7 +1593,7 @@ Implementer `run` accepts `--deliverable-manifest` for evidence about the select
 check must be runnable on each slice and at the repo boundary. Put a check that consumes a later deliverable
 in `required_gates`.
 
-For an empirical `argv` check, list all inputs in `input_paths` and map each STORE input's absolute path to its
+For an empirical `argv` or legacy `command` check, list all inputs in `input_paths` and map each STORE input's absolute path to its
 STORE name in `external_input_stores`, for example
 `"input_paths":["/data/workflow-results/result.bin"],"external_input_stores":{"/data/workflow-results/result.bin":"results"}`.
 Runners save small input snapshots as before. For STORE inputs, they save distinct run-local before and after
@@ -1871,6 +1924,15 @@ unsupported action, and path/SHA-256 references for published logs and evidence.
 whole-phase status independently of the selected-check exit code. The default text output remains available.
 The JSON `exit_code` is the command exit code. Its `status` is `incomplete` when the selected command exits
 successfully but a selected check is unsupported, unverified or unrun, or the gates phase is blocked.
+For `checks --group preflight_checks` or `checks --group pre_review_checks`, `--empirical-only` executes only
+empirical checks and reports selected static checks as unsupported; it does not claim that they passed. The
+autonomous controller obtains separate independent static evidence before using a combined result.
+`gates --repo ... --independent-static` is reserved for autonomous whole-repository gates: it validates the
+source-bound static evidence before and after the empirical commands. It blocks if that evidence is missing or
+stale, and never executes a legacy command declared as a static inspection.
+Before a gate-fix author is dispatched, the failed-check evidence and its declared inputs must still match.
+After an authorized author starts changing the source, the original failure is revalidated against its sealed
+artifacts instead of requiring the modified deliverable to equal its earlier snapshot.
 `unknown` is legitimate; never infer a reason (e.g. context overflow) from duration alone.
 Contracts with `telemetry_policy.run_local_seals: true` make `complete` reject sealing mutable documents outside
 RUN_DIR and the assigned repos (stage-05's certificate sealed the live `stage-05.md`, so a later status edit
@@ -1878,7 +1940,17 @@ invalidated it). Contracts with `telemetry_policy.end_reason_required: true` (op
 non-passed phase end. Include actual agent_id,
 tool_use_id/message IDs, session_id, round/attempt when available; never guess. Start may precede knowing
 agent_id; put it on end. Start hash binds end. Phases: slicer, setup, preflight, implement, pre-review, review, review-fix,
-gate-fix, checker, gates, checkpoint-wait. The `slicer` phase is written only by `slicer-proposal` before
+gate-fix, checker, matrix-refresh, static-check, requirement-check, gates, checkpoint-wait. The `static-check`
+phase is a read-only, source-bound plan-checker operation for a specified preflight, pre-review or gates stage;
+its response alone is not check evidence and does not advance the lifecycle. The autonomous controller can
+validate and seal static preflight, whole-repository pre-review and required gate observations with local input snapshots and
+STORE versions into the corresponding states. The inspector must cite each declared input, and current
+validation checks that the inputs still match. STORE versions are observed at both boundaries; pre-review
+observations and gates also bind selected deliverables. Slice pre-review observations bind the slice predecessor
+and its full check scope. A static dependency recheck additionally binds the authorized integration checkpoint,
+its captured source and the relevant sibling history; the evidence and checkpoint provenance are revalidated
+when the dependent slice advances and when its history is audited.
+The `slicer` phase is written only by `slicer-proposal` before
 contract publication. The `setup` phase is written only by `validate-run` and does not
 prove preflight or any check passed. Capture phases for resumed agents too, not just fresh spawns. Tool-level wait calls (waiting for an agent result, status checks) are not phases and emit no phase-start/phase-end events; only the workflow stages listed above emit phase events.
 

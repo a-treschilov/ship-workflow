@@ -49,6 +49,14 @@ runtime = review.phase.agent_operation.runtime_access
 _slice_modules = None
 
 
+def checks_started(contract, value, events, kind):
+    """Rejoin an existing check worker before reconsidering its static inputs."""
+    state_hash = workflow.guarded_sha(events[-1][1], value)
+    task = contract.parent / "operations" / ("auto-" + kind + "-" + state_hash + "-gate-task.json")
+    runtime.guard(contract, [task])
+    return review.phase.artifact_exists(task)
+
+
 def slice_components():
     """Load slice orchestration only for a contract that actually uses slices."""
     global _slice_modules
@@ -123,10 +131,16 @@ def step(project_root, contract_path, host, executable, *, now=None):
             if current_time >= deadline:
                 return {"status": "blocked", "reason": "Autonomous deadline reached",
                         "deadline_at": deadline.isoformat()}
-            if value.get("initialize_all_repos"):
+            scenario_before = (value.get("workflow") == "fix"
+                               and value.get("acceptance", {}).get("mode") == "scenario-probe")
+            if value.get("initialize_all_repos") or scenario_before:
                 result = initialize_missing(project, contract, value, host, executable, deadline)
                 if result is not None:
                     return result
+            if scenario_before:
+                result = load("autonomous_scenario_operation").advance_initial(project, contract, value, deadline)
+                if result is not None:
+                    return {**result, "deadline_at": deadline.isoformat()}
             return _step(project, contract, value, host, executable, deadline)
         finally:
             os.close(fd)
@@ -212,6 +226,15 @@ def _step(project, contract, value, host, executable, deadline):
         if current == "uninitialized":
             result = setup.advance(project, contract, repo, host, executable)
         elif current == "initialized":
+            if ((any(item.get("kind") == "static" for item in value["preflight_checks"][repo])
+                 or any(item.get("repo") == repo and item.get("kind") == "static"
+                        and workflow.contract_rules.is_autonomous_prerequisite(item)
+                        for item in value.get("prerequisites", [])))
+                    and not checks_started(contract, value, events, "preflight")):
+                static = load("autonomous_static_checks").advance(project, contract, repo, host, executable,
+                                                                   stage="preflight", verify_models=True)
+                if static.get("status") != "observed":
+                    return {**static, "repo": repo, "stage": "static-preflight", "deadline_at": deadline.isoformat()}
             result = gates.advance(project, contract, repo, kind="preflight")
         elif current == "ready" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
             slice_selection, slice_implementation, slice_checks, slice_review, slice_accept, slice_gate = slice_components()
@@ -224,6 +247,13 @@ def _step(project, contract, value, host, executable, deadline):
             elif selected["action"] == "pre-review":
                 slice_id = selected["slice_id"]
                 slice_events = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+                if (slice_events and any(item.get("kind") == "static" for item in value["pre_review_checks"][repo])
+                        and not checks_started(contract, value, slice_events, "slice-pre-review")):
+                    static = load("autonomous_static_checks").advance(project, contract, repo, host, executable,
+                        stage="pre-review", slice_id=slice_id, verify_models=True)
+                    if static.get("status") != "observed":
+                        return {**static, "repo": repo, "slice_id": slice_id, "stage": "slice-static-pre-review",
+                                "deadline_at": deadline.isoformat()}
                 ref = events[-1][2].get("slice_gate_reservation") if events else None
                 reserved = (slice_events and isinstance(ref, dict) and ref.get("slice_id") == slice_id
                             and ref.get("slice_state_path") == str(slice_events[-1][1])
@@ -264,6 +294,12 @@ def _step(project, contract, value, host, executable, deadline):
                         "reason": "Autonomous author requires operation-bound implementation policy"}
             result = implementation.advance(project, contract, repo, host, executable)
         elif current in {"implemented", "edited-unverified"}:
+            if (any(item.get("kind") == "static" for item in value["pre_review_checks"][repo])
+                    and not checks_started(contract, value, events, "pre-review")):
+                static = load("autonomous_static_checks").advance(project, contract, repo, host, executable,
+                                                                   stage="pre-review", verify_models=True)
+                if static.get("status") != "observed":
+                    return {**static, "repo": repo, "stage": "static-pre-review", "deadline_at": deadline.isoformat()}
             matrix_refresh = None
             if value.get("workflow") == "fix" and value.get("_fix_amendments"):
                 refreshed = load("autonomous_matrix_refresh").advance(project, contract, repo, host, executable)
@@ -292,12 +328,23 @@ def _step(project, contract, value, host, executable, deadline):
                         "reason": "Autonomous repair requires operation-bound repair policy"}
             result = repair.advance(project, contract, repo, host, executable)
         elif current in {"reviewed", "reviewed-with-findings"}:
+            if (any(item.get("kind") == "static" for item in value["required_gates"][repo])
+                    and not checks_started(contract, value, events, "gates")):
+                static = load("autonomous_static_checks").advance(project, contract, repo, host, executable,
+                                                                   stage="gates", verify_models=True)
+                if static.get("status") != "observed":
+                    return {**static, "repo": repo, "stage": "static-gates", "deadline_at": deadline.isoformat()}
             if (value.get("telemetry_policy", {}).get("agent_gate_repair_required") and not value.get("from_review")
                     and not value.get("slice_schedules", {}).get(repo)):
                 result = gate_repair.advance(project, contract, repo, host, executable)
             else:
                 result = gates.advance(project, contract, repo)
         elif current == "gates-passed" and value.get("telemetry_policy", {}).get("agent_checker_required"):
+            if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
+                    and repo in value["acceptance"]["scenario_probes"]):
+                outcome = load("autonomous_scenario_operation").advance_final(project, contract, value, repo, deadline)
+                if outcome is not None:
+                    return {**outcome, "repo": repo, "deadline_at": deadline.isoformat()}
             if (value.get("telemetry_policy", {}).get("agent_plan_gap_required") and not value.get("from_review")
                     and value.get("slice_schedules", {}).get(repo)):
                 result = load("autonomous_slice_plan_gap").advance(project, contract, repo, host, executable)
@@ -372,6 +419,13 @@ def completion_status(contract, value):
             value, repo, latest, allow_pending_archive=value.get("workflow") == "ship"))
         if entry.get("source_fingerprint") != final["fingerprint"]:
             raise ValueError("Completion source changed after certification")
+        if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
+                and repo in value["acceptance"]["scenario_probes"]):
+            delivery, _ = workflow.deliverable_binding(value, repo, latest.get("deliverable_manifest_path"))
+            scenario_paths = workflow.assessment(value, repo, latest["assessment_path"], final,
+                workflow.manifest(value, repo, latest["initial_manifest"]), delivery=delivery)
+            if any(seals.get(name) != workflow.guarded_sha(name, value) for name in scenario_paths):
+                raise ValueError("Completion scenario evidence is not sealed")
         if value.get("deliverables", {}).get(repo):
             deliveries = workflow.delivery_status(value, repo, latest)
             if any(item.get("status") != "verified" for item in deliveries):

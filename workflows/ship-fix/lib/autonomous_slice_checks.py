@@ -43,6 +43,8 @@ def parameters(contract, value, repo, slice_id, previous, state_hash, attempt=0)
     argv = [sys.executable, "-I", "-B", RUNNER, "checks", "--contract", str(contract), "--repo", repo,
             "--scope", str(scope), "--out-dir", str(out_dir), "--group", "pre_review_checks",
             "--slice", slice_id, "--schedule", schedule]
+    if value.get("autonomy") is not None and any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+        argv += ["--empirical-only"]
     if previous.get("deliverable_manifest_path"):
         argv += ["--deliverable-manifest", previous["deliverable_manifest_path"]]
     argv += ["--format", "json"]
@@ -99,6 +101,29 @@ def preflight(contract_path, identifier, argv, cwd, stdin, locks):
     workflow.fresh(value, repo, source_path, source_scope)
 
 
+def static_retry_proof(contract, value, repo, slice_id, previous, state_hash, static_ids, *,
+                       integration=None, historical_seals=None):
+    """Authenticate the independent static results used to authorize a failed-check retry or repair."""
+    phase_id = "auto-static-pre-review-" + state_hash
+    _, source = load("autonomous_static_checks").slice_source(
+        contract, value, repo, slice_id, phase_id, previous, create=False, fresh=historical_seals is None,
+        expected_source_path=integration["start_manifest"] if integration else None)
+    paths = []
+    for check_id in static_ids:
+        path = (contract.parent / "static-checks" / repo / phase_id /
+                (workflow.state.digest(check_id) + "-evidence.json"))
+        runtime.guard(contract, [path])
+        if historical_seals is None:
+            item = workflow.selected_slice(value, repo, slice_id, value["slice_schedules"][repo]["path"])
+            delivery, _ = workflow.deliverable_binding(value, repo, previous.get("deliverable_manifest_path"),
+                                                       slice_item=item)
+        else:
+            delivery = workflow.guarded_load(path, value).get("deliverable_binding")
+        paths.extend(load("static_check_proof").validate({**value, "_contract_path": str(contract)}, repo,
+            str(path), source, check_id, delivery=delivery, historical_seals=historical_seals))
+    return paths
+
+
 def check_attempt(contract, value, repo, slice_id, state_hash):
     """Retry only a recorded failed probe, never an unsupported or unknown result."""
     limit = value.get("autonomy", {}).get("technical_retries", 0)
@@ -106,6 +131,15 @@ def check_attempt(contract, value, repo, slice_id, state_hash):
     base = "auto-slice-pre-review-" + state_hash
     for attempt in range(limit + 1):
         identifier = base if attempt == 0 else base + "-retry-" + str(attempt)
+        task_path = operations / (identifier + "-gate-task.json")
+        runtime.guard(contract, [task_path])
+        if review.phase.artifact_exists(task_path):
+            task, _ = journal.read(task_path)
+            events = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+            canonical = parameters(contract, value, repo, slice_id, events[-1][2], state_hash, attempt)[-1]
+            if isinstance(task, dict) and load("autonomous_gates").historical_static_argv(
+                    task.get("argv"), canonical, "--empirical-only"):
+                return attempt
         start_path = contract.parent / "telemetry" / (identifier + "-start.json")
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         marker, *_ = preintent_retry.paths(contract, identifier)
@@ -166,12 +200,28 @@ def check_attempt(contract, value, repo, slice_id, state_hash):
         entry = repos.get(repo) if isinstance(repos, dict) and set(repos) == {repo} else None
         checks = entry.get("checks") if isinstance(entry, dict) else None
         declared = {item["id"] for item in value["pre_review_checks"][repo]}
+        static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                      if value.get("autonomy") is not None and item.get("kind") == "static"}
         if (not isinstance(entry, dict) or entry.get("group") != "pre_review_checks"
                 or not isinstance(checks, dict) or set(checks) != declared
                 or not all(isinstance(item, dict) and item.get("selected") is True
-                           and item.get("status") in {"passed", "failed"} for item in checks.values())
+                           and item.get("status") in ({"unsupported"} if check_id in static_ids else {"passed", "failed"})
+                           for check_id, item in checks.items())
                 or not any(item["status"] == "failed" for item in checks.values())):
             return attempt
+        if static_ids:
+            task_path = operations / (identifier + "-gate-task.json")
+            runtime.guard(contract, [task_path])
+            task, _ = journal.read(task_path)
+            events = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+            previous = events[-1][2]
+            integration = (integration_checkpoint(contract, value, repo, slice_id,
+                task["integration_path"], task["integration_sha256"]) if task.get("integration_path") else None)
+            try:
+                static_retry_proof(contract, value, repo, slice_id, previous, state_hash, static_ids,
+                                   integration=integration)
+            except (ValueError, OSError, KeyError):
+                return attempt
     raise ValueError("Slice check retry selection failed")
 
 
@@ -202,6 +252,10 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
     marker, *_ = preintent_retry.paths(contract, identifier)
     runtime.guard(contract, [marker])
     if phase.artifact_exists(marker):
+        if (any(item.get("kind") == "static" for item in value["pre_review_checks"][repo])
+                and load("autonomous_gates").historical_retirement(contract, identifier, "--empirical-only")):
+            return {"status": "blocked", "phase_id": identifier,
+                    "reason": "Historical static check retry requires reconciliation"}
         if attempt < value.get("autonomy", {}).get("technical_retries", 0):
             return {"status": "running", "phase_id": identifier}
         return {"status": "blocked", "phase_id": identifier, "reason": "Slice check technical retries exhausted",
@@ -225,6 +279,9 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
             "state_path": str(previous_path), "state_sha256": state_hash, "cwd": str(project), "argv": argv, "locks": locks}
     if integration is not None:
         task.update(integration_path=str(integration_path), integration_sha256=integration_sha)
+    old = load("autonomous_gates").historical_static_status(contract, task_path, task, "--empirical-only")
+    if old is not None:
+        return old
     review.review.publish_once(task_path, task)
     observation = journal.inspect(operations, identifier)
     if observation["status"] == "absent":
@@ -274,13 +331,16 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
     entry = repos.get(repo) if isinstance(repos, dict) else None
     checks = entry.get("checks") if isinstance(entry, dict) else None
     declared = {item["id"] for item in value["pre_review_checks"][repo]}
+    static_ids = {item["id"] for item in value["pre_review_checks"][repo]
+                  if value.get("autonomy") is not None and item.get("kind") == "static"}
     valid = (isinstance(summary, dict) and summary.get("command") == "checks"
-             and summary.get("status") == "passed" and summary.get("exit_code") == 0
+             and summary.get("status") == ("incomplete" if static_ids else "passed") and summary.get("exit_code") == 0
              and (actual_exit == 0 or observation["status"] == "uncertain")
              and isinstance(repos, dict) and set(repos) == {repo} and isinstance(entry, dict)
              and entry.get("group") == "pre_review_checks" and isinstance(checks, dict) and set(checks) == declared
-             and all(isinstance(item, dict) and item.get("selected") is True and item.get("status") == "passed"
-                     for item in checks.values()))
+             and all(isinstance(item, dict) and item.get("selected") is True
+                     and item.get("status") == ("unsupported" if check_id in static_ids else "passed")
+                     for check_id, item in checks.items()))
     evidence = {}
     if isinstance(checks, dict):
         for check_id, item in checks.items():
@@ -297,7 +357,26 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
             if workflow.guarded_sha(path, value) != reference.get("sha256"):
                 raise ValueError("Slice check evidence changed after execution")
             evidence[check_id] = str(path)
+    static_phase = "auto-static-pre-review-" + state_hash
+    for check_id in static_ids:
+        path = contract.parent / "static-checks" / repo / static_phase / (workflow.state.digest(check_id) + "-evidence.json")
+        runtime.guard(contract, [path])
+        if not phase.artifact_exists(path):
+            valid = False
+        else:
+            evidence[check_id] = str(path)
     valid = valid and set(evidence) == declared
+    if valid and static_ids:
+        try:
+            _, check_source = load("autonomous_static_checks").slice_source(
+                contract, value, repo, slice_id, static_phase, previous, create=False,
+                expected_source_path=integration["start_manifest"] if integration else None)
+            item = workflow.selected_slice(value, repo, slice_id, value["slice_schedules"][repo]["path"])
+            binding, _ = workflow.deliverable_binding(value, repo, previous.get("deliverable_manifest_path"), slice_item=item)
+            workflow.check_set(value, repo, "pre_review_checks", [evidence[item["id"]]
+                               for item in value["pre_review_checks"][repo]], check_source, delivery=binding, slice_id=slice_id)
+        except (ValueError, OSError, KeyError):
+            valid = False
     phase_status = "passed" if valid else "failed" if isinstance(summary, dict) and summary.get("status") == "failed" else "blocked"
     phase.helper(project, contract, identifier, "phase-end", {"phase": "pre-review", "repo": repo, "slice_id": slice_id,
                  "status": phase_status, "end_reason": "done" if phase_status != "blocked" else "unknown"})
@@ -309,12 +388,22 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
                 return {"status": "running", "phase_id": identifier, "reason": "Retrying failed slice check",
                         "technical_retries_used": next_attempt, "technical_retries_limit": limit}
         failures = []
+        static_proven = not static_ids
+        if static_ids:
+            try:
+                static_retry_proof(contract, value, repo, slice_id, previous, state_hash, static_ids,
+                                   integration=integration)
+                static_proven = True
+            except (ValueError, OSError, KeyError):
+                pass
         if (phase_status == "failed" and isinstance(summary, dict) and summary.get("command") == "checks"
+                and static_proven
                 and summary.get("exit_code") == 1 and (actual_exit == 1 or observation["status"] == "uncertain")
                 and isinstance(repos, dict) and set(repos) == {repo} and isinstance(entry, dict)
                 and entry.get("group") == "pre_review_checks" and isinstance(checks, dict)
                 and set(checks) == declared and all(isinstance(item, dict) and item.get("selected") is True
-                    and item.get("status") in {"passed", "failed"} for item in checks.values())):
+                    and item.get("status") in ({"unsupported"} if check_id in static_ids else {"passed", "failed"})
+                    for check_id, item in checks.items())):
             for check_id in sorted(declared):
                 item = checks[check_id]
                 if item.get("status") != "failed":

@@ -28,6 +28,7 @@ class RecoveryAuditAccess(NamedTuple):
     audit_autonomy_scope: Callable[..., Any]
     audit_non_git_inventory: Callable[..., Any]
     audit_git_worktree_inventory: Callable[..., Any]
+    audit_static_preflight: Callable[..., Any]
     bound: Callable[..., Any]
     check_event_seals: Callable[..., Any]
     event_manifest: Callable[..., Any]
@@ -205,6 +206,7 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access, registra
     for index, (_, event_path, event) in enumerate(events):
         bound(value, repo, event)
         check_event_seals(value, repo, event, inherited, verified=verified_seals)
+        access.audit_static_preflight(contract_file, value, repo, event)
         # A validated amendment registration copies the preceding lifecycle
         # state; it is not a second execution of that state's agent operation.
         if str(event_path) in registration_states:

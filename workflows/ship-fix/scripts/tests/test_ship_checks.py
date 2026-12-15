@@ -125,10 +125,51 @@ class CheckTests(unittest.TestCase):
         return path
 
     def test_unknown_check_does_not_mark_work_started(self):
-        with self.assertRaisesRegex(SystemExit, "Unknown or non-argv"):
+        with self.assertRaisesRegex(SystemExit, "Unknown or non-executable"):
             runner.run_group(str(self.path), self.contract, "api", self.scope, self.run_dir / "unknown",
                              "required_gates", {"missing"}, False)
         self.assertFalse((self.run_dir / "activity-started.json").exists())
+
+    def test_invalid_autonomous_prerequisite_is_not_executed(self):
+        marker = self.root / "must-not-run"
+        self.contract["prerequisites"] = [{"id": "prereq.invalid", "repo": "api", "kind": "empirical",
+            "verification": "fixture", "autonomous_check": True,
+            "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]}]
+        self.persist()
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "checks",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(self.run_dir / "invalid-prerequisite"), "--group", "preflight_checks"],
+            capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Autonomous prerequisite requires autonomy", result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_historical_static_argv_still_needs_static_assertion(self):
+        self.contract["required_gates"]["api"][0]["kind"] = "static"
+        self.persist()
+        out = self.run_dir / "historical-static"
+        with self.assertRaisesRegex(SystemExit, "Missing static assertion"):
+            runner.run_group(str(self.path), self.contract, "api", self.scope, out,
+                             "required_gates", set(), False)
+        self.assertEqual("0", (out / "gate.tests.exit").read_text().strip())
+        self.assertFalse((out / "gate.tests-record.json").exists())
+
+    def test_empirical_only_preflight_does_not_execute_static_argv(self):
+        marker = self.root / "must-not-run"
+        static = {"id": "env.static", "kind": "static", "verification": "inspect configuration",
+                  "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]}
+        self.contract["preflight_checks"]["api"].append(static)
+        self.persist()
+        result = subprocess.run([sys.executable, "-I", "-B", str(RUNNER_SCRIPT), "checks",
+            "--contract", str(self.path), "--repo", "api", "--scope", self.scope,
+            "--out-dir", str(self.run_dir / "mixed-preflight"), "--group", "preflight_checks",
+            "--empirical-only", "--format", "json"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("incomplete", summary["status"])
+        self.assertEqual("passed", summary["repos"]["api"]["checks"]["env.tests"]["status"])
+        self.assertEqual("unsupported", summary["repos"]["api"]["checks"]["env.static"]["status"])
+        self.assertFalse(marker.exists())
 
     def test_runner_refuses_output_inside_another_run(self):
         other = self.root / "plans/.fix-runs/other"
@@ -233,6 +274,26 @@ class CheckTests(unittest.TestCase):
             workflow.proof(value, "api", result["evidence_path"], state.load(record["after_manifest"]), "gate.tests")
         workflow.proof(value, "api", result["evidence_path"], state.load(record["after_manifest"]), "gate.tests",
                        historical_seals=record["artifact_hashes"])
+
+    def test_shell_check_binds_external_and_local_inputs(self):
+        self.contract["telemetry_policy"]["local_input_binding_required"] = True
+        external = self.declare_external_check(lambda file: f"assert open({str(file)!r}, 'rb').read() == b'declared bytes'")
+        check = self.contract["required_gates"]["api"][0]
+        check["command"] = __import__("shlex").join(check.pop("argv"))
+        self.persist()
+        value = workflow.contract(self.path)
+        out = self.run_dir / "shell-inputs"
+        result = runner.run_group(str(self.path), value, "api", self.scope, out, "required_gates", set(), False)
+        self.assertEqual(0, result["gate.tests"][0])
+        record_path = out / "gate.tests-record.json"
+        record = state.load(record_path)
+        self.assertEqual(check["command"], record["command"])
+        self.assertIn("local_input_binding", record)
+        self.assertIn("input_bindings", record)
+        workflow.proof(value, "api", str(record_path), state.load(record["after_manifest"]), "gate.tests", "orchestrator")
+        external.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "input is stale"):
+            workflow.proof(value, "api", str(record_path), state.load(record["after_manifest"]), "gate.tests")
 
     def test_local_check_input_is_bound_by_both_runners_and_rechecked(self):
         dependency = self.root / "shared-output.txt"
@@ -354,14 +415,14 @@ class CheckTests(unittest.TestCase):
         self.assertIn("\ufffd", log)
 
     def test_gates_cli_reports_all_required_checks(self):
-        legacy = {"id": "gate.legacy", "kind": "empirical", "command": "false", "verification": "exit zero"}
+        legacy = {"id": "gate.legacy", "kind": "empirical", "command": "printf 'shell output\\n' | cat", "verification": "exit zero"}
         argv = [self.entry("gate.one"), self.entry("gate.two")]
         cases = [
-            ("command", [legacy], [], 1, "blocked", ["unsupported"], "0/1 required"),
-            ("mixed", [argv[0], legacy], [], 1, "blocked", ["passed", "unsupported"], "1/2 required"),
+            ("command", [legacy], [], 0, "passed", ["passed"], "1/1 required"),
+            ("mixed", [argv[0], legacy], [], 0, "passed", ["passed", "passed"], "2/2 required"),
             ("full", argv, [], 0, "passed", ["passed", "passed"], "2/2 required"),
             ("partial", argv, ["--ids", "gate.one"], 0, "blocked", ["passed", "not-selected"], "1/2 required"),
-            ("explicit-command", [legacy], ["--ids", "gate.legacy"], 1, "blocked", ["unsupported"], "0/1 required"),
+            ("explicit-command", [legacy], ["--ids", "gate.legacy"], 0, "passed", ["passed"], "1/1 required"),
             ("static", [{"id": "gate.static", "kind": "static", "verification": "inspect"}],
              [], 1, "blocked", ["unsupported"], "0/1 required"),
         ]
@@ -388,6 +449,10 @@ class CheckTests(unittest.TestCase):
                     if expected == "unsupported":
                         self.assertIn("record-evidence", recorded["action"])
                         self.assertIn(entry["id"] + ": unsupported", result.stdout)
+                if legacy in entries:
+                    evidence = state.load(out / "gate.legacy-record.json")
+                    self.assertEqual(legacy["command"], evidence["command"])
+                    self.assertIn("shell output", (out / "gate.legacy.log").read_text())
 
     def test_json_gates_reports_partial_phase_and_artifact_hashes(self):
         self.contract["required_gates"]["api"] = [self.entry("gate.one"), self.entry("gate.two")]
@@ -556,8 +621,8 @@ class CheckTests(unittest.TestCase):
         legacy = {"id": "gate.legacy", "kind": "empirical", "command": "false", "verification": "exit zero"}
         static = {"id": "gate.static", "kind": "static", "verification": "inspect"}
         cases = [
-            ("command", [legacy], [], 1, ["gate.legacy: unsupported"]),
-            ("mixed", [self.entry("gate.one"), legacy], [], 1, ["gate.one: passed", "gate.legacy: unsupported"]),
+            ("command", [legacy], [], 1, ["gate.legacy: failed"]),
+            ("mixed", [self.entry("gate.one"), legacy], [], 1, ["gate.one: passed", "gate.legacy: failed"]),
             ("full", [self.entry("gate.one"), self.entry("gate.two")], [], 0, ["gate.one: passed", "gate.two: passed"]),
             ("subset", [self.entry("gate.one"), self.entry("gate.two")], ["--ids", "gate.one"], 0,
              ["gate.one: passed", "gate.two: not-selected"]),
@@ -577,8 +642,8 @@ class CheckTests(unittest.TestCase):
                 for text in expected:
                     self.assertIn(text, result.stdout)
                 if name in {"command", "mixed"}:
-                    self.assertIn("record evidence with record-evidence", result.stdout)
-                    self.assertFalse((out / "gate.legacy-record.json").exists())
+                    record = state.load(out / "gate.legacy-record.json")
+                    self.assertEqual(("false", 1, "failed"), (record["command"], record["exit_code"], record["status"]))
                 if name == "mixed":
                     self.assertTrue((out / "gate.one-record.json").exists())
 

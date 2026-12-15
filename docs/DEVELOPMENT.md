@@ -241,7 +241,10 @@ retry accounting and finding outcomes need integration tests when its caller cha
 `autonomous_gates.py` journals whole-repository gate execution, rechecks the reviewed state after acquiring the
 repository lock and advances only with validated gate evidence. A lost worker does not imply a failed check;
 the guarded process group can finish and its phase result and evidence remain subject to normal validation.
-Static and other unsupported gates still need an independent inspection mechanism in the supervisor.
+The supervisor obtains source-bound independent static inspections before running empirical gates;
+unsupported or unverified gates still block the transition. A historical autonomous static-check task with the
+older runner command is observed without rewriting or restarting it; an unstarted, completed or retired task
+blocks for reconciliation because automatic migration is not supported.
 For a supported unsliced pre-review, the scheduler snapshots declared deliverables and binds the selected
 manifest to the predecessor state and the pre-review evidence. A changed deliverable is not reused as the
 same snapshot. For the new checker policy, materialized static assessment evidence is bound to the sealed
@@ -303,7 +306,7 @@ Before run creation, rejected proposal validation is recorded and fed back for a
 The original input is rechecked on every bootstrap iteration and technical retry usage is carried across
 revisions. The ordinary post-publication validation and independent acceptance remain required.
 Automatic bootstrap also rejects check declarations that its executor cannot run before creating a run; the
-planner may suggest an equivalent empirical argv check, but cannot silently waive an obligation.
+planner may suggest an equivalent empirical `argv` or legacy `command` check, but cannot silently waive an obligation.
 It also rejects multi-repository proposals unless they declare independently executable repositories or a
 supported handoff. An independence declaration requires disjoint roots, no cross-repository criteria or
 contracts and no shared external stores;
@@ -626,8 +629,38 @@ Helpers are intentionally narrow:
 - `ship_state.py` validates state and artifacts. It may capture source and hashes; it must not execute project
   checks or launch agents.
 - `ship_artifacts.py` performs implementer-side file mechanics. It must not decide semantic success.
-- `ship_run_checks.py` executes declared `argv` checks and records the real result. It must not convert a
+- `ship_run_checks.py` executes declared `argv` checks directly and legacy `command` checks through the shell,
+  recording the real result and exact command identity. It must not convert a
   failure into a pass.
+  Autonomous empirical prerequisites participate in preflight and use the same evidence and input bindings;
+  the preflight report binds them to that attempt and the initial source. Static prerequisites instead use
+  independent source-bound inspector evidence sealed in the same report.
+  `scenario-observe` is a diagnostic-only operation: it retains source and input snapshots and classifies the
+  declared symptom, but its observation alone is not lifecycle evidence. The scenario worker task
+  rechecks every participant under exclusive repository locks; its validator checks the journal's output hash,
+  retained artifacts and current declared inputs. The controller may retire a confirmed pre-intent worker
+  failure under its dispatch lock and retry within the original budget; selected observations seal the full
+  retirement chain. Uncertain workers are not retried; a confirmed exited process can instead recover a complete,
+  hash-bound observation without inventing its missing worker exit code. Once all probes reproduce the expected symptoms, the
+  controller revalidates them under the participant locks and publishes a write-once selection containing
+  the operation and artifact hashes. Historical selection validation compares the original initialized states
+  and sealed input snapshots; current validation additionally requires fresh source and inputs. Preflight
+  validates and seals the complete selection into the ready state. A final source-bound probe is rerun after
+  gates and materialized as empirical evidence for each applicable criterion. The checker receives those
+  records and the final selection; its phase start hashes them and the checker operation proof requires the
+  same paths and hashes in the bound prompt. Acceptance checks both operations and requires the selected
+  empirical evidence in the checker response; verified state seals the complete selection and its artifacts.
+  Completion status rechecks the source and declared inputs against the final observation.
+  The source-bound `static-check` agent phase, dispatcher and response parser can observe declared static
+  checks independently and record checker evidence. Autonomous preflight, whole-repository pre-review and gates
+  combine source-bound static observations with executable checks and seal them into their respective lifecycle
+  states. Local inputs are snapshotted before
+  dispatch, named in the task and inspected sites, and rechecked while current. STORE input versions are
+  observed before and after inspection and checked again when current evidence is used. Pre-review observations
+  and gate observations also bind selected deliverables. Slice pre-review observations bind the slice state and
+  full check scope. Static dependency rechecks additionally bind the authorized integration checkpoint,
+  sibling histories and checkpoint source; test both repository-review and plan-gap recovery paths and reject
+  altered checkpoints or provenance.
   Undecodable command-output bytes are replaced before log sanitization so they do not prevent exit-code recording.
 
 When adding a command, keep output machine-readable, use write-once output paths, reject paths outside the run

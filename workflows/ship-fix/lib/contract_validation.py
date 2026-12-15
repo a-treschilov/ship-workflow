@@ -1,9 +1,20 @@
 """Load and validate workflow contracts and their recorded amendments."""
 
 import copy
+from functools import lru_cache
 import hashlib
+import importlib.util
 from pathlib import Path
 from typing import Any, NamedTuple
+
+
+@lru_cache(maxsize=1)
+def scenario_observation():
+    spec = importlib.util.spec_from_file_location("ship_contract_scenario_observation",
+                                                   Path(__file__).with_name("scenario_observation.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class ContractAccess(NamedTuple):
@@ -207,11 +218,31 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
         brief = value.get("acceptance", {})
         for field in ("original_scenario", "expected_behavior", "non_goals"):
             state.text(brief.get(field), field)
-        require(brief.get("mode") in {"reproduced-bug", "improvement", "unavailable-baseline"},
+        require(brief.get("mode") in {"reproduced-bug", "improvement", "unavailable-baseline", "scenario-probe"},
                 "Invalid fix acceptance mode")
         scenario_ids = set(brief.get("criterion_ids", []))
         mandatory_ids = {c["id"] for c in value["criteria"] if c["mandatory"]}
         require(scenario_ids and scenario_ids <= mandatory_ids, "Fix scenario needs mandatory acceptance criteria")
+        if brief["mode"] == "scenario-probe":
+            require(value.get("autonomy") is not None, "Scenario probes require autonomous authorization")
+            require(not value.get("from_review"), "Scenario probes require an original implementation")
+            criteria = [criterion for criterion in value["criteria"] if criterion["id"] in scenario_ids]
+            require(all(criterion["kind"] == "empirical" for criterion in criteria),
+                    "Scenario probes require empirical acceptance criteria")
+            participants = {repo for criterion in criteria for repo in criterion["repos"]}
+            probes = brief.get("scenario_probes")
+            require(isinstance(probes, dict) and set(probes) == participants,
+                    "Scenario probes must cover every participating repository")
+            require("before_evidence" not in brief, "Scenario probes cannot predeclare before evidence")
+            for probe in probes.values():
+                scenario_observation().validate(probe)
+                external = probe.get("external_input_stores", {})
+                for input_path, store_name in external.items():
+                    store_file(value, input_path, store_name)
+                for input_path in set(probe.get("input_paths", [])) - set(external):
+                    guard_path(input_path, value)
+                    if value.get("external_stores"):
+                        require_local_mode(input_path, value)
         if brief["mode"] == "unavailable-baseline":
             state.text(brief.get("reason"), "unavailable baseline reason")
     if value["workflow"] == "ship" and len(repos) == 1:

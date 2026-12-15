@@ -29,7 +29,16 @@ def amendment_modules():
             load("autonomous_amendment_execution"))
 
 
-def prompt_for(project, contract, value, repo, previous, events, identifier):
+def scenario_evidence(value, selection_path):
+    selection = workflow.guarded_load(selection_path, value)
+    entries = selection.get("evidence_paths") if isinstance(selection, dict) else None
+    if (not isinstance(entries, dict) or any(not isinstance(key, str) or not isinstance(path, str)
+                                               for key, path in entries.items())):
+        raise ValueError("Final scenario selection lacks criterion evidence")
+    return entries
+
+
+def prompt_for(project, contract, value, repo, previous, events, identifier, *, scenario_final=None):
     history = [{key: event[key] for key in ("source_manifest", "review_path", "applied_path", "matrix_path",
                                              "pre_review_evidence_paths", "gate_evidence_paths") if event.get(key)}
                for _, _, event in events]
@@ -43,11 +52,22 @@ def prompt_for(project, contract, value, repo, previous, events, identifier):
                "DELIVERABLE_MANIFEST": previous.get("deliverable_manifest_path"),
                "APPROVED_PLAN": value.get("approved_snapshot"), "PLAN_PATH": value.get("plan_path"),
                "PRIOR_ARTIFACTS": history, "READ_EXCLUDES": workflow.repo_read_excludes(value, repo)}
+    scenario_instruction = ""
+    if scenario_final is not None:
+        context["SCENARIO_FINAL_SELECTION"] = scenario_final
+        context["SCENARIO_EVIDENCE_PATHS"] = scenario_evidence(value, scenario_final)
+        scenario_instruction = ("Inspect the initial and final scenario observations and their retained logs in "
+                                "SCENARIO_FINAL_SELECTION; independently assess the same declared scenario.\n")
     amendments = load("agent_assessment_amendments").effective(value, repo, workflow=workflow)
+    checker_evidence = []
     if amendments:
         context["EFFECTIVE_FIX_AMENDMENTS"] = amendments
-        context["CHECKER_EVIDENCE_PATHS"] = load("agent_assessment_amendments").evidence_candidates(
+        checker_evidence = load("agent_assessment_amendments").evidence_candidates(
             value, previous, workflow=workflow, contract=contract, repo=repo, state_path=events[-1][1])
+    if scenario_final is not None:
+        checker_evidence = sorted(set(checker_evidence) | {scenario_final} | set(context["SCENARIO_EVIDENCE_PATHS"].values()))
+    if amendments or scenario_final is not None:
+        context["CHECKER_EVIDENCE_PATHS"] = checker_evidence
     cross = ""
     if value.get("telemetry_policy", {}).get("cross_repo_checker_binding_required"):
         phase_start = contract.parent / "telemetry" / (identifier + "-start.json")
@@ -71,7 +91,7 @@ def prompt_for(project, contract, value, repo, previous, events, identifier):
             "Invoke each workflow helper alone from the project root as "
             "python3 -I -B .agents/workflows/ship-fix/scripts/<script>.py ...; no cd, assignments, "
             "substitution, heredoc, pipe, redirection or command chaining.\n"
-              "Inputs (JSON):\n" + json.dumps(context, ensure_ascii=True, sort_keys=True) + "\n" + cross
+              "Inputs (JSON):\n" + json.dumps(context, ensure_ascii=True, sort_keys=True) + "\n" + cross + scenario_instruction
             + "SHIP_USAGE=" + json.dumps({"run_dir": str(contract.parent), "phase_id": identifier},
                                          ensure_ascii=True, separators=(",", ":")) + "\n")
 
@@ -155,6 +175,10 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
         raise ValueError("Assessment requires a current gates-passed state")
     workflow.validate_history(str(contract), repo)
     previous_path, previous = events[-1][1:]
+    scenario_final = None
+    if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
+            and repo in value["acceptance"]["scenario_probes"]):
+        scenario_final = load("autonomous_scenario_operation").validate_final_selection_current(project, contract, value, repo)
     amendments = load("agent_assessment_amendments").effective(value, repo, workflow=workflow)
     if amendments:
         probe, selection, execution = amendment_modules()
@@ -166,9 +190,14 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
                 if outcome.get("status") != "ready":
                     return outcome
     phase_fields = {"review_source_policy": "bound"}
+    checker_evidence = []
     if amendments:
-        phase_fields["checker_evidence_paths"] = load("agent_assessment_amendments").evidence_candidates(
+        checker_evidence = load("agent_assessment_amendments").evidence_candidates(
             value, previous, workflow=workflow, contract=contract, repo=repo, state_path=previous_path)
+    if scenario_final is not None:
+        checker_evidence = sorted(set(checker_evidence) | {scenario_final} | set(scenario_evidence(value, scenario_final).values()))
+    if amendments or scenario_final is not None:
+        phase_fields["checker_evidence_paths"] = checker_evidence
     identifier, retry_number, stopped = select_attempt(project, contract, value, repo, previous,
                                                         workflow.guarded_sha(previous_path, value))
     if stopped is not None:
@@ -184,8 +213,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
         if not isinstance(prompt, str) or not prompt.startswith(prefix):
             raise ValueError("Recorded checker dispatch differs from the current state")
         prompt = prompt[len(prefix):]
+        if scenario_final is not None and (json.dumps("SCENARIO_FINAL_SELECTION") + ": "
+                                           + json.dumps(scenario_final, ensure_ascii=True)) not in prompt:
+            raise ValueError("Recorded checker dispatch differs from the current final scenario")
     else:
-        prompt = prompt_for(project, contract, value, repo, previous, events, identifier)
+        prompt = prompt_for(project, contract, value, repo, previous, events, identifier, scenario_final=scenario_final)
     if not phase.artifact_exists(end):
         if not phase.artifact_exists(task):
             if verify_models:
@@ -262,6 +294,15 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
     runtime.guard(contract, [request_path])
     review.review.publish_once(request_path, request)
     output = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")
-    review.helper(project, "transition", "--contract", contract, "--repo", repo, "--file", request_path, "--out", output)
+    scenario_bound = (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
+                      and repo in value["acceptance"]["scenario_probes"])
+    locks = phase.agent_operation.phase_locks(str(contract), value, {"repo": repo, "phase": "checker"}, "plan-checker") if scenario_bound else []
+    deadline = journal.autonomous_deadline(str(contract)) if locks else None
+    descriptors = journal.acquire_repository_locks(locks, deadline=deadline.isoformat() if deadline else None)
+    try:
+        review.helper(project, "transition", "--contract", contract, "--repo", repo, "--file", request_path, "--out", output)
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
     return {"status": "verified", "phase_id": identifier, "state_path": str(output), "technical_retries_used": retry_number,
             "assessment_path": result["assessment_path"]}

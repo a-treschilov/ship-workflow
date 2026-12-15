@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.1.0 - 2026-12-15
+
+### Improvements
+
+- Observe source-bound static preflight, repository and slice pre-review, and required gates through an independent
+  read-only inspector, capture their inputs and deliverables, and seal observations alongside executable checks.
+- Bind static dependency rechecks after slice integration to the authorized checkpoint, source and sibling history.
+- Require and seal independent static evidence before retrying or repairing a failed slice check in a mixed group.
+- Preserve existing autonomous static-check tasks across upgrades without silently restarting their old command.
+- Preserve evidence-backed historical prerequisites that already carry an `autonomous_check` extension field.
+- Revalidate failed-check inputs before dispatching a gate repair, then retain and audit the sealed failure
+  evidence after the authorized repair changes a checked deliverable.
+- Observe a declared fix scenario against bound source and inputs before preflight, seal the originals in the
+  ready state, and rerun the same scenario after gates as empirical evidence for the independent checker.
+  Bind both observations to verified state, retain blocker classifications in status and recheck current
+  scenario inputs when reporting completion.
+- Retire confirmed scenario worker failures before intent and retry them within the original technical budget,
+  sealing prior launch diagnostics into the selected scenario evidence. Recover complete observations from a
+  confirmed exited process when its final worker result is missing, without inventing an exit code.
+- Run declared empirical prerequisites and independently inspect static prerequisites during autonomous
+  preflight, binding their evidence to initialized source and the corresponding operations before edits.
+- Execute contract-declared legacy shell checks autonomously while preserving their exact command, exit status,
+  log, source and input evidence.
+
 ## v2.0.2 - 2026-12-13
 
 ### Improvements

@@ -119,6 +119,15 @@ def compile_candidate(project_root, run_dir, workflow, original_request, authori
     draft = copy.deepcopy(proposal["contract"])
     if PROTECTED & set(draft) or any(not isinstance(key, str) or key.startswith("_") for key in draft):
         raise ValueError("Setup proposal overrides caller-owned lifecycle fields")
+    prerequisites = draft.get("prerequisites", [])
+    if isinstance(prerequisites, list) and any(
+            isinstance(item, dict) and item.get("autonomous_check") is True and item.get("evidence_paths")
+            for item in prerequisites):
+        raise ValueError("Autonomous prerequisite cannot predeclare evidence")
+    brief = draft.get("acceptance")
+    if (workflow == "fix" and isinstance(brief, dict) and "scenario_probes" in brief
+            and brief.get("mode") != "scenario-probe"):
+        raise ValueError("Scenario probes require scenario-probe mode")
     if draft.get("from_review") or draft.get("slice_schedules") or draft.get("slicer_proposals"):
         raise ValueError("Proposal requires a lifecycle stage not supported by this bootstrap")
     criteria = draft.get("criteria")

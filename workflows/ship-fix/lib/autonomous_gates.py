@@ -22,6 +22,43 @@ review = load("autonomous_review")
 workflow = review.workflow
 journal = review.journal
 runtime = review.phase.agent_operation.runtime_access
+
+
+def historical_static_argv(saved, expected, flag):
+    """Recognize only the former exact command for an already declared operation."""
+    return (isinstance(saved, list) and isinstance(expected, list) and expected.count(flag) == 1
+            and saved == [item for item in expected if item != flag])
+
+
+def historical_static_status(contract, task_path, task, flag):
+    """Observe an old task without changing it or launching its old command again."""
+    runtime.guard(contract, [task_path])
+    if not review.phase.artifact_exists(task_path):
+        return None
+    saved, _ = journal.read(task_path)
+    if (not isinstance(saved, dict) or not historical_static_argv(saved.get("argv"), task["argv"], flag)
+            or saved != {**task, "argv": saved["argv"]}):
+        return None
+    identifier = task["id"]
+    observed = journal.inspect(contract.parent / "operations", identifier)
+    status = observed.get("status")
+    if status == "running" or (status == "uncertain" and observed.get("process", {}).get("status") != "exited"):
+        return {"status": status, "phase_id": identifier,
+                "reason": "Observing an existing historical static check operation"}
+    return {"status": "blocked", "phase_id": identifier,
+            "reason": "Historical static check requires reconciliation before independent inspection"}
+
+
+def historical_retirement(contract, identifier, flag):
+    """Leave old retired tasks intact when their retry chain needs reconciliation."""
+    path = contract.parent / "operations" / (identifier + "-gate-task.json")
+    runtime.guard(contract, [path])
+    if not review.phase.artifact_exists(path):
+        return False
+    task, _ = journal.read(path)
+    return isinstance(task, dict) and isinstance(task.get("argv"), list) and flag not in task["argv"]
+
+
 preintent_retry = load("preflight_preintent_retry")
 gate_preintent_retry = load("gate_preintent_retry")
 preflight_recovery = load("preflight_recovery")
@@ -102,8 +139,16 @@ def parameters(contract, value, repo, previous, state_hash, kind, attempt=0, del
             "--contract", str(contract), "--repo", repo, "--scope", previous["scope_path"], "--out-dir", str(out_dir)]
     if kind == "gates":
         argv += ["--phase-id", identifier]
+        if value.get("autonomy") is not None and any(item.get("kind") == "static" for item in value[group][repo]):
+            argv += ["--independent-static"]
     else:
         argv += ["--group", group]
+        static_checks = any(item.get("kind") == "static" for item in value[group][repo])
+        static_prerequisites = kind == "preflight" and any(item.get("repo") == repo and item.get("kind") == "static"
+            and workflow.contract_rules.is_autonomous_prerequisite(item)
+            for item in value.get("prerequisites", []))
+        if kind in {"preflight", "pre-review"} and (static_checks or static_prerequisites):
+            argv += ["--empirical-only"]
         manifest = delivery_manifest if kind == "pre-review" else previous.get("deliverable_manifest_path")
         if manifest:
             argv += ["--deliverable-manifest", manifest]
@@ -199,14 +244,16 @@ def finish_pre_review(project, contract, value, repo, previous, events, identifi
     entry = repos.get(repo) if isinstance(repos, dict) else None
     checks = entry.get("checks") if isinstance(entry, dict) else None
     declared = {item["id"] for item in value["pre_review_checks"][repo]}
+    static_ids = {item["id"] for item in value["pre_review_checks"][repo] if item.get("kind") == "static"}
     valid = (isinstance(summary, dict) and summary.get("command") == "checks"
-             and summary.get("status") == "passed" and summary.get("exit_code") == 0
+             and summary.get("status") == ("incomplete" if static_ids else "passed") and summary.get("exit_code") == 0
              and (actual_exit == 0 or observation["status"] == "uncertain")
              and isinstance(repos, dict) and set(repos) == {repo} and isinstance(entry, dict)
              and entry.get("group") == "pre_review_checks"
              and isinstance(checks, dict) and set(checks) == declared
-             and all(isinstance(item, dict) and item.get("selected") is True and item.get("status") == "passed"
-                     for item in checks.values()))
+             and all(isinstance(item, dict) and item.get("selected") is True
+                     and item.get("status") == ("unsupported" if cid in static_ids else "passed")
+                     for cid, item in checks.items()))
     evidence = {}
     if isinstance(checks, dict):
         for identifier_key, check_entry in checks.items():
@@ -223,7 +270,27 @@ def finish_pre_review(project, contract, value, repo, previous, events, identifi
             if workflow.guarded_sha(path, value) != reference.get("sha256"):
                 raise ValueError("Pre-review evidence changed after check execution")
             evidence[identifier_key] = str(path)
+    static_phase = "auto-static-pre-review-" + workflow.guarded_sha(events[-1][1], value)
+    for check_id in static_ids:
+        path = contract.parent / "static-checks" / repo / static_phase / (workflow.state.digest(check_id) + "-evidence.json")
+        runtime.guard(contract, [path])
+        if not review.phase.artifact_exists(path):
+            valid = False
+        else:
+            evidence[check_id] = str(path)
     valid = valid and set(evidence) == declared
+    static_error = None
+    if valid and static_ids:
+        try:
+            selected = deliverable_snapshot(project, contract, value, repo, previous,
+                                            workflow.guarded_sha(events[-1][1], value), create=False)
+            binding, _ = workflow.deliverable_binding(value, repo, selected)
+            workflow.check_set(value, repo, "pre_review_checks", [evidence[item["id"]]
+                               for item in value["pre_review_checks"][repo]],
+                               workflow.event_manifest(value, repo, previous), delivery=binding)
+        except (ValueError, OSError, KeyError) as error:
+            valid = False
+            static_error = str(error)
     phase_status = "passed" if valid else "failed" if isinstance(summary, dict) and summary.get("status") == "failed" else "blocked"
     review.phase.helper(project, contract, identifier, "phase-end", {"phase": "pre-review", "repo": repo,
                         "status": phase_status, "end_reason": "done" if phase_status != "blocked" else "unknown"})
@@ -251,7 +318,8 @@ def finish_pre_review(project, contract, value, repo, previous, events, identifi
                 workflow.gate_failure_proof(value, repo, path, previous)
                 failures.append({"id": check_id, "path": path, "sha256": workflow.guarded_sha(path, value)})
         return {"status": "blocked", "phase_id": identifier, "phase_status": phase_status,
-                "reason": "Pre-review checks did not all produce passing evidence", "checks": checks,
+                "reason": ("Pre-review evidence validation failed: " + static_error if static_error else
+                           "Pre-review checks did not all produce passing evidence"), "checks": checks,
                 "evidence_paths": evidence, "repairable_failures": failures, "observation": observation}
     request_path = out_dir / "transition-request.json"
     request = {"status": "pre-review-passed", "source_manifest": previous["source_manifest"],
@@ -299,15 +367,19 @@ def finish_preflight(project, contract, value, repo, previous, events, identifie
     repos = summary.get("repos") if isinstance(summary, dict) else None
     entry = repos.get(repo) if isinstance(repos, dict) else None
     checks = entry.get("checks") if isinstance(entry, dict) else None
-    declared = {item["id"] for item in value["preflight_checks"][repo]}
+    prerequisites = [item for item in value.get("prerequisites", [])
+                     if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)]
+    declared = {item["id"] for item in value["preflight_checks"][repo]} | {item["id"] for item in prerequisites}
+    static_ids = {item["id"] for item in [*value["preflight_checks"][repo], *prerequisites] if item.get("kind") == "static"}
     valid = (isinstance(summary, dict) and summary.get("command") == "checks"
-             and summary.get("status") == "passed" and summary.get("exit_code") == 0
+             and summary.get("status") == ("incomplete" if static_ids else "passed") and summary.get("exit_code") == 0
              and (actual_exit == 0 or observation["status"] == "uncertain")
              and isinstance(repos, dict) and set(repos) == {repo} and isinstance(entry, dict)
              and entry.get("repo") == repo and entry.get("group") == "preflight_checks"
              and isinstance(checks, dict) and set(checks) == declared
-             and all(isinstance(item, dict) and item.get("selected") is True and item.get("status") == "passed"
-                     for item in checks.values()))
+             and all(isinstance(item, dict) and item.get("selected") is True
+                     and item.get("status") == ("unsupported" if check_id in static_ids else "passed")
+                     for check_id, item in checks.items()))
     evidence = {}
     if isinstance(checks, dict):
         for check_id, item in checks.items():
@@ -322,6 +394,14 @@ def finish_preflight(project, contract, value, repo, previous, events, identifie
             if workflow.guarded_sha(path, value) != reference.get("sha256"):
                 raise ValueError("Preflight evidence changed after check execution")
             evidence[check_id] = str(path)
+    static_phase = "auto-static-preflight-" + workflow.guarded_sha(events[-1][1], value)
+    for check_id in static_ids:
+        path = contract.parent / "static-checks" / repo / static_phase / (workflow.state.digest(check_id) + "-evidence.json")
+        runtime.guard(contract, [path])
+        if not review.phase.artifact_exists(path):
+            valid = False
+        else:
+            evidence[check_id] = str(path)
     valid = valid and set(evidence) == declared
     candidate = out_dir / "preflight-candidate.json"
     runtime.guard(contract, [candidate])
@@ -329,6 +409,8 @@ def finish_preflight(project, contract, value, repo, previous, events, identifie
     if valid:
         report = {"schema_version": 2, "run_id": value["run_id"], "repo": repo, "status": "passed",
                   "evidence_paths": [evidence[item["id"]] for item in value["preflight_checks"][repo]]}
+        if prerequisites:
+            report["prerequisite_evidence_paths"] = {item["id"]: evidence[item["id"]] for item in prerequisites}
         state_hash = workflow.guarded_sha(events[-1][1], value)
         base = "auto-preflight-" + state_hash
         match = re.fullmatch(re.escape(base) + r"-retry-([1-9][0-9]*)", identifier)
@@ -349,7 +431,8 @@ def finish_preflight(project, contract, value, repo, previous, events, identifie
                                              "successful_phase": identifier, "retired_phases": markers}
         review.review.publish_once(candidate, report)
         try:
-            workflow.preflight(value, repo, str(candidate), workflow.event_manifest(value, repo, previous))
+            workflow.preflight(value, repo, str(candidate), workflow.event_manifest(value, repo, previous),
+                               verify_autonomous_operation=False)
         except (ValueError, OSError, KeyError) as error:
             valid = False
             reason = "Preflight evidence or prerequisite validation failed: " + str(error)
@@ -365,7 +448,145 @@ def finish_preflight(project, contract, value, repo, previous, events, identifie
     review.review.publish_once(request_path, request)
     out = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")
     review.helper(project, "transition", "--contract", contract, "--repo", repo, "--file", request_path, "--out", out)
-    return {"status": "ready", "phase_id": identifier, "state_path": str(out), "evidence_paths": report["evidence_paths"]}
+    return {"status": "ready", "phase_id": identifier, "state_path": str(out), "evidence_paths": report["evidence_paths"],
+            **({"prerequisite_evidence_paths": report["prerequisite_evidence_paths"]} if prerequisites else {})}
+
+
+def validate_prerequisite_operation(value, repo, report_path, report):
+    """Bind autonomous prerequisite evidence to the completed preflight worker and current initial state."""
+    contract = Path(value["_contract_path"])
+    root = contract.parent
+    events = workflow.history(root / repo, value)
+    workflow.require(events and events[-1][2].get("status") == "initialized",
+                     "Autonomous prerequisite requires the initialized state")
+    previous_path, previous = events[-1][1:]
+    state_hash = workflow.guarded_sha(previous_path, value)
+    directory = Path(report_path).parent
+    identifier = directory.name
+    base = "auto-preflight-" + state_hash
+    match = re.fullmatch(re.escape(base) + r"(?:-retry-([1-9][0-9]*))?", identifier)
+    workflow.require(match is not None and Path(report_path).name == "preflight-candidate.json",
+                     "Autonomous prerequisite report has an invalid attempt")
+    attempt = int(match.group(1)) if match and match.group(1) else 0
+    expected_id, _, _, expected_dir, _ = parameters(contract, value, repo, previous, state_hash, "preflight", attempt)
+    workflow.require(identifier == expected_id and directory == expected_dir,
+                     "Autonomous prerequisite report is outside its preflight attempt")
+    workflow.require(preflight_attempt(contract, value, repo, state_hash) == attempt,
+                     "Autonomous prerequisite attempt does not follow the preflight retry history")
+    operations = root / "operations"
+    prior_paths = []
+    for number in range(attempt):
+        prior = base if number == 0 else base + "-retry-" + str(number)
+        candidates = [root / "telemetry" / (prior + suffix) for suffix in ("-start.json", "-end.json")]
+        candidates += [operations / (prior + suffix) for suffix in
+                       ("-gate-task.json", "-intent.json", "-result.json", "-process.json",
+                        "-process-end.json", "-stdout", "-stderr")]
+        runtime.guard(contract, candidates)
+        prior_paths.extend(path for path in candidates if workflow.guarded_exists(path, value))
+        output = operations / (prior + "-stdout")
+        if not workflow.guarded_exists(output, value):
+            continue  # A retired pre-intent launch has no worker result.
+        with journal.open_regular(output) as handle:
+            prior_summary = json.load(handle)
+        repos = prior_summary.get("repos") if isinstance(prior_summary, dict) else None
+        checks = repos.get(repo, {}).get("checks") if isinstance(repos, dict) and isinstance(repos.get(repo), dict) else None
+        workflow.require(isinstance(checks, dict), "Earlier preflight check summary is missing")
+        initial = workflow.event_manifest(value, repo, previous)
+        for check_id, entry in checks.items():
+            workflow.require(isinstance(entry, dict), "Invalid earlier preflight check result")
+            reference = entry.get("evidence")
+            if reference is None:
+                continue
+            evidence_path = workflow.check_paths.artifact(root / "preflight" / repo / prior, check_id, "-record.json")
+            runtime.guard(contract, [evidence_path])
+            workflow.require(isinstance(reference, dict) and reference == {
+                "path": str(evidence_path), "sha256": workflow.guarded_sha(evidence_path, value)},
+                "Earlier preflight evidence changed")
+            record = workflow.guarded_load(evidence_path, value)
+            status = record.get("status") if isinstance(record, dict) else None
+            workflow.require(status in {"passed", "failed"}, "Invalid earlier preflight evidence status")
+            seals = record.get("artifact_hashes")
+            workflow.require(isinstance(seals, dict), "Earlier preflight evidence lacks seals")
+            workflow.check_seals(seals, value)
+            prior_paths.extend(Path(item) for item in workflow.proof(value, repo, str(evidence_path), initial,
+                                check_id, "orchestrator", expected_status=status, historical_seals=seals))
+    task_path = operations / (identifier + "-gate-task.json")
+    start_path = root / "telemetry" / (identifier + "-start.json")
+    end_path = root / "telemetry" / (identifier + "-end.json")
+    paths = [task_path, start_path, end_path, *(operations / (identifier + suffix) for suffix in
+             ("-intent.json", "-stdout", "-stderr"))]
+    runtime.guard(contract, paths)
+    task, _ = journal.read(task_path)
+    start, start_hash = journal.read(start_path)
+    end, _ = journal.read(end_path)
+    identity = {"run_id": value["run_id"], "workflow": value["workflow"], "repo": repo,
+                "phase_id": identifier, "phase": "preflight"}
+    workflow.require(isinstance(start, dict) and isinstance(end, dict)
+                     and all(start.get(key) == expected and end.get(key) == expected for key, expected in identity.items())
+                     and start.get("event") == "phase-start" and end.get("event") == "phase-end"
+                     and end.get("status") == "passed" and end.get("start_sha256") == start_hash
+                     and workflow.timestamp(previous["at"]) <= workflow.timestamp(start["at"])
+                     <= workflow.timestamp(end["at"]),
+                     "Autonomous prerequisite preflight boundaries are invalid")
+    workflow.require(isinstance(task, dict) and isinstance(task.get("cwd"), str)
+                     and isinstance(task.get("argv"), list) and isinstance(task.get("locks"), list),
+                     "Autonomous prerequisite worker task is invalid")
+    bootstrap_path = previous.get("autonomy_bootstrap_path")
+    if bootstrap_path:
+        bootstrap = workflow.guarded_load(bootstrap_path, value)
+        workflow.require(isinstance(bootstrap, dict) and task["cwd"] == bootstrap.get("project_root"),
+                         "Autonomous prerequisite worker has the wrong project root")
+    preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"])
+    observation = journal.inspect(operations, identifier)
+    intent = observation.get("intent", {})
+    workflow.require(intent.get("argv") == task["argv"] and intent.get("cwd") == task["cwd"]
+                     and intent.get("locks") == task["locks"] and intent.get("stdin_sha256") is None
+                     and intent.get("policy_contract") == str(contract),
+                     "Autonomous prerequisite worker differs from its task")
+    if observation.get("status") == "finished":
+        workflow.require(observation.get("result", {}).get("exit_code") == 0,
+                         "Autonomous prerequisite worker did not pass")
+        paths.append(operations / (identifier + "-result.json"))
+    else:
+        process = observation.get("process", {})
+        workflow.require(observation.get("status") == "uncertain" and process.get("status") == "exited"
+                         and all(journal.file_sha256(operations / (identifier + suffix)) == process.get(key)
+                                 for suffix, key in (("-stdout", "stdout_sha256"), ("-stderr", "stderr_sha256"))),
+                         "Autonomous prerequisite worker result is unavailable")
+        paths.extend([operations / (identifier + "-process.json"), operations / (identifier + "-process-end.json")])
+    runtime.guard(contract, paths)
+    with journal.open_regular(operations / (identifier + "-stdout")) as handle:
+        summary = json.load(handle)
+    workflow.require(isinstance(summary, dict), "Autonomous prerequisite worker summary is invalid")
+    repos = summary.get("repos")
+    workflow.require(isinstance(repos, dict) and set(repos) == {repo} and isinstance(repos[repo], dict)
+                     and repos[repo].get("repo") == repo and repos[repo].get("group") == "preflight_checks",
+                     "Autonomous prerequisite worker summary has the wrong repository")
+    checks = repos[repo].get("checks")
+    autonomous_items = [item for item in value.get("prerequisites", [])
+                        if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)]
+    static_ids = {item["id"] for item in [*value["preflight_checks"][repo], *autonomous_items]
+                  if item.get("kind") == "static"}
+    workflow.require(summary.get("command") == "checks"
+                     and summary.get("status") == ("incomplete" if static_ids else "passed")
+                     and summary.get("exit_code") == 0 and isinstance(checks, dict),
+                     "Autonomous prerequisite worker summary is invalid")
+    declared = {item["id"] for item in value["preflight_checks"][repo]} | {
+        item["id"] for item in value.get("prerequisites", [])
+        if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)}
+    workflow.require(set(checks) == declared and all(isinstance(item, dict) and item.get("selected") is True
+                     and item.get("status") == ("unsupported" if check_id in static_ids else "passed")
+                     for check_id, item in checks.items()),
+                     "Autonomous prerequisite worker omitted a preflight check")
+    for identifier_key, evidence_path in report["prerequisite_evidence_paths"].items():
+        if identifier_key in static_ids:
+            continue  # The independent checker operation is validated separately by preflight().
+        entry = checks.get(identifier_key, {})
+        workflow.require(isinstance(entry, dict) and entry.get("selected") is True and entry.get("status") == "passed"
+                         and entry.get("evidence") == {"path": evidence_path,
+                                                      "sha256": workflow.guarded_sha(evidence_path, value)},
+                         "Autonomous prerequisite does not bind its worker result")
+    return [str(path) for path in [*prior_paths, *paths]]
 
 
 def preflight_limit(contract, value, repo, state_path, state_hash):
@@ -397,6 +618,13 @@ def preflight_attempt(contract, value, repo, state_hash):
     base = "auto-preflight-" + state_hash
     for attempt in range(limit + 1):
         identifier = base if attempt == 0 else base + "-retry-" + str(attempt)
+        task_path = operations / (identifier + "-gate-task.json")
+        runtime.guard(contract, [task_path])
+        if review.phase.artifact_exists(task_path):
+            task, _ = journal.read(task_path)
+            canonical = parameters(contract, value, repo, events[-1][2], state_hash, "preflight", attempt)[-1]
+            if isinstance(task, dict) and historical_static_argv(task.get("argv"), canonical, "--empirical-only"):
+                return attempt
         start_path = contract.parent / "telemetry" / (identifier + "-start.json")
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         marker, *_ = preintent_retry.paths(contract, identifier)
@@ -523,6 +751,11 @@ def check_attempt(contract, value, repo, state_hash, *, kind):
         identifier = base if attempt == 0 else base + "-retry-" + str(attempt)
         marker, *_ = retry.paths(contract, identifier)
         runtime.guard(contract, [marker])
+        flag = "--empirical-only" if kind == "pre-review" else "--independent-static"
+        group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+        if (review.phase.artifact_exists(marker) and any(item.get("kind") == "static" for item in value[group][repo])
+                and historical_retirement(contract, identifier, flag)):
+            return attempt
         if not review.phase.artifact_exists(marker):
             for directory in (contract.parent / "telemetry", contract.parent / "operations"):
                 runtime.guard(contract, [directory])
@@ -569,6 +802,14 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
         marker, *_ = retirement.paths(contract, identifier)
         runtime.guard(contract, [marker])
         if review.phase.artifact_exists(marker):
+            flag = "--independent-static" if kind == "gates" else "--empirical-only"
+            static = (any(item.get("kind") == "static" for item in value[group][repo]) or
+                      (kind == "preflight" and any(item.get("repo") == repo and item.get("kind") == "static"
+                       and workflow.contract_rules.is_autonomous_prerequisite(item)
+                       for item in value.get("prerequisites", []))))
+            if static and historical_retirement(contract, identifier, flag):
+                return {"status": "blocked", "phase_id": identifier,
+                        "reason": "Historical static check retry requires reconciliation"}
             if attempt < value.get("autonomy", {}).get("technical_retries", 0):
                 return {"status": "running", "phase_id": identifier}
             return {"status": "blocked", "phase_id": identifier,
@@ -597,6 +838,10 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
     task = {"schema_version": 1, "id": identifier, "contract_path": str(contract),
             "contract_sha256": workflow.guarded_sha(contract, value), "state_path": str(previous_path),
             "state_sha256": state_hash, "cwd": str(project), "argv": argv, "locks": locks}
+    old = historical_static_status(contract, declaration, task,
+                                   "--independent-static" if kind == "gates" else "--empirical-only")
+    if old is not None:
+        return old
     review.review.publish_once(declaration, task)
     observation = journal.inspect(operations, identifier)
     if observation["status"] == "absent":
@@ -690,7 +935,11 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
     if observation["status"] == "finished" and observation["result"].get("exit_code") != 0:
         return {"status": "blocked", "phase_id": identifier, "phase_status": "passed",
                 "reason": "Gate runner did not exit successfully", "observation": observation}
-    evidence = [str(workflow.check_paths.artifact(out_dir, check["id"], "-record.json")) for check in value["required_gates"][repo]]
+    static_phase = "auto-static-gates-" + state_hash
+    evidence = [str(contract.parent / "static-checks" / repo / static_phase / (workflow.state.digest(check["id"]) + "-evidence.json"))
+                if check.get("kind") == "static" and value.get("autonomy") is not None
+                else str(workflow.check_paths.artifact(out_dir, check["id"], "-record.json"))
+                for check in value["required_gates"][repo]]
     runtime.guard(contract, [*map(Path, evidence)])
     request_path = out_dir / "transition-request.json"
     request = {"status": "gates-passed", "source_manifest": previous["source_manifest"],

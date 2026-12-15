@@ -37,7 +37,7 @@ agent_result = load("agent_result")
 operation_journal = load("operation_journal")
 runtime_access = load("runtime_access")
 PHASE_ROLES = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer", "matrix-refresh": "implementer",
-               "review": "reviewer", "checker": "plan-checker"}
+               "review": "reviewer", "checker": "plan-checker", "static-check": "plan-checker"}
 
 
 def validate_phase(phase, contract, identifier, role):
@@ -69,6 +69,13 @@ def phase_locks(contract_path, contract, phase, role):
         if owner not in contract["repos"] or not dependencies <= set(contract["repos"]):
             raise ValueError("Cross-repository checker has unknown dependencies")
         repos = [repo for repo in contract["repos"] if repo == owner or repo in dependencies]
+    if (role == "plan-checker" and phase.get("phase") == "checker" and phase.get("repo") is not None
+            and contract.get("workflow") == "fix" and contract.get("acceptance", {}).get("mode") == "scenario-probe"
+            and phase["repo"] in contract["acceptance"]["scenario_probes"]):
+        participants = set(contract["acceptance"]["scenario_probes"])
+        if not participants <= set(contract["repos"]):
+            raise ValueError("Scenario checker has unknown participants")
+        repos = [repo for repo in contract["repos"] if repo in set(repos) | participants]
     paths = contract.get("repo_paths")
     if not isinstance(paths, dict) or any(repo not in paths for repo in repos):
         raise ValueError("Agent phase has no repository roots")
@@ -651,7 +658,10 @@ def verify_repair_source(task):
                                                  workflow=workflow, deadline=operation_journal.autonomous_deadline(str(contract_path)))
                     workflow.require(state.same_source(expected, full, workflow.repo_read_excludes(value, repo)),
                                      "Git repair source changed after phase start")
-    if review and slice_id is not None and previous.get("pre_review_source_manifest"):
+    static_dependency = (phase.get("phase") == "static-check" and slice_id is not None
+                         and phase.get("integration_checkpoint_path") is not None)
+    if (review and phase.get("phase") != "static-check" and slice_id is not None
+            and previous.get("pre_review_source_manifest")):
         spec = importlib.util.spec_from_file_location("ship_slice_review_source_workflow",
                                                       Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py")
         slice_workflow = importlib.util.module_from_spec(spec)
@@ -683,7 +693,9 @@ def verify_repair_source(task):
     handoff_repair = (task.get("role") == "implementer" and phase.get("phase") in {"review-fix", "gate-fix"}
                       and slice_id is None and contract.get("telemetry_policy", {}).get("agent_handoff_binding_required")
                       and any(item.get("consumer") == repo for item in contract.get("repo_handoffs", [])))
-    if review or (phase.get("phase") == "implement" and slice_id is None) or handoff_repair:
+    gate_author = (task.get("role") == "implementer" and phase.get("phase") == "gate-fix" and slice_id is None
+                   and phase.get("phase_id", "").startswith("auto-gate-repair-"))
+    if review or (phase.get("phase") == "implement" and slice_id is None) or handoff_repair or gate_author:
         spec = importlib.util.spec_from_file_location("ship_review_state_workflow",
                                                       Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py")
         workflow = importlib.util.module_from_spec(spec)
@@ -696,6 +708,52 @@ def verify_repair_source(task):
         if (not events or str(events[-1][1]) != str(previous_path)
                 or workflow.guarded_sha(events[-1][1], value) != previous_hash):
             raise ValueError(("Review" if review else "Implementation") + " state changed after phase start")
+        if static_dependency:
+            checkpoint = phase["integration_checkpoint_path"]
+            digest = phase.get("integration_checkpoint_sha256")
+            runtime_access.guard(contract_path, [Path(checkpoint)])
+            saved = load("autonomous_slice_checks").integration_checkpoint(contract_path, value, repo, slice_id,
+                                                                             checkpoint, digest)
+            if (saved.get("mode") != "dependency-recheck" or saved.get("previous_state_path") != str(previous_path)
+                    or saved.get("previous_state_sha256") != previous_hash):
+                raise ValueError("Static dependency checkpoint changed before dispatch")
+            prefix = load("agent_phase").static_check_prefix(value, repo, "pre-review", slice_id, previous_path, previous,
+                                                              {"path": checkpoint, "sha256": digest})
+            if not task.get("prompt", "").startswith(prefix):
+                raise ValueError("Static dependency task does not bind its checkpoint")
+        if gate_author:
+            identifier = phase["phase_id"]
+            base = "auto-gate-repair-" + previous_hash
+            matched = re.fullmatch(re.escape(base) + r"(?:-retry-([1-9][0-9]*))?", identifier)
+            if matched is None:
+                raise ValueError("Gate author does not bind its predecessor")
+            attempt = int(matched.group(1)) if matched.group(1) else 0
+            if attempt > value.get("autonomy", {}).get("technical_retries", 0):
+                raise ValueError("Gate author retry budget exceeded")
+            plan_path = contract_path.parent / repo / "author" / identifier / "gate-repair-plan.json"
+            runtime_access.guard(contract_path, [plan_path])
+            plan = workflow.guarded_load(plan_path, value)
+            failures = plan.get("failures") if isinstance(plan, dict) else None
+            if (not isinstance(failures, list) or not failures
+                    or plan.get("state_path") != str(previous_path) or plan.get("state_sha256") != previous_hash):
+                raise ValueError("Gate author plan does not bind the predecessor")
+            task_path = contract_path.parent / "tasks" / (identifier + ".json")
+            prefix = load("agent_repair_result").bound_gate_prompt(value, repo, previous_path, previous, task_path,
+                                                                    phase.get("capsule_path"), failures)
+            if not task.get("prompt", "").startswith(prefix):
+                raise ValueError("Gate author prompt does not bind its failures")
+            gate_repair = load("autonomous_gate_repair")
+            author_ids = [base if number == 0 else base + "-retry-" + str(number)
+                          for number in range(attempt)]
+            prior_dispatched = any(gate_repair.gate_author_dispatched(
+                contract_path, value, repo, previous_path, previous, plan, plan.get("prior_capsule"), author_id)
+                for author_id in author_ids)
+            for failure in failures:
+                path = failure.get("path") if isinstance(failure, dict) else None
+                if not isinstance(path, str) or workflow.guarded_sha(path, value) != failure.get("sha256"):
+                    raise ValueError("Gate author failure evidence changed")
+                (workflow.sealed_gate_failure_proof if prior_dispatched else workflow.gate_failure_proof)(
+                    value, repo, path, previous)
         if (phase.get("phase") == "implement" and slice_id is None
                 and value.get("telemetry_policy", {}).get("agent_handoff_binding_required")
                 and any(item.get("consumer") == repo for item in value.get("repo_handoffs", []))):

@@ -21,6 +21,7 @@ class HistoryAuditAccess(NamedTuple):
     audit_autonomy_scope: Any
     audit_non_git_inventory: Any
     audit_git_worktree_inventory: Any
+    audit_static_preflight: Any
     audit_review_deferral: Any
     bound: Any
     budget_continuity: Any
@@ -169,6 +170,7 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         audit_autonomy_scope=access.audit_autonomy_scope,
         audit_non_git_inventory=access.audit_non_git_inventory,
         audit_git_worktree_inventory=access.audit_git_worktree_inventory,
+        audit_static_preflight=access.audit_static_preflight,
         bound=bound,
         check_event_seals=check_event_seals,
         event_manifest=event_manifest,

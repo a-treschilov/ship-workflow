@@ -1,6 +1,7 @@
 """Exercise the autonomous gate step against the real check and state helpers."""
 
 import importlib.util
+import copy
 import fcntl
 import json
 import os
@@ -113,6 +114,224 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         result = self.finish_preflight()
         self.assertEqual("ready", result["status"], result)
         self.assertEqual("passed", json.loads(Path(result["evidence_paths"][0]).read_text())["status"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_preflight_executes_and_binds_autonomous_prerequisite(self):
+        dependency = self.project / "preflight-input.txt"
+        dependency.write_text("original")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        self.c["telemetry_policy"] = {"repair_phase_required": True, "local_input_binding_required": True}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-c", "print('runtime')"]}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "fixture is available", "autonomous_check": True,
+            "input_paths": [str(dependency)],
+            "argv": [sys.executable, "-c", f"assert open({str(dependency)!r}).read() == 'original'"]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.finish_preflight()
+        self.assertEqual("ready", result["status"], result)
+        ready = workflow.history(self.run / "api")[-1][2]
+        report = json.loads(Path(ready["preflight_path"]).read_text())
+        evidence = json.loads(Path(report["prerequisite_evidence_paths"]["prereq.safe"]).read_text())
+        self.assertEqual(("passed", 0), (evidence["status"], evidence["exit_code"]))
+        self.assertIn("local_input_binding", evidence)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        value = workflow.contract(self.contract)
+        initial = workflow.manifest(value, "api", workflow.history(self.run / "api")[0][2]["source_manifest"])
+        retry_report = self.run / "other-attempt.json"
+        retry_report.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "bind this preflight attempt"):
+            workflow.preflight(value, "api", str(retry_report), initial, verify_autonomous_operation=False)
+        dependency.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            workflow.preflight(value, "api", ready["preflight_path"], initial, verify_autonomous_operation=False)
+        dependency.write_text("original")
+        output = next((self.run / "operations").glob("auto-preflight-*-stdout"))
+        self.assertIn(str(output), ready["artifact_hashes"])
+        output.write_text("altered worker output")
+        with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
+            workflow.validate_history(self.contract, "api")
+
+    def test_preflight_keeps_legacy_prerequisite_evidence_alongside_new_probe(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-I", "-B", "-c", "print('runtime')"]}
+        legacy = self.evidence("legacy.runtime", "static")
+        self.c["prerequisites"] = [
+            {"id": "legacy.runtime", "repo": "api", "kind": "static",
+             "verification": "legacy environment evidence remains valid", "evidence_paths": [legacy],
+             "autonomous_check": True},
+            {"id": "prereq.new", "repo": "api", "kind": "empirical",
+             "verification": "new runtime probe succeeds", "autonomous_check": True,
+             "argv": [sys.executable, "-I", "-B", "-c", "print('available')"]},
+        ]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.finish_preflight()
+        self.assertEqual("ready", result["status"], result)
+        ready = workflow.history(self.run / "api")[-1][2]
+        report = json.loads(Path(ready["preflight_path"]).read_text())
+        self.assertEqual({"prereq.new"}, set(report["prerequisite_evidence_paths"]))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_failed_autonomous_prerequisite_blocks_before_implementation(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-c", "print('runtime')"]}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "fixture is available", "autonomous_check": True,
+            "argv": [sys.executable, "-c", "raise SystemExit(7)"]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.finish_preflight()
+        self.assertEqual("blocked", result["status"], result)
+        self.assertEqual("failed", result["checks"]["prereq.safe"]["status"])
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_unavailable_prerequisite_does_not_create_success_evidence(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-c", "print('runtime')"]}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "required tool exists", "autonomous_check": True,
+            "argv": [str(self.project / "missing-tool")]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.finish_preflight()
+        self.assertEqual("blocked", result["status"], result)
+        self.assertNotIn("prereq.safe", result["evidence_paths"])
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_autonomous_prerequisite_declarations_are_explicit_and_unambiguous(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        prerequisite = {"id": "prereq.safe", "repo": "api", "kind": "empirical",
+                        "verification": "fixture is available", "autonomous_check": True,
+                        "argv": [sys.executable, "-c", "print('ready')"]}
+        for changes, reason in [({"argv": []}, "non-empty list"),
+                                ({"command": "true"}, "exactly one"),
+                                ({"id": "env.runtime"}, "ID overlaps")]:
+            with self.subTest(changes=changes):
+                candidate = copy.deepcopy(prerequisite)
+                candidate.update(changes)
+                self.c["prerequisites"] = [candidate]
+                self.save("contract.json", self.c)
+                with self.assertRaisesRegex(ValueError, reason):
+                    workflow.contract(self.contract)
+
+    def test_autonomous_prerequisite_cannot_use_fabricated_unexecuted_evidence(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        command = [sys.executable, "-c", "print('runtime')"]
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": command}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "fixture is available", "autonomous_check": True, "argv": command}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        state_path, initial_state = workflow.history(self.run / "api")[-1][1:]
+        output = self.run / "preflight/api" / ("auto-preflight-" + workflow.sha(state_path))
+        output.mkdir(parents=True)
+        evidence = {}
+        for identifier in ("env.runtime", "prereq.safe"):
+            source = Path(self.evidence(identifier))
+            record = json.loads(source.read_text())
+            record["command"] = __import__("shlex").join(command)
+            target = output / (identifier + "-record.json")
+            target.write_text(json.dumps(record))
+            evidence[identifier] = str(target)
+        report = output / "preflight-candidate.json"
+        report.write_text(json.dumps(self.artifact(status="passed", evidence_paths=[evidence["env.runtime"]],
+            prerequisite_evidence_paths={"prereq.safe": evidence["prereq.safe"]})))
+        value = workflow.contract(self.contract)
+        initial = workflow.manifest(value, "api", initial_state["source_manifest"])
+        with self.assertRaises((ValueError, OSError)):
+            workflow.preflight(value, "api", str(report), initial)
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_autonomous_prerequisite_retry_uses_fresh_attempt_evidence(self):
+        marker = self.project / "prerequisite-attempt"
+        code = ("import pathlib,sys; p=pathlib.Path(" + repr(str(marker)) + "); "
+                "exists=p.exists(); p.touch(); sys.exit(0 if exists else 7)")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 1, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-c", "print('runtime')"]}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "fixture becomes available", "autonomous_check": True,
+            "argv": [sys.executable, "-I", "-B", "-c", code]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        result = self.finish_preflight()
+        self.assertEqual("ready", result["status"], result)
+        self.assertEqual(1, result["technical_retries_used"])
+        records = list((self.run / "preflight/api").glob("*/prereq.safe-record.json"))
+        self.assertEqual(["failed", "passed"], sorted(json.loads(path.read_text())["status"] for path in records))
+        ready = workflow.history(self.run / "api")[-1][2]
+        report = json.loads(Path(ready["preflight_path"]).read_text())
+        self.assertEqual("passed", json.loads(Path(report["prerequisite_evidence_paths"]["prereq.safe"]).read_text())["status"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        failed_record = next(path for path in records if json.loads(path.read_text())["status"] == "failed")
+        self.assertIn(str(failed_record), ready["artifact_hashes"])
+        original = failed_record.read_text()
+        failed_record.write_text(original + " ")
+        with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
+            workflow.validate_history(self.contract, "api")
+        failed_record.write_text(original)
+        failed_end = next(path for path in (self.run / "telemetry").glob("auto-preflight-*-end.json")
+                          if json.loads(path.read_text())["status"] == "failed")
+        self.assertIn(str(failed_end), ready["artifact_hashes"])
+        failed_end.write_text(failed_end.read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
+            workflow.validate_history(self.contract, "api")
+
+    def test_autonomous_prerequisite_recovers_worker_loss_without_reexecution(self):
+        marker, release, counter = (self.project / name for name in ("prereq-started", "prereq-release", "prereq-count"))
+        self.addCleanup(release.touch)
+        code = ("import pathlib,time; marker=pathlib.Path(" + repr(str(marker)) + "); "
+                "release=pathlib.Path(" + repr(str(release)) + "); counter=pathlib.Path(" + repr(str(counter)) + "); "
+                "counter.write_text(counter.read_text()+'x' if counter.exists() else 'x'); marker.touch(); "
+                "exec('while not release.exists():\\n time.sleep(.02)')")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 0, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime works", "argv": [sys.executable, "-c", "print('runtime')"]}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "fixture is available", "autonomous_check": True,
+            "argv": [sys.executable, "-I", "-B", "-c", code]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        started = gates.advance(self.project, self.contract, "api", kind="preflight")
+        deadline = time.monotonic() + 30
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(marker.exists())
+        os.kill(started["worker_pid"], signal.SIGKILL)
+        release.touch()
+        result = self.finish_preflight()
+        self.assertEqual("ready", result["status"], result)
+        self.assertEqual("x", counter.read_text())
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_failed_preflight_does_not_dispatch_implementation(self):
@@ -423,7 +642,9 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual(outcome["evidence_paths"]["early.tests"], outcome["repairable_failures"][0]["path"])
         self.assertEqual("implemented", workflow.history(self.run / "api")[-1][2]["status"])
 
-    def test_non_argv_pre_review_check_is_not_treated_as_passed(self):
+    def test_static_pre_review_check_is_not_treated_as_passed_without_inspection(self):
+        self.c["pre_review_checks"]["api"][0] = {"id": "early.tests", "kind": "static",
+                                                       "verification": "inspect source"}
         self.implemented()
         outcome = self.finish_pre_review()
         self.assertEqual("blocked", outcome["status"])
@@ -539,9 +760,21 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.move("reviewed", review_path=self.review())
         result = self.finish()
         self.assertEqual("blocked", result["status"])
-        self.assertEqual("blocked", result["phase_status"])
+        self.assertEqual("blocked", result.get("phase_status"), result)
         self.assertEqual("unsupported", result["gate_results"]["gate.static"]["status"])
         self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_retry_evidence_allows_only_the_static_observation_for_the_same_state(self):
+        self.c["required_gates"]["api"].append({"id": "gate.static", "kind": "static", "verification": "inspect"})
+        digest = "a" * 64
+        output = self.run / "gates/api" / ("auto-gates-" + digest + "-retry-1")
+        static = self.run / "static-checks/api" / ("auto-static-gates-" + digest) / (workflow.state.digest("gate.static") + "-evidence.json")
+        empirical = output / "gate.tests-record.json"
+        check = lambda paths: workflow.retry_evidence_location(self.contract, self.c, "api", digest,
+                                                                "required_gates", "gates", output, paths)
+        self.assertTrue(check([str(empirical), str(static)]))
+        self.assertFalse(check([str(static.parent.parent / ("auto-static-gates-" + "b" * 64) / static.name)]))
+        self.assertFalse(check([str(static.parent / "unrelated-evidence.json")]))
 
     def test_changed_source_is_not_accepted(self):
         self.reviewed("print('ok')")

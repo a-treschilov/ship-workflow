@@ -7,6 +7,7 @@ import signal
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 from autonomous_gate_repair_fixtures import (
     AutonomousGateRepairFixture, gate_repair, gate_repair_script, repair_script, workflow,
@@ -14,6 +15,34 @@ from autonomous_gate_repair_fixtures import (
 
 
 class AutonomousGateRepairTests(AutonomousGateRepairFixture, unittest.TestCase):
+    def test_gate_author_rechecks_failure_input_before_dispatch(self):
+        dependency = self.root / "gate-input.txt"
+        dependency.write_text("initial\n")
+        self.c["required_gates"]["api"][0]["input_paths"] = [str(dependency)]
+        self.c["telemetry_policy"]["local_input_binding_required"] = True
+        self.save("contract.json", self.c)
+        self.reviewed()
+        self.executable.write_text(gate_repair_script("repair-id"))
+        task_path, deadline = None, time.monotonic() + 90
+        with patch.object(gate_repair.phase.agent_operation, "start", return_value=None):
+            while time.monotonic() < deadline:
+                result = gate_repair.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                             verify_models=False)
+                tasks = list((self.run / "operations").glob("auto-gate-repair-*-task.json"))
+                if tasks:
+                    task_path = tasks[0]
+                    break
+                self.assertIn(result["status"], {"running", "uncertain"}, result)
+                time.sleep(.05)
+        self.assertIsNotNone(task_path, "Gate author task was not prepared")
+        task = gate_repair.phase.agent_operation.load_task(task_path.parent, task_path.name.removesuffix("-task.json"),
+                                                          check_live_role=False)
+        gate_repair.phase.agent_operation.verify_repair_source(task)
+        dependency.write_text("changed\n")
+        with self.assertRaises(ValueError):
+            gate_repair.phase.agent_operation.verify_repair_source(task)
+        self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
+
     def test_explicit_gate_repair_blocker_reason_is_preserved_without_retry(self):
         self.reviewed()
         answer = json.dumps({"status": "blocked", "reason": "Missing gate dependency"})

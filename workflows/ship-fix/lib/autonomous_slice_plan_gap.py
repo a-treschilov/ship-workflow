@@ -64,6 +64,12 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
                 else:
                     prepared = load("slice_plan_gap_checkpoint").publish(contract, repo, identifier, workflow=workflow, journal=journal)
                     workflow.require(prepared["record"]["mode"] == "dependency-recheck", "Plan-gap dependency checkpoint differs")
+                    if any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+                        static = load("autonomous_static_checks").before_slice_checks(
+                            project, contract, value, repo, identifier, state_path, host, executable,
+                            verify_models=verify_models, integration_path=prepared["path"])
+                        if static is not None:
+                            return {**static, "slice_id": identifier, "stage": "slice-static-dependency-recheck"}
                     result = load("autonomous_slice_checks").advance(project, contract, repo, identifier,
                                                                         integration_path=prepared["path"])
                     if result.get("status") == "blocked" and result.get("repairable_failures"):
@@ -91,6 +97,11 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
                 result = load("autonomous_slice_gate_repair").advance(project, contract, repo, identifier, host, executable,
                                                                       verify_models=verify_models)
             else:
+                if any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+                    static = load("autonomous_static_checks").before_slice_checks(
+                        project, contract, value, repo, identifier, state_path, host, executable, verify_models=verify_models)
+                    if static is not None:
+                        return {**static, "slice_id": identifier, "stage": "slice-static-pre-review"}
                 result = load("autonomous_slice_checks").advance(project, contract, repo, identifier)
                 if result.get("status") == "blocked" and result.get("repairable_failures"):
                     result = load("autonomous_slice_gate_repair").advance(project, contract, repo, identifier, host, executable,

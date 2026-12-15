@@ -63,7 +63,12 @@ Context usage, when available, is a timestamped Codex orchestrator input and win
 `begin-edit` prepares first-touch records. `scope-check` compares prepared paths with their baselines and
 records confirmed changes in the cumulative touched scope. Its adjacent journal permits retry after an
 interrupted update and retains confirmed paths after later restoration.
-| `ship_run_checks.py` | Orchestrator-side execution of declared `argv` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
+| `ship_run_checks.py` | Orchestrator-side execution of declared `argv` and legacy shell `command` checks; saves logs, real exit codes, before/after manifests and bound evidence | Decide that a failed command passed |
+| `lib/scenario_observation.py` | Classify an explicit scenario's observed symptom and launch result; support the diagnostic scenario observation command | Publish lifecycle evidence or certify reproduction |
+| `lib/static_check_result.py` | Validate an independent static inspection response against declared checks and captured sites | Treat a response alone as lifecycle evidence or empirical proof |
+| `lib/autonomous_static_checks.py` | Dispatch source-bound independent static checks and prerequisites and record their checker evidence | Advance a lifecycle transition or substitute for empirical checks |
+| `lib/static_check_proof.py` | Revalidate a static observation against the checker response, source and operation | Accept an unsealed historical record or advance the lifecycle |
+| `lib/autonomous_scenario_operation.py` | Run and reconcile locked scenario observations, seal retry history and materialize source-bound empirical evidence for the checker | Advance the lifecycle or independently certify acceptance |
 | `lib/check_paths.py` | Map check IDs to deterministic runner artifact paths, isolating IDs unsuitable as file names | Change the ID bound to check evidence |
 | `lib/operation_journal.py` | Record an external operation's intent and actual process result, and detect incomplete or modified output | Infer the result of an interrupted operation or certify its meaning |
 | `lib/agent_result.py` | Extract identified final results from Codex JSONL and Claude Code JSON output | Infer a final result from incomplete output |
@@ -83,7 +88,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/agent_review.py`, `lib/agent_review_response.py` | Record and normalize a read-only reviewer's returned result and observations | Certify an unvalidated review or execute empirical checks |
 | `lib/agent_review_proof.py` | Bind a materialized review to the independent reviewer's sealed response and audit historical bindings | Recapture historical source or replace finding-evidence validation |
 | `lib/autonomous_review.py` | Prepare and advance one journaled repository review with bounded technical retries through the existing lifecycle transition | Supervise a whole run, retry substantive blockers, or conduct slice review |
-| `lib/autonomous_gates.py` | Run and recover whole-repository preflight, pre-review checks and gates against a locked source version | Resolve failed or unsupported checks, inspect static checks, or supervise a whole run |
+| `lib/autonomous_gates.py` | Run and recover whole-repository preflight, pre-review checks and gates against a locked source version, combining executable results with separately authenticated static observations | Perform static inspection or supervise a whole run |
 | `lib/autonomous_implementation.py`, `lib/agent_implementation_retry.py`, `lib/author_preintent_retry.py`, `lib/agent_implementation_proof.py` | Run an initial whole-repository author, reconcile confirmed unstarted launches, preserve scope-checked partial edits across eligible technical retries and bind each source snapshot, handoff and capsule to the implemented state | Retry substantive blockers, implement slices, or certify requirements |
 | `lib/slice_author_preintent.py`, `lib/slice_author_retry.py` | Retire confirmed unstarted slice authors and audit their source-bound attempt chain | Treat uncertain workers as absent or bypass slice acceptance |
 | `lib/autonomous_repair.py`, `lib/repair_preintent_retry.py`, `lib/agent_repair_proof.py` | Run and audit a budgeted whole-repository review repair, reconcile unstarted launches and preserve eligible unsubmitted partial work across technical retries | Retry substantive blockers, repair gates or plan gaps, or accept findings |

@@ -187,10 +187,12 @@ def prepare(project_root, run_dir, workflow, original_request, authorization, ap
                                    for repo in candidate["contract"]["repos"]
                                    for group in ("preflight_checks", "pre_review_checks", "required_gates")
                                    for check in candidate["contract"][group][repo]
-                                   if check.get("kind") != "empirical" or not isinstance(check.get("argv"), list)]
+                                   if not ((check.get("kind") == "empirical" and (
+                                       isinstance(check.get("argv"), list) or isinstance(check.get("command"), str)))
+                                       or check.get("kind") == "static")]
                     if unsupported:
                         raise InvalidProposal("Autonomous execution cannot run these checks: " + ", ".join(unsupported)
-                            + "; provide equivalent independently executable argv checks only when justified by the input")
+                            + "; provide equivalent independently executable checks only when justified by the input")
                 if new_run_check is not None:
                     new_run_check()
                 argv = [sys.executable, "-I", "-B", HELPER, "init-run", "--run-dir", str(run), "--workflow", workflow,

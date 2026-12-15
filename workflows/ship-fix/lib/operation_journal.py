@@ -208,6 +208,8 @@ def guard_operation(policy_contract, directory, identifier, cwd):
         suffixes += ("-phase-retry.json",)
     if identifier.startswith(("auto-gates-", "auto-pre-review-", "auto-preflight-", "auto-slice-pre-review-")):
         suffixes += ("-gate-task.json",)
+    if identifier.startswith("auto-scenario-"):
+        suffixes += ("-scenario-task.json", "-scenario-retired.json")
     access.guard(policy_contract, [root, Path(cwd), *(root / (identifier + suffix) for suffix in suffixes)])
 
 
@@ -483,7 +485,12 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
             agent = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(agent)
             validate_lock_fds(locks, lock_fds)
-            if identifier.startswith("auto-amendment-check-") and exists_at(parent, identifier + "-amendment-task.json"):
+            if identifier.startswith("auto-scenario-"):
+                scenario_spec = importlib.util.spec_from_file_location("ship_worker_scenario", Path(__file__).with_name("autonomous_scenario_operation.py"))
+                scenario = importlib.util.module_from_spec(scenario_spec)
+                scenario_spec.loader.exec_module(scenario)
+                scenario.preflight(policy_contract, identifier, argv, str(cwd), stdin, locks)
+            elif identifier.startswith("auto-amendment-check-") and exists_at(parent, identifier + "-amendment-task.json"):
                 check_spec = importlib.util.spec_from_file_location("ship_worker_amendment_check", Path(__file__).with_name("autonomous_amendment_execution.py"))
                 check = importlib.util.module_from_spec(check_spec)
                 check_spec.loader.exec_module(check)
@@ -532,6 +539,7 @@ def require_not_retired(parent, identifier):
                 ("auto-review-", "-phase-retry.json"), ("auto-slice-review-", "-phase-retry.json"),
                 ("auto-preflight-", "-gate-retry.json"), ("auto-pre-review-", "-gate-retry.json"),
                 ("auto-gates-", "-gate-retry.json"), ("auto-slice-pre-review-", "-gate-retry.json"),
+                ("auto-scenario-", "-scenario-retired.json"),
                 ("auto-implement-", "-author-retired.json"),
                 ("auto-slice-implement-", "-slice-author-retired.json"), ("auto-repair-", "-repair-retired.json"),
                 ("auto-gate-repair-", "-gate-author-retired.json"), ("auto-plan-gap-", "-gate-author-retired.json"),

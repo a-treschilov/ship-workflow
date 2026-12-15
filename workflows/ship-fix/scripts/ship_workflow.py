@@ -801,6 +801,7 @@ def history_audit_access():
         audit_autonomy_scope=audit_autonomy_scope,
         audit_non_git_inventory=audit_non_git_inventory,
         audit_git_worktree_inventory=audit_git_worktree_inventory,
+        audit_static_preflight=audit_static_preflight,
         audit_review_deferral=audit_review_deferral,
         bound=bound,
         budget_continuity=budget_continuity,
@@ -1396,6 +1397,7 @@ def require_independent_checker(value, agent_id):
 def require_independent_author(contract_path, value, author, pending_gap=None):
     """Prevent a new author from invalidating recorded review or checker independence."""
     state.text(author, "repair author agent ID")
+    _load_internal("static_check_proof").require_independent_author({**value, "_contract_path": str(contract_path)}, author)
     root = Path(contract_path).parent
     paths = {pending_gap} if pending_gap else set()
     reviewer_ids = set()
@@ -1513,7 +1515,7 @@ def artifact_reference(path, value=None):
 
 def evidence_binding_service():
     return evidence_bindings.EvidenceBindings(state, _artifact_access, _check_inputs, check_command, bound,
-                                               guarded_sha, guarded_load)
+                                               guarded_sha, guarded_load, contract_rules.is_autonomous_prerequisite)
 
 
 def checked_reference(value, reference):
@@ -1676,6 +1678,16 @@ def gate_failure_proof(value, repo, path, previous, *, historical_seals=None):
     return evidence_proof_service().gate_failure_proof(value, repo, path, previous, historical_seals=historical_seals)
 
 
+def sealed_gate_failure_proof(value, repo, path, previous):
+    """Recheck the unchanged failure artifacts after an authorized writer may have edited source."""
+    record = guarded_load(absolute_file(path, value), value)
+    hashes = record.get("artifact_hashes") if isinstance(record, dict) else None
+    require(isinstance(hashes, dict), "Gate failure lacks artifact seals")
+    seals = {**hashes, str(path): guarded_sha(path, value)}
+    check_seals(seals, value)
+    return gate_failure_proof(value, repo, path, previous, historical_seals=seals)
+
+
 def finding_proof(value, repo, path, final, identifier, kind, historical_seals=None):
     return evidence_proof_service().finding_proof(value, repo, path, final, identifier, kind, historical_seals)
 
@@ -1684,13 +1696,71 @@ def applied_findings(value, repo, path, review_path, final, historical_seals=Non
     return evidence_proof_service().applied_findings(value, repo, path, review_path, final, historical_seals)
 
 
-def check_set(value, repo, group, paths, final, *, delivery=UNSPECIFIED_DELIVERY):
+def check_set(value, repo, group, paths, final, *, delivery=UNSPECIFIED_DELIVERY, slice_id=None):
+    if group in {"preflight_checks", "pre_review_checks", "required_gates"} and any(item.get("kind") == "static" for item in value[group][repo]):
+        require(isinstance(paths, list), f"Missing {group} evidence")
+        sealed = []
+        for item in value[group][repo]:
+            matches = [p for p in paths if item["id"] in {claim.get("id") for claim in
+                       guarded_load(absolute_file(p, value), value).get("claims", [])}]
+            require(matches, f"Missing check: {item['id']}")
+            record = guarded_load(absolute_file(matches[-1], value), value)
+            if item["kind"] == "static" and record.get("producer") == "checker" and record.get("static_check_phase_id"):
+                require(record.get("static_check_slice_id") == slice_id, "Static inspection belongs to a different slice")
+                options = {"delivery": delivery} if group != "preflight_checks" else {}
+                sealed += _load_internal("static_check_proof").validate(value, repo, matches[-1], final, item["id"], **options)
+            else:
+                sealed += proof(value, repo, matches[-1], final, item["id"], "orchestrator", delivery=delivery)
+        return sealed
     return evidence_proof_service().check_set(value, repo, group, paths, final, delivery=delivery)
+
+
+def audit_static_preflight(contract_path, value, repo, event, slice_id=None):
+    """Recheck sealed static check operations against later authors."""
+    value = {**value, "_contract_path": str(contract_path)}
+    if event.get("status") == "ready" and event.get("preflight_path"):
+        report = guarded_load(absolute_file(event["preflight_path"], value), value)
+        paths = report.get("evidence_paths", []) if isinstance(report, dict) else []
+        prerequisites = report.get("prerequisite_evidence_paths", {}) if isinstance(report, dict) else {}
+        if isinstance(prerequisites, dict):
+            paths = [*paths, *prerequisites.values()]
+        group, source, delivery = "preflight_checks", event["initial_manifest"], None
+    elif event.get("status") == "pre-review-passed" and event.get("pre_review_evidence_paths"):
+        paths = event["pre_review_evidence_paths"]
+        group, source = "pre_review_checks", event.get("pre_review_source_manifest", event["source_manifest"])
+        path = event.get("deliverable_manifest_path")
+        item = selected_slice(value, repo, slice_id, value.get("slice_schedules", {}).get(repo, {}).get("path")) if slice_id is not None else None
+        selected, _ = deliverable_selection(value, repo, slice_item=item)
+        delivery = {"path": path, "sha256": guarded_sha(path, value)} if path and selected and staged_deliverables(value, repo) else None
+    elif event.get("status") == "gates-passed" and event.get("gate_evidence_paths"):
+        paths = event["gate_evidence_paths"]
+        group, source = "required_gates", event["source_manifest"]
+        path = event.get("deliverable_manifest_path")
+        delivery = {"path": path, "sha256": guarded_sha(path, value)} if path and staged_deliverables(value, repo) else None
+    else:
+        return
+    items = list(value.get(group, {}).get(repo, []))
+    if group == "preflight_checks":
+        items.extend(item for item in value.get("prerequisites", [])
+                     if item.get("repo") == repo and contract_rules.is_autonomous_prerequisite(item))
+    for item in items:
+        if item.get("kind") != "static":
+            continue
+        for path in paths:
+            record = guarded_load(absolute_file(path, value), value)
+            if (record.get("producer") == "checker" and record.get("static_check_phase_id")
+                    and item["id"] in {claim.get("id") for claim in record.get("claims", [])}):
+                require(record.get("static_check_slice_id") == slice_id, "Historical static inspection belongs to a different slice")
+                captured = manifest(value, repo, source)
+                options = {"delivery": delivery} if group != "preflight_checks" else {}
+                _load_internal("static_check_proof").validate(value, repo, path, captured, item["id"],
+                    historical_seals=event.get("artifact_hashes", {}), **options)
 
 
 def has_bound_pre_review(value, repo):
     return staged_deliverables(value, repo) or any(
         check.get("external_input_stores") or
+        (check.get("kind") == "static" and check.get("input_paths")) or
         (value.get("telemetry_policy", {}).get("local_input_binding_required") and check.get("input_paths"))
         for check in value["pre_review_checks"][repo])
 
@@ -1698,6 +1768,7 @@ def has_bound_pre_review(value, repo):
 def has_bound_gates(value, repo):
     return has_bound_pre_review(value, repo) or any(
         check.get("external_input_stores") or
+        (check.get("kind") == "static" and check.get("input_paths")) or
         (value.get("telemetry_policy", {}).get("local_input_binding_required") and check.get("input_paths"))
         for check in value["required_gates"][repo])
 
@@ -1716,7 +1787,7 @@ def recheck_pre_review(value, repo, event, final, delivery):
                 final = fresh(value, repo, path, sorted(set(event.get("touched", [])) | set(initial.get("source_scope", []))),
                               initial.get("excludes", []))
         return check_set(value, repo, "pre_review_checks", event.get("pre_review_evidence_paths"), final,
-                         delivery=delivery)
+                         delivery=delivery, slice_id=event.get("slice_id"))
     return []
 
 
@@ -1801,6 +1872,14 @@ def check_delivery(value, repo, group, path=None, *, slice_item=None):
     return None
 
 
+def retry_evidence_location(contract_path, value, repo, state_hash, group, stage, output, evidence_paths):
+    static_dir = Path(contract_path).parent / "static-checks" / repo / ("auto-static-" + stage + "-" + state_hash)
+    static_paths = {str(static_dir / (state.digest(item["id"]) + "-evidence.json")) for item in value[group][repo]
+                    if item.get("kind") == "static"}
+    return (isinstance(evidence_paths, list) and all(isinstance(path, str) and
+            (Path(path).parent == output or path in static_paths) for path in evidence_paths))
+
+
 def check_retry_proof(contract_path, value, repo, previous_path, binding, evidence_paths, *, kind):
     """Bind each retired launch to the successful check evidence directory."""
     require(isinstance(binding, dict) and set(binding) == {"successful_phase", "retired_phases"}
@@ -1813,8 +1892,8 @@ def check_retry_proof(contract_path, value, repo, previous_path, binding, eviden
     expected = [base if number == 0 else base + "-retry-" + str(number) for number in range(int(match.group(1)))]
     require(binding["retired_phases"] == expected, "Check retry history is incomplete")
     output = Path(contract_path).parent / kind / repo / binding["successful_phase"]
-    require(isinstance(evidence_paths, list) and all(isinstance(path, str) and Path(path).parent == output
-                                                     for path in evidence_paths),
+    group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+    require(retry_evidence_location(contract_path, value, repo, state_hash, group, kind, output, evidence_paths),
             "Check evidence does not bind the successful retry")
     module = _load_internal("preflight_preintent_retry" if kind == "pre-review" else "gate_preintent_retry")
     journal = agent_implementation_proof_module.agent.operation_journal
@@ -1845,8 +1924,8 @@ def slice_pre_review_retry_proof(contract_path, value, repo, slice_id, previous_
     require(match is not None and int(match.group(1)) <= value.get("autonomy", {}).get("technical_retries", 0),
             "Invalid successful slice check retry phase")
     output = Path(contract_path).parent / "pre-review" / repo / binding["successful_phase"]
-    require(isinstance(evidence_paths, list) and all(isinstance(path, str) and Path(path).parent == output
-                                                     for path in evidence_paths),
+    require(retry_evidence_location(contract_path, value, repo, state_hash, "pre_review_checks", "pre-review",
+                                    output, evidence_paths),
             "Slice check evidence does not bind the successful retry")
     module = _load_internal("preflight_preintent_retry")
     journal = agent_implementation_proof_module.agent.operation_journal
@@ -1870,12 +1949,14 @@ def slice_pre_review_retry_proof(contract_path, value, repo, slice_id, previous_
     return paths
 
 
-def preflight(value, repo, path, initial):
+def preflight(value, repo, path, initial, *, verify_autonomous_operation=True):
     result = guarded_load(absolute_file(path, value), value)
     bound(value, repo, result)
     require(result.get("status") in {"passed", "blocked"}, "Invalid preflight status")
     sealed = [path]
     if result["status"] == "passed":
+        if value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe":
+            sealed += _load_internal("autonomous_scenario_operation").validate_contract_selection(value)
         sealed += check_set(value, repo, "preflight_checks", result.get("evidence_paths"), initial)
         technical = value.get("autonomy", {}).get("technical_retries", 0)
         for evidence_path in result.get("evidence_paths", []):
@@ -1943,11 +2024,29 @@ def preflight(value, repo, path, initial):
                 sealed += module.validate(value["_contract_path"], value, repo, state_path, state_hash, number,
                                           workflow=facade, journal=journal)
             sealed.append(str(state_path))
+        autonomous_prerequisites = [item for item in value.get("prerequisites", [])
+                                    if item["repo"] == repo
+                                    and contract_rules.is_autonomous_prerequisite(item)]
+        supplied = result.get("prerequisite_evidence_paths", {}) if autonomous_prerequisites else {}
+        if autonomous_prerequisites:
+            require(isinstance(supplied, dict) and set(supplied) == {item["id"] for item in autonomous_prerequisites},
+                    "Autonomous prerequisite evidence does not match the contract")
         for item in value.get("prerequisites", []):
             if item["repo"] == repo:
-                require(item["evidence_paths"], "Missing prerequisite evidence")
-                sealed += proof(value, repo, item["evidence_paths"][-1], initial,
+                if contract_rules.is_autonomous_prerequisite(item):
+                    evidence_path = supplied[item["id"]]
+                    if item.get("kind") == "static":
+                        sealed += _load_internal("static_check_proof").validate(value, repo, evidence_path, initial, item["id"])
+                        continue
+                    expected = check_paths.artifact(Path(path).parent, item["id"], "-record.json")
+                    require(evidence_path == str(expected), "Autonomous prerequisite must bind this preflight attempt")
+                else:
+                    require(item["evidence_paths"], "Missing prerequisite evidence")
+                    evidence_path = item["evidence_paths"][-1]
+                sealed += proof(value, repo, evidence_path, initial,
                                 item["id"], "orchestrator")
+        if autonomous_prerequisites and verify_autonomous_operation:
+            sealed += _load_internal("autonomous_gates").validate_prerequisite_operation(value, repo, path, result)
     else:
         state.text(result.get("reason"), "preflight blocker")
     return result, sealed
@@ -2018,12 +2117,16 @@ def gap_assessment_proof(contract_path, value, repo, path, result, previous_path
 
 
 def implementation_proof(contract_path, value, repo, previous_path, previous, request, final, *, historical=False):
+    _load_internal("static_check_proof").require_independent_author({**value, "_contract_path": str(contract_path)},
+                                                                    request.get("original_agent_id"))
     return agent_implementation_proof_module.validate(contract_path, value, repo, previous_path, previous, request,
                                                        final, access=implementation_proof_access(), historical=historical)
 
 
 def slice_implementation_proof(contract_path, value, repo, slice_id, request, base, final, *, slice_cache=None,
                                historical=False):
+    _load_internal("static_check_proof").require_independent_author({**value, "_contract_path": str(contract_path)},
+                                                                    request.get("author_agent_id"))
     access = SimpleNamespace(guarded_sha=guarded_sha, require=require, checked_slice_schedule=checked_slice_schedule,
         timestamp=timestamp, history=history, event_manifest=event_manifest, source_names=source_names, state=state,
         audit_slice_history=audit_slice_history, in_scope=in_scope, history_snapshot=history_snapshot,
@@ -2347,9 +2450,8 @@ def audit_agent_gate_repair(contract_path, value, repo, events, index):
         return
     require(index > 0, "Gate repair is missing its preceding state")
     previous_path, previous = events[index - 1][1:]
-    audit_value = value
+    audit_value = {**value, "_contract_path": str(contract_path)}
     if action == "plan-gap" and value.get("workflow") == "fix" and "_fix_amendments" not in value:
-        audit_value = {**value, "_contract_path": str(contract_path)}
         records = fix_amendment_records(contract_path, audit_value)
         effective = [record for record in records if timestamp(record["at"]) <= timestamp(previous["at"])]
         audit_value["_fix_amendments"] = effective
@@ -2696,7 +2798,11 @@ def review(value, repo, path, final, scope, prior_paths, run_root=None, evidence
 
 
 def assessment(value, repo, path, final, initial=None, *, delivery=None):
-    return review_evaluation.assessment(value, repo, path, final, initial, delivery=delivery, access=assessment_access())
+    paths = review_evaluation.assessment(value, repo, path, final, initial, delivery=delivery, access=assessment_access())
+    if value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe":
+        result = guarded_load(absolute_file(path, value), value)
+        paths += _load_internal("autonomous_scenario_operation").validate_acceptance(value, repo, path, result, final)
+    return paths
 
 
 def history(directory, value=None):
@@ -2839,7 +2945,8 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
               and not event.get("fix_requirement_amendment_applied"))
     if repair:
         require(index > 0, "Gate fix needs a preceding lifecycle state")
-        gate_failure_proof(lineage.value, lineage.repo, event.get("gate_failure_path"), previous,
+        gate_failure_proof({**lineage.value, "_contract_path": str(contract_seal[0])}, lineage.repo,
+                           event.get("gate_failure_path"), previous,
                            historical_seals=event.get("artifact_hashes", {}))
     current = event.get("gate_fix_count", 0)
     require(type(current) is int and current == previous.get("gate_fix_count", 0) + int(repair or reservation),
@@ -2935,6 +3042,7 @@ def audit_slice_history(contract_path, repo, slice_id, *, inherited_policy=(), v
         audit_agent_review=audit_agent_review,
         audit_slice_implementation=audit_slice_implementation,
         audit_slice_repair=audit_slice_repair,
+        audit_static_preflight=audit_static_preflight,
         audit_review_deferral=audit_review_deferral,
         bound=bound,
         budget_continuity=budget_continuity,

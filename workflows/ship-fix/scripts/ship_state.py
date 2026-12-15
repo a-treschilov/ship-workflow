@@ -1235,7 +1235,8 @@ def dispatch(args):
                         "Session ID conflicts with phase start")
                 session = args.session_id or start.get("session_id") or None
                 role = {"implement": "implementer", "review-fix": "implementer", "gate-fix": "implementer", "matrix-refresh": "implementer",
-                        "review": "reviewer", "checker": "plan-checker", "slicer": "slicer"}.get(start.get("phase"))
+                        "review": "reviewer", "checker": "plan-checker", "static-check": "plan-checker",
+                        "slicer": "slicer"}.get(start.get("phase"))
                 configured_model = usage_store.configured_model(root.parents[2], Path(__file__).resolve().parent,
                                                                 guard_excluded_paths, capture_open, policies, role, args.host)
                 record = {"kind": "phase_binding", "host": args.host, "phase_id": args.phase_id,

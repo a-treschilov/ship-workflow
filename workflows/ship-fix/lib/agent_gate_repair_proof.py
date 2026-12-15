@@ -42,7 +42,26 @@ def pre_review_checks(root, contract_path, value, repo, previous_path, previous,
     expected_tail = ["-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run_checks.py", "checks",
                      "--contract", str(contract_path), "--repo", repo, "--scope", previous["scope_path"],
                      "--out-dir", str(out_dir), "--group", "pre_review_checks"]
-    if previous.get("deliverable_manifest_path"):
+    if any(item.get("kind") == "static" for item in value["pre_review_checks"][repo]):
+        expected_tail += ["--empirical-only"]
+    delivery_paths = []
+    if value.get("deliverables", {}).get(repo):
+        selection_dir = root / "deliverables" / repo / ("auto-" + access.guarded_sha(previous_path, value))
+        selection_path = selection_dir / "selection.json"
+        access.guard_path(selection_path, value)
+        selection = local_read(selection_path)
+        manifest_path = Path(selection.get("manifest_path", "")) if isinstance(selection, dict) else Path()
+        if manifest_path.name == "manifest.json" and manifest_path.parent.parent == selection_dir:
+            access.guard_path(manifest_path, value)
+        access.require(isinstance(selection, dict) and selection.get("schema_version") == 1
+                       and selection.get("state_sha256") == access.guarded_sha(previous_path, value)
+                       and manifest_path.name == "manifest.json" and manifest_path.parent.parent == selection_dir
+                       and re.fullmatch(r"snapshot-[0-9a-f]{32}", manifest_path.parent.name)
+                       and local_sha(manifest_path) == selection.get("manifest_sha256"),
+                       "Pre-review deliverable selection changed")
+        expected_tail += ["--deliverable-manifest", str(manifest_path)]
+        delivery_paths = [selection_path, manifest_path]
+    elif previous.get("deliverable_manifest_path"):
         expected_tail += ["--deliverable-manifest", previous["deliverable_manifest_path"]]
     expected_tail += ["--format", "json"]
     access.require(isinstance(argv, list) and len(argv) > 1 and isinstance(argv[0], str)
@@ -55,7 +74,7 @@ def pre_review_checks(root, contract_path, value, repo, previous_path, previous,
     access.require(intent.get("argv") == argv and intent.get("cwd") == task["cwd"]
                    and intent.get("stdin_sha256") is None and intent.get("locks") == locks
                    and intent.get("policy_contract") == str(contract_path), "Pre-review operation mismatch")
-    seals = [paths[0], paths[1], paths[5], paths[6]]
+    seals = [paths[0], paths[1], paths[5], paths[6], *delivery_paths]
     if observed.get("status") == "finished":
         access.require(observed.get("result", {}).get("exit_code") == 1, "Pre-review runner did not fail")
         seals.append(paths[2])
@@ -139,7 +158,14 @@ def gate_failure_inputs(contract_path, value, repo, previous_path, previous, req
                            and check["exit_code"] != 0 and record.get("exit_code") == check["exit_code"]
                            and check.get("evidence") == {"path": item["path"], "sha256": item["sha256"]},
                            "Pre-review failure does not match the recorded check result")
-        failure_paths += access.gate_failure_proof(value, repo, item["path"], previous)
+        record = local_read(item["path"])
+        hashes = record.get("artifact_hashes") if isinstance(record, dict) else None
+        access.require(isinstance(hashes, dict), "Gate failure lacks artifact seals")
+        for artifact, digest in hashes.items():
+            access.guard_path(artifact, value)
+            access.require(local_sha(artifact) == digest, "Gate failure artifact changed")
+        failure_paths += access.gate_failure_proof(value, repo, item["path"], previous,
+                                                   historical_seals={**hashes, item["path"]: item["sha256"]})
     return failures, failure_paths, runner_paths, [str(gate_start_path), str(gate_end_path), *retry_paths]
 
 

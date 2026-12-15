@@ -6,6 +6,10 @@ description: Fix a bug or small improvement from a brief, with early environment
 Run new `fix` work through the detached autonomous controller. Use the bug or improvement described by the user. If the request is missing, ask for it and stop. There is no plan path for this workflow.
 
 Honor every explicit constraint and flag. If the controller cannot represent one, retain the input and follow the blocker diagnosis procedure; do not silently drop it or run a weaker scope.
+Autonomous empirical prerequisites must be executed and static prerequisites independently inspected before
+implementation; preserve any unavailable or unverified prerequisite as a blocker.
+A standalone `scenario-observe` result is diagnostic only. The controller seals the complete initial selection
+during preflight, reruns the same probe after gates and requires the independent checker to use its evidence.
 
 Read `.agents/workflows/ship-fix/PROTOCOL.md` and `.agents/workflows/ship-fix/HOST-ADAPTERS.md` for the canonical lifecycle, host mapping, evidence, budgets and recovery. Preserve the user's approved scope, existing work, read exclusions and inherited policy. Do not invent evidence or report completion without the independently checked certificate.
 

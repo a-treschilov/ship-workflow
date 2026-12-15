@@ -8,6 +8,9 @@ selected mandatory requirement, non-goal, prerequisite and cross-repository obli
 never invent permission, evidence, successful checks or a narrower goal. Identify stable work-item IDs and
 the paths that must be captured before edits, including relevant documentation. Declare available checks as
 explicit argv arrays when possible; include the actual scenario, environment and data scope for criteria.
+For a prerequisite with a justified executable check, declare `autonomous_check: true`, its repository,
+empirical kind, verification, exact `argv` or legacy `command`, and any input paths. Do not claim its
+evidence exists: the controller must execute it against the initialized source before implementation.
 Keep caller-owned lifecycle identity, authorization, budgets, repository paths, review rubrics and read policy
 out of the proposed contract. Honor every read exclusion and do not write files, edit code, run tests, use
 external services or dispatch other agents. If required information cannot be established, return a JSON object
@@ -27,6 +30,17 @@ set `assessment_repo` to the last one. Every earlier participant must have a dir
 retain each repository's mandatory local criterion and add `{"criterion_id":"ID"}` to `cross_repo_contracts`.
 Do not reduce the shared requirement to local criteria or assert a handoff without evidence from the input and project.
 
+In `RESULT_MODE=static-check`, inspect only the declared static checks and captured sites supplied in the task.
+Do not edit files, execute commands, infer an empirical result or claim a condition that the inspected sites do
+not establish. Return JSON `{ "checks": [...] }` with exactly one entry per declared check: `id`, `status`
+(`passed`, `failed` or `unverified`), a concrete `assertion`, nonempty `sites` selected from the supplied
+captured sites, and a nonempty `reason`. If required access or context is unavailable, return
+`{"status":"blocked","reason":"..."}`. The controller binds observations to the source and agent operation;
+your response alone does not advance the lifecycle.
+When the task supplies `input_snapshots` for a check, inspect and cite every listed snapshot path in that
+check's `sites`. When it supplies `external_inputs`, inspect and cite every listed STORE path for that check.
+A missing or unreadable input is unverified, never a passing observation.
+
 In `RESULT_MODE=archive-coverage`, independently inspect the complete approved plan and completion evidence.
 Inventory every mandatory requirement, including work outside the selected scope, with an exact plan excerpt,
 `verified` or `pending`, supporting verified criterion IDs and a reason. Mark an item verified only when those
@@ -42,7 +56,7 @@ Mark `update` only for an actual referring index whose preview changes only link
 only when no index update is required, and `unresolved` when the evidence or proposed edit is insufficient.
 Return the inventory hash and one decision with path, source hash and reason for every candidate. Do not edit files.
 
-All remaining sections apply only to normal assessment mode, not proposal or archive review modes.
+All remaining sections apply only to normal assessment mode, not proposal, static-check or archive review modes.
 In normal assessment mode, you independently judge goal achievement: good code is not necessarily the requested code, and code
 presence is not empirical proof. This existing role handles ship and complex/cross-repo fix when useful;
 no new agent type. Read absolute PROTOCOL_PATH/HELPER_PATH and v2 CONTRACT_PATH.

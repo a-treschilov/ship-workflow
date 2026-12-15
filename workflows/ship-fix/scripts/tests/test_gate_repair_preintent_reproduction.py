@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import os
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from autonomous_gate_repair_fixtures import AutonomousGateRepairFixture, gate_repair, gate_repair_script, workflow
@@ -46,6 +48,50 @@ class GateRepairPreintentTests(AutonomousGateRepairFixture, unittest.TestCase):
         (self.run / "operations" / (identifier + "-worker-stderr")).write_text("tampered")
         with self.assertRaises(ValueError):
             workflow.validate_history(self.contract, "api")
+
+    def test_preintent_retry_rechecks_external_gate_input_before_dispatch(self):
+        dependency = self.root / "gate-input.txt"
+        dependency.write_text("initial\n")
+        self.c["required_gates"]["api"][0]["input_paths"] = [str(dependency)]
+        self.c["telemetry_policy"]["local_input_binding_required"] = True
+        identifier, args = self.failed_launch()
+        source_before = self.source.read_text()
+        retry_id = identifier + "-retry-1"
+        with patch.object(gate_repair.phase.agent_operation, "start", return_value=None):
+            deadline = time.monotonic() + 120
+            result = {"status": "running"}
+            while result.get("phase_id") != retry_id and time.monotonic() < deadline:
+                result = gate_repair.advance(*args, verify_models=False)
+                if result.get("phase_id") != retry_id:
+                    time.sleep(.02)
+        self.assertEqual(retry_id, result["phase_id"], result)
+        task_path = self.run / "operations" / (retry_id + "-task.json")
+        task = gate_repair.phase.agent_operation.load_task(task_path.parent, retry_id, check_live_role=False)
+        journal = gate_repair.journal
+        descriptors = journal.acquire_repository_locks(task["locks"])
+        try:
+            with journal.open_directory(task_path.parent) as parent:
+                run_process = journal.run_process
+
+                def mutate_after_intent(*worker_args, **worker_kwargs):
+                    if worker_args[8] == retry_id:
+                        self.assertTrue((task_path.parent / (retry_id + "-intent.json")).exists())
+                        dependency.write_text("changed after retry preparation\n")
+                    return run_process(*worker_args, **worker_kwargs)
+
+                with patch.object(journal, "run_process", side_effect=mutate_after_intent):
+                    retry = journal._execute_locked(parent, retry_id, task["argv"], Path(task["cwd"]),
+                        task["prompt"], task["locks"], descriptors, self.contract, None)
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+        self.assertEqual("finished", retry["status"])
+        self.assertTrue((task_path.parent / (retry_id + "-intent.json")).exists())
+        self.assertIsNone(retry["result"]["exit_code"])
+        self.assertIn("Check input changed during execution", retry["result"]["error"])
+        self.assertEqual("changed after retry preparation\n", dependency.read_text())
+        self.assertEqual(source_before, self.source.read_text())
+        self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
 
     def test_retry_resumes_original_author(self):
         self.failed_launch(resume=True)

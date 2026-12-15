@@ -392,7 +392,7 @@ def worker(config, lock):
                                                     "preflight_recovery_retries_used", "preflight_recovery_retries_limit",
                                                     "controller_recovery_path", "controller_retries_used", "controller_retries_limit", "recovery_error",
                                                     "unregistered_paths", "criterion_ids", "pending_requirements",
-                                                    "handoff_observations", "handoff_path", "handoff_sha256",
+                                                    "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",
                                                     "preparation_path", "preview_path", "destination_path",
                                                     "indexes_path", "index_candidates", "unresolved_indexes",
                                                     "selection_path", "index_update_paths", "archive_status", "archive_path",
