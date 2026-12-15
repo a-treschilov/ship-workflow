@@ -9,6 +9,9 @@ class SliceCheckRetryUnsupportedTests(implementation.AutonomousSliceImplementati
     def test_mixed_failure_does_not_authorize_retry(self):
         extra = dict(self.c["pre_review_checks"]["api"][0])
         extra["id"] = "early.unsupported"
+        extra["kind"] = "static"
+        extra.pop("command", None)
+        extra.pop("argv", None)
         self.c["pre_review_checks"]["api"].append(extra)
         args, _ = self.prepare_run(check_code="raise SystemExit(4)", technical_retries=1)
         self.assertEqual("implemented", self.run_step(implementation.auto, args)["status"])

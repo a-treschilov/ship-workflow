@@ -7,6 +7,7 @@
 - Observe source-bound static preflight, repository and slice pre-review, and required gates through an independent
   read-only inspector, capture their inputs and deliverables, and seal observations alongside executable checks.
 - Bind static dependency rechecks after slice integration to the authorized checkpoint, source and sibling history.
+- Require valid independent static evidence before retrying a failed slice check in a mixed check group.
 - Revalidate failed-check inputs before dispatching a gate repair, then retain and audit the sealed failure
   evidence after the authorized repair changes a checked deliverable.
 - Observe a declared fix scenario against bound source and inputs before preflight, seal the originals in the

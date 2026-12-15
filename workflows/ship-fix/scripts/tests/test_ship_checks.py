@@ -141,7 +141,7 @@ class CheckTests(unittest.TestCase):
             "--out-dir", str(self.run_dir / "invalid-prerequisite"), "--group", "preflight_checks"],
             capture_output=True, text=True)
         self.assertNotEqual(0, result.returncode)
-        self.assertIn("requires an empirical check and autonomy", result.stderr)
+        self.assertIn("Autonomous prerequisite requires autonomy", result.stderr)
         self.assertFalse(marker.exists())
 
     def test_historical_static_argv_still_needs_static_assertion(self):

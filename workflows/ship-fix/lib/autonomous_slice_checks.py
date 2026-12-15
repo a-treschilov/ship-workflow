@@ -177,6 +177,30 @@ def check_attempt(contract, value, repo, slice_id, state_hash):
                            for check_id, item in checks.items())
                 or not any(item["status"] == "failed" for item in checks.values())):
             return attempt
+        if static_ids:
+            task_path = operations / (identifier + "-gate-task.json")
+            runtime.guard(contract, [task_path])
+            task, _ = journal.read(task_path)
+            events = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+            previous = events[-1][2]
+            integration = (integration_checkpoint(contract, value, repo, slice_id,
+                task["integration_path"], task["integration_sha256"]) if task.get("integration_path") else None)
+            static_phase = "auto-static-pre-review-" + state_hash
+            try:
+                _, source = load("autonomous_static_checks").slice_source(
+                    contract, value, repo, slice_id, static_phase, previous, create=False,
+                    expected_source_path=integration["start_manifest"] if integration else None)
+                item = workflow.selected_slice(value, repo, slice_id, value["slice_schedules"][repo]["path"])
+                binding, _ = workflow.deliverable_binding(value, repo, previous.get("deliverable_manifest_path"),
+                                                          slice_item=item)
+                for check_id in static_ids:
+                    path = (contract.parent / "static-checks" / repo / static_phase /
+                            (workflow.state.digest(check_id) + "-evidence.json"))
+                    runtime.guard(contract, [path])
+                    load("static_check_proof").validate({**value, "_contract_path": str(contract)}, repo,
+                                                        str(path), source, check_id, delivery=binding)
+            except (ValueError, OSError, KeyError):
+                return attempt
     raise ValueError("Slice check retry selection failed")
 
 

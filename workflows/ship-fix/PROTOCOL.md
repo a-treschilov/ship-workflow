@@ -297,7 +297,9 @@ force, and files created later do not acquire a fabricated starting baseline. Ex
 For slice pre-review checks, a recorded failed check operation may be rerun against the same audited slice state
 within `autonomy.technical_retries`. Every attempt has separate operation, phase and evidence paths; retry selection
 rechecks preceding failure records and the unchanged source. Unknown, unsupported or still-running outcomes do not
-authorize another attempt. Exhaustion preserves the failure and leaves the slice unadvanced until a supported
+authorize another attempt. When the same group contains static checks, their independent evidence must also
+validate against that slice state and its checkpoint before a failed executable check can be retried. Exhaustion
+preserves the failure and leaves the slice unadvanced until a supported
 repair is recorded; only real passing evidence permits pre-review to pass.
 When retries are exhausted, the controller reports `repairable_failures` only for complete, independently recorded
 failed check commands whose evidence matches the original slice and the current complete check capture scope. The
