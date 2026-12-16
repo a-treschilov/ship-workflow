@@ -8,12 +8,22 @@ one before changing it.
 
 ## Current evidence
 
+- Discovery after the scenario and static-check classification found 1,992 test instances: 249 unit,
+  1,743 integration and none unclassified. This is a discovery snapshot, not an execution result.
+- Five scenario observation decisions moved from `test_scenario_observation.ScenarioObservationTests` to
+  `test_scenario_observation_unit.ScenarioObservationUnitTests` with the same method names and assertions:
+  reproduction, launch failure and signal classification, shell launch failure, after-observation classification,
+  and invalid probe validation. Six real-process observation cases remain in `test_scenario_observation`.
+  Static result decoding is unit; the remaining newly reviewed modules use lifecycle state, filesystem,
+  processes, or orchestration and are integration. The three modules with custom `load_tests` were reviewed
+  using their explicitly returned cases, including inherited fixtures.
+
 - Discovery in the `perf/test-speed` worktree found 1,887 test instances with no discovery errors. At that point
   240 instances were reviewed as unit and 1,647 as integration, including end-to-end scenarios; none were
   unclassified at this snapshot. This is a count of
   discovered instances, not a count of distinct behaviors. The
   counts are a snapshot and must be remeasured after changes.
-  The worktree contains uncommitted changes.
+  That worktree contained uncommitted changes at the time.
 - After accounting for moved test identifiers, all 1,886 original instances remain discoverable, along with
   one new grouping test. Each is selected exactly once across the 128 CI shards. This checks selection, not
   execution or assertion equivalence.
@@ -22,11 +32,11 @@ one before changing it.
 - The last completed comparison before updating `main` ran `make test JOBS=4`: baseline 1,876 tests in
   5,118 seconds, optimized 1,879 tests in 3,975 seconds; both had five skips and no failed groups. This does
   not measure the current worktree or prove a twofold speedup.
-- On the current worktree, `make test JOBS=4` passed 1,887 tests with five skips and no failed groups in
+- In that worktree, `make test JOBS=4` passed 1,887 tests with five skips and no failed groups in
   4,484.47 seconds wall time (4,482.63 seconds reported for test groups). Source and test file digests matched
   the recorded run inputs. The earlier baseline used a different revision, so this is not a controlled
   before/after comparison and does not establish a current speedup.
-- On the current worktree, one local `make test-unit` run selected 234 tests and passed in 4.23 seconds wall
+- In that worktree, one local `make test-unit` run selected 234 tests and passed in 4.23 seconds wall
   time (3.08 seconds reported by the runner), using four jobs, before moving five further decisions to unit.
   This is a partial feedback loop, not a comparison with the full suite or a measurement of the current
   `make test` duration.
