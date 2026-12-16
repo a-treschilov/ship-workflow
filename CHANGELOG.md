@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Classify scenario observation and static-check tests into the reviewed unit and integration selections.
+
 ## v2.1.0 - 2026-12-15
 
 ### Improvements
