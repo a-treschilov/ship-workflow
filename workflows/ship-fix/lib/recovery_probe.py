@@ -133,10 +133,11 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *,
     created = journal.parse_deadline(task["created_at"])
     expires = journal.parse_deadline(deadline)
     if (created is None or expires is None or created > datetime.now(timezone.utc)
-            or not created < expires <= created + timedelta(seconds=10)):
+            or not created < expires):
         raise ValueError("Recovery probe has an invalid observation deadline")
     original_deadline = journal.autonomous_deadline(str(contract))
-    if original_deadline is not None and expires > original_deadline:
+    if (original_deadline is not None and expires > original_deadline
+            or original_deadline is None and expires > created + timedelta(seconds=10)):
         raise ValueError("Recovery probe exceeds the original autonomous deadline")
     value = workflow.contract(str(contract)) if inherited_value is None else inherited_value
     if (workflow.guarded_sha(contract, value) != task["contract_sha256"]
@@ -326,7 +327,9 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     if not workflow.guarded_exists(task_path, value):
         created = datetime.now(timezone.utc)
         original_deadline = journal.autonomous_deadline(str(contract))
-        expires = min(created + timedelta(seconds=10), original_deadline) if original_deadline else created + timedelta(seconds=10)
+        # A scheduler-bound task remains launchable until the original run deadline.
+        # The worker separately caps the actual probe execution at ten seconds.
+        expires = original_deadline if original_deadline else created + timedelta(seconds=10)
         if expires <= created:
             return {"status": "blocked", "reason": "Autonomous deadline reached"}
         candidate_task = {**common, "created_at": created.isoformat(), "deadline": expires.isoformat()}

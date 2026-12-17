@@ -836,6 +836,49 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             time.sleep(.02)
         self.assertEqual("unavailable", result["status"], result)
 
+    def test_unstarted_recovery_probe_survives_controller_restart(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", "raise SystemExit(7)"], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("blocked", failed["status"], failed)
+        state = workflow.history(self.run / "api")[-1][1]
+        started = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.save("run.json", {"started_at": started.isoformat()})
+        _, run_sha = gates.journal.read(self.run / "run.json")
+        _, contract_sha = gates.journal.read(self.contract)
+        original_deadline = started + timedelta(seconds=86400)
+        gates.journal.publish(self.run / "operations/scheduler-start.json", {
+            "schema_version": 1, "run_id": self.c["run_id"], "contract_path": self.contract,
+            "contract_sha256": contract_sha, "run_sha256": run_sha, "started_at": started.isoformat(),
+            "deadline_at": original_deadline.isoformat()})
+        probe = gates.load("recovery_probe")
+
+        class Earlier(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(timezone.utc) - timedelta(seconds=20)
+
+        args = (self.contract, "api", state, failed["phase_id"], "gate.tests", "after", "Service corrected")
+        with patch.object(probe, "gates_module", return_value=gates), \
+             patch.object(probe, "datetime", Earlier), \
+             patch.object(gates.journal, "start_worker", side_effect=RuntimeError("controller stopped")):
+            with self.assertRaisesRegex(RuntimeError, "controller stopped"):
+                probe.observe(*args)
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            result = probe.observe(*args)
+            if result["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.05)
+        self.assertEqual("unavailable", result["status"], result)
+        task = json.loads((self.run / "operations" / (result["operation"] + "-recovery-probe-task.json")).read_text())
+        self.assertEqual(original_deadline.isoformat(), task["deadline"])
+
     def test_concurrent_recovery_probe_calls_share_one_operation(self):
         counter = self.project / "recovery-probe-count"
         code = ("import pathlib,time; p=pathlib.Path(" + repr(str(counter)) + "); "

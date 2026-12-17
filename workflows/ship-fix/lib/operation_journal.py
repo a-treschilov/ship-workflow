@@ -490,6 +490,10 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
                 probe = importlib.util.module_from_spec(probe_spec)
                 probe_spec.loader.exec_module(probe)
                 probe.preflight(policy_contract, identifier, argv, str(cwd), stdin, locks, requested_deadline, execution=True)
+                # Bound probe execution independently of when its immutable task
+                # was prepared, so an unstarted task can survive a controller restart.
+                probe_deadline = datetime.now(timezone.utc) + timedelta(seconds=10)
+                deadline = min(deadline, probe_deadline) if deadline is not None else probe_deadline
             elif identifier.startswith("auto-scenario-"):
                 scenario_spec = importlib.util.spec_from_file_location("ship_worker_scenario", Path(__file__).with_name("autonomous_scenario_operation.py"))
                 scenario = importlib.util.module_from_spec(scenario_spec)

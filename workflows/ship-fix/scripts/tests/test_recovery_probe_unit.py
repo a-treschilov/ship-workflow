@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -42,6 +43,40 @@ class RecoveryProbeTests(unittest.TestCase):
              patch.object(probe.importlib.util, "module_from_spec", return_value=gates):
             with self.assertRaisesRegex(ValueError, "differs from the locked operation"):
                 probe.preflight("/run/contract.json", "recovery-probe-x", ["health"], "/repo", None, [], None)
+
+    def test_unstarted_scheduler_bound_task_remains_launchable_after_ten_seconds(self):
+        now = datetime.now(timezone.utc)
+        deadline = now + timedelta(hours=1)
+        state_hash = "a" * 64
+        phase = "auto-gates-" + state_hash
+        value = {"repos": ["api"], "repo_paths": {"api": "/repo"},
+                 "required_gates": {"api": [{"id": "check", "kind": "empirical",
+                     "recovery_probe": {"argv": ["/bin/check"], "unavailable_exit_code": 7}}]}}
+        files = {}
+        workflow = SimpleNamespace(contract=Mock(return_value=value), guarded_sha=Mock(return_value=state_hash),
+            guarded_exists=Mock(side_effect=lambda path, _: str(path) in files),
+            repo_handoffs=SimpleNamespace(consumer_locks=Mock(return_value=[{"path": "/lock", "mode": "exclusive"}])),
+            check_paths=SimpleNamespace(artifact=Mock(return_value=Path("/run/failure.json"))))
+        journal = SimpleNamespace(autonomous_deadline=Mock(return_value=deadline),
+            publish=Mock(side_effect=lambda path, data, **_: files.update({str(path): data})),
+            read=Mock(side_effect=lambda path: (files[str(path)], "hash")),
+            inspect=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
+            start_worker=Mock(side_effect=[RuntimeError("controller stopped"), None]))
+        gates = SimpleNamespace(workflow=workflow, journal=journal, runtime=SimpleNamespace(guard=Mock()))
+
+        class Earlier(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now - timedelta(seconds=20)
+
+        args = ("/run/contract.json", "api", "/run/api/state.json", phase, "check", "before")
+        with patch.object(probe, "gates_module", return_value=gates):
+            with patch.object(probe, "datetime", Earlier), self.assertRaisesRegex(RuntimeError, "controller stopped"):
+                probe.observe(*args)
+            result = probe.observe(*args)
+        self.assertEqual("running", result["status"])
+        self.assertEqual(deadline.isoformat(), journal.start_worker.call_args.kwargs["deadline"])
+        self.assertEqual(1, journal.publish.call_count)
 
 
 if __name__ == "__main__":
