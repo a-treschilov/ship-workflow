@@ -496,6 +496,13 @@ scenario operation against the same bound states; the initial selection or final
 observation, recovery chain and new operation. The initial scenario must still reproduce the original symptom,
 and the final scenario must still observe the declared success before independent assessment.
 
+After accepted slices are integrated, a failed whole-repository pre-review or gate can be inspected by an
+independent plan-checker against the captured failure logs and source. Its attribution must cite the failed
+check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
+their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
+attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
+available; retain the run and its budgets until that capability is available.
+
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,
 `technical_retries`, optional nonnegative `scope_reconciliation_retries`, `preflight_recovery_retries` and `recovery_retries`,

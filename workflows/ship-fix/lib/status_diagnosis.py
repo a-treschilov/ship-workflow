@@ -42,6 +42,7 @@ def describe(result):
     evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
                      "repairable_failures", "diagnostic", "failure", "digest", "precheck",
                      "scenario_observation", "dependency_observation", "check_id", "blocker",
+                     "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
                      "handoff_observations", "handoff_path", "handoff_sha256",
                      "diagnostic_path", "descriptor_path", "controller_recovery_path",
                      "gate_path", "publication_path")

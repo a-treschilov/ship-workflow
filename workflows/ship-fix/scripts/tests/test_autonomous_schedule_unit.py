@@ -27,6 +27,26 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         self.executable = self.project / "codex"
         self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
+    def test_sliced_failed_checks_request_independent_attribution(self):
+        value = {"slice_schedules": {"api": {"path": "schedule"}},
+                 "telemetry_policy": {"agent_slice_implementation_required": True}}
+        failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase"}
+        checker = type("Checker", (), {"advance": lambda *args, **kwargs: {
+            "status": "attributed", "phase_id": "independent-checker", "attribution_path": "/run/attribution.json"}})()
+        with patch.object(schedule, "load", return_value=checker):
+            for kind in ("pre-review", "gates"):
+                result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
+                                                           str(self.executable), kind, failed)
+                self.assertEqual("blocked", result["status"])
+                self.assertEqual("check-phase", result["failed_phase_id"])
+                self.assertEqual("independent-checker", result["phase_id"])
+                self.assertEqual("/run/attribution.json", result["attribution_path"])
+            self.assertIs(failed, schedule.attribute_sliced_failure(self.project, Path(self.contract), {}, "api", "codex",
+                                                                    str(self.executable), "gates", failed))
+            unavailable = {**failed, "phase_status": "blocked"}
+            self.assertIs(unavailable, schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api",
+                                                                          "codex", str(self.executable), "gates", unavailable))
+
     def test_multi_repo_initialization_precedes_implementation_and_refuses_late_capture(self):
         value = {"repos": ["api", "service"], "initialize_all_repos": True}
         api_state = [(1, self.run / "api/state-1.json", {"status": "initialized"})]

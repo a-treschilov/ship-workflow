@@ -167,6 +167,19 @@ def supported_handoffs(value):
     return workflow.repo_handoffs.supports_autonomous(value)
 
 
+def attribute_sliced_failure(project, contract, value, repo, host, executable, kind, result):
+    """Independently identify scoped owners before any integrated-slice repair."""
+    if (result.get("status") != "blocked" or result.get("phase_status") != "failed"
+            or value.get("from_review") or not value.get("slice_schedules", {}).get(repo)
+            or not value.get("telemetry_policy", {}).get("agent_slice_implementation_required")):
+        return result
+    observed = load("slice_failed_check_attribution").advance(project, contract, repo, host, executable, kind=kind)
+    if observed.get("status") == "attributed":
+        observed = {**observed, "status": "blocked",
+                    "reason": "Scoped slice check repair is not yet available for the attributed failure"}
+    return {**result, "failed_phase_id": result.get("phase_id"), **observed}
+
+
 def _step(project, contract, value, host, executable, deadline):
     for index, repo in enumerate(value["repos"]):
         summary = workflow.digest(str(contract), repo)
@@ -316,6 +329,7 @@ def _step(project, contract, value, host, executable, deadline):
             else:
                 result = (gates.advance(project, contract, repo, kind="pre-review", matrix_refresh=matrix_refresh)
                           if matrix_refresh else gates.advance(project, contract, repo, kind="pre-review"))
+                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "pre-review", result)
         elif current == "pre-review-passed":
             result = review.advance(project, contract, repo, host, executable, verify_models=True)
         elif current == "needs-fix" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
@@ -341,6 +355,7 @@ def _step(project, contract, value, host, executable, deadline):
                 result = gate_repair.advance(project, contract, repo, host, executable)
             else:
                 result = gates.advance(project, contract, repo)
+                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "gates", result)
         elif current == "gates-passed" and value.get("telemetry_policy", {}).get("agent_checker_required"):
             if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
                     and repo in value["acceptance"]["scenario_probes"]):

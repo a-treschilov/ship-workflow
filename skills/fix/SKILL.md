@@ -26,5 +26,6 @@ Do not combine a helper with `cd`, assignments, command substitution, heredoc, p
 
 Use the status response's `diagnosis` to find the last observed stage, operation, available evidence, budget and next action. Inspect the referenced evidence before applying a correction.
 For a declared unavailable check dependency, use the protocol's `recover` command with the reported blocker after making the concrete correction; rejoin its observation and resume only after it is recorded.
+For an integrated-slice check failure, inspect the independent `attribution_path` and its routing before taking any action; preserve the block when the scoped author repair is unavailable.
 
 When `auto` identifies a matching historical run that cannot use the controller, continue that same history using the reference; do not create a replacement. For `--resume-run RUN_DIR`, inspect its contract and history first. A run with a compatible autonomous controller keeps its original contract and budgets and follows step 3. For an existing historical run that cannot use that controller, follow [the historical lifecycle](references/legacy.md) solely to continue its existing history. For an explicitly requested `--from-review` operation requiring historical author-handoff recovery, follow that same reference; do not create an interactive legacy run for an ordinary new request.
