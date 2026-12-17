@@ -79,6 +79,7 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
     diagnostic = result["diagnosis"]
     repo = diagnostic.get("repo")
     identifier = diagnostic.get("operation")
+    operation_unavailable = False
     if contract and identifier and journal is not None and runtime is not None:
         try:
             operations = Path(contract).parent / "operations"
@@ -95,6 +96,9 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                 diagnostic["next_action"] = "observe"
         except (OSError, ValueError, KeyError, TypeError) as error:
             diagnostic["operation_error"] = str(error)
+            operation_unavailable = True
+            if diagnostic["next_action"] != "observe":
+                diagnostic["next_action"] = "inspect-evidence"
     if not contract or not repo:
         return result
     try:
@@ -109,7 +113,8 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                                                           "remaining": limit - len(entries)}
             blocker = diagnostic["evidence"].get("blocker")
             matching = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
-            if blocker and result.get("status") == "blocked":
+            if (blocker and result.get("status") == "blocked" and diagnostic["next_action"] != "observe"
+                    and not operation_unavailable):
                 if matching and matching[3] and matching[3]["status"] == "available":
                     diagnostic["next_action"] = "resume"
                 elif len(entries) < limit or (matching and matching[3] is None):

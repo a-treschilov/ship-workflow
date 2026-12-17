@@ -3,7 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 path = Path(__file__).resolve().parents[2] / "lib" / "status_diagnosis.py"
@@ -65,6 +65,42 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("observe", diagnostic["next_action"])
         self.assertEqual({"status": "uncertain"}, diagnostic["observation"])
         self.assertEqual({"status": "running"}, diagnostic["current_operation"])
+
+    def test_running_or_uncertain_operation_takes_precedence_over_recovery_hint(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 2}}
+        workflow.review_budget_status.return_value = {"status": "unavailable"}
+        spec = Mock()
+        ledger = Mock()
+        result = {"status": "blocked", "repo": "api", "phase_id": "check-1", "blocker": {"reason": "service"}}
+        for observed in ({"status": "running"}, {"status": "uncertain", "process": {"status": "unconfirmed"}}):
+            for entries in ([], [({"blocker": result["blocker"]}, None, None, {"status": "available"})]):
+                journal.inspect.return_value = observed
+                ledger.history.return_value = entries
+                with self.subTest(observed=observed, entries=entries), \
+                     patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                     patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                    diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+                self.assertEqual("observe", diagnostic["next_action"])
+
+    def test_inaccessible_operation_does_not_offer_recovery(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 1}}
+        workflow.review_budget_status.return_value = {"status": "unavailable"}
+        journal.inspect.side_effect = OSError("operation records unavailable")
+        spec, ledger = Mock(), Mock()
+        ledger.history.return_value = []
+        result = {"status": "blocked", "repo": "api", "phase_id": "check-1", "blocker": {"reason": "service"}}
+        with patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+            diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("operation records unavailable", diagnostic["operation_error"])
+        stopped = {**result, "status": "stopped", "contract_path": "/run/contract.json"}
+        with patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+            diagnostic = diagnosis.attach_budget(stopped, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
 
     def test_running_controller_retains_diagnosis_through_stopped_result(self):
         result = {"status": "running", "last_result": {"status": "stopped", "last_result": {

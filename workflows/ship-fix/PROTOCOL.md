@@ -437,7 +437,9 @@ phase result and does not treat a reported blocker as a technical failure.
 `status` and `auto-status` include a versioned `diagnosis` projection of the latest available observation,
 including its stage, repository, slice, phase, reason, evidence references, recorded budget counters, deadline
 and next action. Missing data remains null or absent. A running controller's diagnosis describes its last recorded
-result and recommends observation. The original status fields remain available.
+result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
+if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
+status fields remain available.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
 stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
 reconciled against that controller. A response without a controller remains diagnostic when the process exit code

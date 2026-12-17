@@ -7,7 +7,8 @@
 - Diagnose declared unavailable dependencies in failed repository checks and fix scenarios and support bounded same-run recovery
   after a confirmed correction, retaining the observations and check retry history.
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
-- Preserve the lifecycle stage and available operation observations in controller status.
+- Preserve the lifecycle stage and available operation observations in controller status; require observation or
+  evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
 - Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
 - Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.
 - Classify scenario observation and static-check tests into the reviewed unit and integration selections.
