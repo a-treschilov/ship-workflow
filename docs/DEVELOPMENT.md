@@ -608,6 +608,11 @@ available `launchctl print` output is explicitly not a stable API. Before using 
 race-free way to bind and inspect the unique boundary, prevent restart or reassignment, retain repository locks
 and account for work delegated through services outside that boundary. This cannot prove containment for an
 operation already started outside it; the current code does not implement a coalition provider.
+The [XNU resource-accounting implementation](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/coalition.c)
+tracks started and exited tasks while holding the coalition lock. A research implementation would still need
+to establish a supported ABI and prove that its boundary cannot be repopulated after a terminal observation;
+equal task counts by themselves do not establish either property. In particular, launchd job restart policy
+must be controlled independently of the observed counts.
 
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
