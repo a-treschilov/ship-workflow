@@ -78,6 +78,42 @@ class RecoveryProbeTests(unittest.TestCase):
         self.assertEqual(deadline.isoformat(), journal.start_worker.call_args.kwargs["deadline"])
         self.assertEqual(1, journal.publish.call_count)
 
+    def test_expired_recorded_task_is_not_rewritten_or_launched(self):
+        now = datetime.now(timezone.utc)
+        state_hash = "b" * 64
+        phase = "auto-gates-" + state_hash
+        value = {"repos": ["api"], "repo_paths": {"api": "/repo"},
+                 "required_gates": {"api": [{"id": "check", "kind": "empirical",
+                     "recovery_probe": {"argv": ["/bin/check"], "unavailable_exit_code": 7}}]}}
+        files = {}
+        workflow = SimpleNamespace(contract=Mock(return_value=value), guarded_sha=Mock(return_value=state_hash),
+            guarded_exists=Mock(side_effect=lambda path, _: str(path) in files),
+            repo_handoffs=SimpleNamespace(consumer_locks=Mock(return_value=[{"path": "/lock", "mode": "exclusive"}])),
+            check_paths=SimpleNamespace(artifact=Mock(return_value=Path("/run/failure.json"))))
+        journal = SimpleNamespace(autonomous_deadline=Mock(side_effect=[None, now + timedelta(hours=1)]),
+            publish=Mock(side_effect=lambda path, data, **_: files.update({str(path): data})),
+            read=Mock(side_effect=lambda path: (files[str(path)], "hash")),
+            inspect=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
+            start_worker=Mock(side_effect=RuntimeError("controller stopped")))
+        gates = SimpleNamespace(workflow=workflow, journal=journal, runtime=SimpleNamespace(guard=Mock()))
+
+        class Earlier(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now - timedelta(seconds=20)
+
+        args = ("/run/contract.json", "api", "/run/api/state.json", phase, "check", "before")
+        with patch.object(probe, "gates_module", return_value=gates):
+            with patch.object(probe, "datetime", Earlier), self.assertRaisesRegex(RuntimeError, "controller stopped"):
+                probe.observe(*args)
+            saved = dict(next(iter(files.values())))
+            result = probe.observe(*args)
+        self.assertEqual("blocked", result["status"])
+        self.assertIn("expired before launch", result["reason"])
+        self.assertEqual(saved, next(iter(files.values())))
+        self.assertEqual(1, journal.publish.call_count)
+        self.assertEqual(1, journal.start_worker.call_count)
+
 
 if __name__ == "__main__":
     unittest.main()
