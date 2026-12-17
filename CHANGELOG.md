@@ -4,6 +4,9 @@
 
 ### Improvements
 
+- Preserve the lifecycle stage and available operation observations in controller status.
+- Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
+- Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.
 - Classify scenario observation and static-check tests into the reviewed unit and integration selections.
 
 ## v2.1.0 - 2026-12-15

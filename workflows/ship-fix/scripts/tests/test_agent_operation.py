@@ -20,6 +20,22 @@ spec.loader.exec_module(agent_operation)
 
 
 class AgentOperationTests(unittest.TestCase):
+    def test_missing_executable_only_blocks_a_new_operation(self):
+        task = {"argv": ["/missing-host"], "cwd": "/", "prompt": "review", "locks": [],
+                "contract_path": "/run/contract.json", "phase_start_path": "/run/telemetry/review-1-start.json"}
+        with patch.object(agent_operation, "load_task", return_value=task), \
+             patch.object(agent_operation.operation_journal, "inspect", return_value={"status": "absent"}), \
+             patch.object(agent_operation.operation_journal, "read", return_value=({"repo": "api", "phase": "review"}, "hash")), \
+             patch.object(agent_operation.operation_journal, "start_worker") as start:
+            with self.assertRaisesRegex(FileNotFoundError, "missing or not executable"):
+                agent_operation.start(Path("/run/operations"), "review-1")
+            start.assert_not_called()
+        with patch.object(agent_operation, "load_task", return_value=task), \
+             patch.object(agent_operation.operation_journal, "inspect", return_value={"status": "running"}), \
+             patch.object(agent_operation.operation_journal, "start_worker", return_value=None) as start:
+            self.assertIsNone(agent_operation.start(Path("/run/operations"), "review-1"))
+            start.assert_called_once()
+
     def prepare_fixture(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

@@ -125,6 +125,7 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
              patch.object(schedule.gates, "advance", return_value={"status": "ready"}) as preflight:
             result = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
         self.assertEqual(("ready", "service"), (result["status"], result["repo"]))
+        self.assertEqual(("preflight", "initialized"), (result["stage"], result["lifecycle_status"]))
         self.assertEqual("preflight", preflight.call_args.kwargs["kind"])
 
     def test_scheduler_refuses_stale_verified_repository_before_advancing(self):

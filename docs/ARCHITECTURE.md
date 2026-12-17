@@ -181,6 +181,7 @@ available authorized corrections before resuming the same run. This host-level r
 detached supervisor and cannot operate after the supervising host has stopped. Operation status preserves explicit
 blocker reasons from observed completed reviewer and supported repair responses; the stored status does not
 substitute for the original operation evidence.
+Controller status also retains the scheduler's lifecycle stage and available operation observations.
 
 Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
 metrics use identified Codex wait results and real root requests within the session observation window.

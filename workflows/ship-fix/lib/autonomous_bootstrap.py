@@ -55,6 +55,43 @@ def controller_result(project, workflow, recorded, policies):
     return result
 
 
+def recovered_result(directory, identifier, observation):
+    """Recover a complete bootstrap response after a confirmed process exit."""
+    process = observation.get("process", {})
+    if observation.get("status") != "uncertain" or process.get("status") != "exited":
+        return None
+    with journal.open_regular(directory / (identifier + "-stdout")) as handle:
+        output = handle.read()
+    expected_stdout = process.get("stdout_sha256")
+    expected_stderr = process.get("stderr_sha256")
+    if (not isinstance(expected_stdout, str) or hashlib.sha256(output).hexdigest() != expected_stdout
+            or not isinstance(expected_stderr, str)
+            or journal.file_sha256(directory / (identifier + "-stderr")) != expected_stderr):
+        raise ValueError("Bootstrap output changed after process exit")
+    try:
+        result = json.loads(output)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+        return None
+    return result
+
+
+def later_attempt_exists(directory, number, policies):
+    """Find recorded later work without launching or retiring any operation."""
+    for following in range(number + 1, 5):
+        identifier = "bootstrap-" + str(following)
+        marker, diagnostic, launch, _ = preintent_retry.paths(directory, identifier)
+        for path in (marker, diagnostic, launch, *(directory / (identifier + suffix) for suffix in
+                     (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                      "-stdout", "-stderr"))):
+            state.guard_excluded_paths(path, policies, pinned=bool(policies))
+        if (state.guarded_exists(marker, policies) or state.guarded_exists(diagnostic, policies)
+                or state.guarded_exists(launch, policies) or journal.inspect(directory, identifier)["status"] != "absent"):
+            return True
+    return False
+
+
 def status(project_root, bootstrap_dir, repositories, read_policy):
     """Observe an existing bootstrap without rereading or creating its source input."""
     project, directory = Path(project_root), Path(bootstrap_dir)
@@ -105,6 +142,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
         state.guard_excluded_paths(Path(lock["path"]), policies, pinned=bool(policies))
     deadline = config.get("bootstrap_deadline_at")
     deadline_time = journal.parse_deadline(deadline)
+    earlier_exited = None
     for number in range(1, 5):
         identifier = "bootstrap-" + str(number)
         marker, diagnostic, _, _ = preintent_retry.paths(directory, identifier)
@@ -119,6 +157,10 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
             continue
         observed = journal.inspect(directory, identifier)
         if observed["status"] == "absent":
+            if earlier_exited is not None:
+                return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                        "reason": "An earlier exited bootstrap requires reconciliation before another attempt",
+                        "observation": earlier_exited}
             if deadline_time is not None and datetime.now(timezone.utc) >= deadline_time:
                 return {"status": "blocked", "bootstrap_dir": str(directory),
                         "reason": "Autonomous bootstrap deadline reached"}
@@ -140,7 +182,19 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
         journal.require_same_request(intent, argv, project, payload, locks, None, deadline)
         if observed["status"] == "uncertain":
             if observed.get("process", {}).get("status") == "exited":
-                continue
+                if later_attempt_exists(directory, number, policies):
+                    earlier_exited = observed
+                    continue
+                result = recovered_result(directory, identifier, observed)
+                if result is None:
+                    return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Exited bootstrap has no complete response", "observation": observed}
+                if result.get("contract_path") is None:
+                    return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Bootstrap exit status is unavailable", "observation": observed,
+                            "recovered_response": result}
+                result = controller_result(project, config["workflow"], result, policies)
+                return {**result, "bootstrap_dir": str(directory)}
             return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
                     "observation": observed}
         if observed["result"].get("exit_code") != 0:
@@ -320,6 +374,7 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
     locks = journal.repository_locks.paths([str(project)], write=False)
     for lock in locks:
         state.guard_excluded_paths(Path(lock["path"]), policies, pinned=bool(policies))
+    earlier_exited = None
     for attempt in range(1, 5):
         identifier = "bootstrap-" + str(attempt)
         marker, diagnostic, _, _ = preintent_retry.paths(directory, identifier)
@@ -342,6 +397,10 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
         elif observed["status"] in {"uncertain", "finished"}:
             journal.require_same_request(observed["intent"], argv, project, payload, locks, None, deadline)
         if observed["status"] == "absent":
+            if earlier_exited is not None:
+                return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                        "reason": "An earlier exited bootstrap requires reconciliation before another attempt",
+                        "observation": earlier_exited}
             if deadline is not None and datetime.now(timezone.utc) >= end_time:
                 return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Autonomous bootstrap deadline reached"}
             if state.guarded_exists(diagnostic, policies):
@@ -370,7 +429,19 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
             return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
         if observed["status"] == "uncertain":
             if observed.get("process", {}).get("status") == "exited":
-                continue
+                if later_attempt_exists(directory, attempt, policies):
+                    earlier_exited = observed
+                    continue
+                result = recovered_result(directory, identifier, observed)
+                if result is None:
+                    return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Exited bootstrap has no complete response", "observation": observed}
+                if result.get("contract_path") is None:
+                    return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Bootstrap exit status is unavailable", "observation": observed,
+                            "recovered_response": result}
+                result = controller_result(project, workflow, result, policies)
+                return {**result, "bootstrap_dir": str(directory)}
             return {"status": "uncertain", "bootstrap_dir": str(directory), "observation": observed}
         if observed["result"].get("exit_code") != 0:
             continue

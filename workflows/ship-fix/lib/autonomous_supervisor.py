@@ -165,8 +165,6 @@ def start(project_root, contract_path, host, executable):
     recovery = Path(__file__).resolve().with_name("supervisor_guard_recovery.py")
     anchor = Path(__file__).resolve().with_name("supervisor_anchor.py")
     runtime.guard(contract, [project, Path(executable), Path(__file__).resolve(), Path(sys.executable), guard, emergency, recovery, anchor])
-    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
-        raise ValueError("Selected host executable is missing or not executable")
     if not guard.is_file() or not emergency.is_file() or not recovery.is_file() or not anchor.is_file():
         raise ValueError("Supervisor deadline guard is missing")
     value = workflow.contract(str(contract))
@@ -223,6 +221,8 @@ def start(project_root, contract_path, host, executable):
                 if datetime.now(timezone.utc) >= deadline:
                     raise ValueError("Autonomous deadline reached")
                 if not journal.exists_at(parent, "supervisor-config.json"):
+                    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+                        raise ValueError("Selected host executable is missing or not executable")
                     schedule.review.ensure_models(project, contract, host)
                 config = {"schema_version": 1, "project_root": str(project), "contract_path": str(contract),
                           "contract_sha256": workflow.guarded_sha(contract, value), "host": host,
@@ -367,26 +367,44 @@ def worker(config, lock):
                 fcntl.flock(control, fcntl.LOCK_EX)
                 verify_control_lock(parent, control)
                 if journal.exists_at(parent, "supervisor-stop.json"):
-                    atomic_status(parent, directory, contract, {"status": "stopped", "reason": "Stop requested",
-                                                               "at": datetime.now(timezone.utc).isoformat()})
+                    stopped = {"status": "stopped", "reason": "Stop requested",
+                               "at": datetime.now(timezone.utc).isoformat()}
+                    if journal.exists_at(parent, "supervisor-status.json"):
+                        try:
+                            previous, _ = journal.read_at(parent, "supervisor-status.json")
+                        except json.JSONDecodeError:
+                            previous = None
+                        if isinstance(previous, dict):
+                            if previous.get("status") == "stopped" and isinstance(previous.get("last_result"), dict):
+                                previous = previous["last_result"]
+                            if isinstance(previous, dict):
+                                stopped["last_result"] = previous
+                    atomic_status(parent, directory, contract, stopped)
                     return
                 try:
                     result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"])
                 except Exception as error:
                     traceback.print_exc()
-                    try:
-                        recovery = load("controller_recovery")
-                        result = recovery.record(contract, config["contract_sha256"], error,
-                                                 workflow=workflow, journal=journal, runtime=runtime)
-                    except Exception as recovery_error:
-                        traceback.print_exc()
-                        result = {"status": "blocked", "reason": str(error),
-                                  "recovery_error": str(recovery_error)}
+                    if (isinstance(error, FileNotFoundError) and error.filename == config["executable"]
+                            and error.strerror == "Selected host executable is missing or not executable"):
+                        result = {"status": "blocked", "stage": "agent-dispatch", "reason": error.strerror}
+                        for attribute in ("phase_id", "repo", "phase"):
+                            if getattr(error, attribute, None) is not None:
+                                result["stage" if attribute == "phase" else attribute] = getattr(error, attribute)
+                    else:
+                        try:
+                            recovery = load("controller_recovery")
+                            result = recovery.record(contract, config["contract_sha256"], error,
+                                                     workflow=workflow, journal=journal, runtime=runtime)
+                        except Exception as recovery_error:
+                            traceback.print_exc()
+                            result = {"status": "blocked", "reason": str(error),
+                                      "recovery_error": str(recovery_error)}
             finally:
                 os.close(control)
-            record = {key: result[key] for key in ("status", "repo", "slice_id", "stage", "phase_id", "phase_status", "reason", "gate_path",
+            record = {key: result[key] for key in ("status", "repo", "slice_id", "stage", "lifecycle_status", "phase_id", "phase_status", "reason", "gate_path",
                                                     "deadline_at", "state_path", "review_path", "assessment_path", "matrix_path", "capsule_path", "applied_path", "certificate_path",
-                                                    "evidence_paths", "checks", "gate_results", "repairable_failures", "precheck", "digest", "diagnostic_path", "descriptor_path", "failure",
+                                                    "evidence_paths", "checks", "gate_results", "repairable_failures", "precheck", "digest", "diagnostic_path", "diagnostic", "descriptor_path", "failure", "observation",
                                                     "technical_retries_used", "technical_retries_limit",
                                                     "scope_reconciliation_retries_used", "scope_reconciliation_retries_limit",
                                                     "preflight_recovery_retries_used", "preflight_recovery_retries_limit",

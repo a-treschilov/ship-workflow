@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -281,6 +282,15 @@ def load_task(directory, identifier, *, check_live_role=True):
 def start(directory, identifier):
     """Launch a prepared role task in a detached worker."""
     task = load_task(directory, identifier)
+    executable = task["argv"][0]
+    if (not Path(executable).is_file() or not os.access(executable, os.X_OK)):
+        observed = operation_journal.inspect(directory, identifier)
+        if observed.get("status") == "absent":
+            error = FileNotFoundError(2, "Selected host executable is missing or not executable", executable)
+            error.phase_id = identifier
+            phase, _ = operation_journal.read(Path(task["phase_start_path"]))
+            error.repo, error.phase = phase.get("repo"), phase.get("phase")
+            raise error
     return operation_journal.start_worker(directory, identifier, task["argv"], task["cwd"], task["prompt"],
                                           task["locks"], policy_contract=task["contract_path"])
 

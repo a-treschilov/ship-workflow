@@ -208,6 +208,8 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
 on resume. These commands operate on an existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
+`status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
+budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
 `ship_run.py launch` accepts the same proposal inputs as `prepare` plus `--host` and `--executable`, then starts
 or rejoins the detached controller. See [Development](docs/DEVELOPMENT.md) for the proposal inputs.
 It also permits the executor to select a validated slice schedule using that prior authorization.

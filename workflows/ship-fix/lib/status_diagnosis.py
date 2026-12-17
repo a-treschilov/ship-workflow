@@ -1,0 +1,121 @@
+"""Present the last observed controller result without changing run state."""
+
+from pathlib import Path
+
+
+def describe(result):
+    """Return a stable diagnostic projection of the recorded observation."""
+    detail = result
+    while isinstance(detail.get("last_result"), dict):
+        detail = detail["last_result"]
+    budgets = {}
+    for name in ("technical_retries", "scope_reconciliation_retries",
+                 "preflight_recovery_retries", "controller_retries"):
+        used, limit = detail.get(name + "_used"), detail.get(name + "_limit")
+        if type(used) is int and type(limit) is int and 0 <= used <= limit:
+            budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
+    precheck = detail.get("precheck")
+    if isinstance(precheck, dict):
+        used, limit = precheck.get("used_passes"), precheck.get("limit")
+        remaining = precheck.get("remaining_passes")
+        if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+            budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+        gate = precheck.get("gate_fix_budget")
+        if isinstance(gate, dict):
+            used = gate.get("cumulative_used_attempts")
+            limit = gate.get("limit")
+            remaining = gate.get("remaining_attempts")
+            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+                budgets["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+    status = result.get("status")
+    if status in {"running", "stopping", "uncertain"}:
+        action = "observe"
+    elif status in {"stopped", "interrupted"}:
+        action = "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "resume"
+    elif status == "not-started":
+        action = "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "start"
+    elif status == "completed":
+        action = "none"
+    else:
+        action = "inspect-evidence"
+    evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
+                     "repairable_failures", "diagnostic", "failure", "digest", "precheck",
+                     "scenario_observation", "handoff_observations", "handoff_path", "handoff_sha256",
+                     "diagnostic_path", "descriptor_path", "controller_recovery_path",
+                     "gate_path", "publication_path")
+    observation = detail.get("observation")
+    operation_status = observation.get("status") if isinstance(observation, dict) else detail.get("phase_status")
+    stage = detail.get("stage")
+    if stage is None and result.get("bootstrap_dir") and not result.get("contract_path"):
+        stage = "bootstrap"
+    reason = result.get("reason") or detail.get("reason")
+    if not reason and detail.get("phase_status") in {"failed", "blocked", "interrupted"}:
+        reason = "Phase " + detail["phase_status"]
+    return {"schema_version": 1, "stage": stage, "repo": detail.get("repo"),
+            "slice_id": detail.get("slice_id"), "lifecycle_status": detail.get("lifecycle_status"),
+            "operation": detail.get("phase_id"),
+            "operation_status": operation_status, "reason": reason,
+            "operation_reason": detail.get("reason"),
+            "evidence": {key: detail[key] for key in evidence_keys if key in detail},
+            "observation": observation, "budgets": budgets,
+            "deadline_at": result.get("deadline_at") or detail.get("deadline_at"), "next_action": action}
+
+
+def attach(result):
+    return {**result, "diagnosis": describe(result)}
+
+
+def attach_budget(result, contract, workflow, journal=None, runtime=None):
+    """Add audited repair budgets when the current repository can be inspected."""
+    result = attach(result)
+    diagnostic = result["diagnosis"]
+    repo = diagnostic.get("repo")
+    identifier = diagnostic.get("operation")
+    if contract and identifier and journal is not None and runtime is not None:
+        try:
+            operations = Path(contract).parent / "operations"
+            journal.validate_identifier(identifier)
+            names = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                     "-stdout", "-stderr")
+            runtime.guard(contract, [operations, *(operations / (identifier + suffix) for suffix in names)])
+            observation = journal.inspect(operations, identifier)
+            diagnostic["operation_status"] = observation.get("status")
+            diagnostic["current_operation"] = observation
+            if (observation.get("status") == "running"
+                    or (observation.get("status") == "uncertain"
+                        and observation.get("process", {}).get("status") != "exited")):
+                diagnostic["next_action"] = "observe"
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            diagnostic["operation_error"] = str(error)
+    if not contract or not repo:
+        return result
+    try:
+        budget = workflow.review_budget_status(str(contract), repo)
+        if budget.get("status") != "valid":
+            return result
+        used, limit, remaining = (budget.get("used_passes"), budget.get("limit"),
+                                  budget.get("remaining_passes"))
+        if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+            diagnostic["budgets"]["review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
+                                                     "reserved": budget.get("reserved_passes", 0),
+                                                     "historical_used": budget.get("historical_used_passes", 0)}
+        gate = budget.get("gate_fix_budget")
+        if isinstance(gate, dict):
+            used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),
+                                      gate.get("remaining_attempts"))
+            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+                diagnostic["budgets"]["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+        diagnostic["budget_state_path"] = budget.get("state_path")
+        diagnostic["budget_source_matches_state"] = budget.get("source_matches_state")
+        slice_id = diagnostic.get("slice_id")
+        if slice_id:
+            slice_budget = workflow.review_budget_status(str(contract), repo, slice_id=slice_id)
+            used, limit, remaining = (slice_budget.get("used_passes"), slice_budget.get("limit"),
+                                      slice_budget.get("remaining_passes"))
+            if (slice_budget.get("status") == "valid"
+                    and all(type(item) is int and item >= 0 for item in (used, limit, remaining))):
+                diagnostic["budgets"]["slice_review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
+                                                               "historical_used": slice_budget.get("historical_used_passes", 0)}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        diagnostic["budget_error"] = str(error)
+    return result

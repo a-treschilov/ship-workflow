@@ -30,6 +30,16 @@ runtime = load("runtime_access")
 def atomic_status(directory, directory_path, contract, record):
     name = ".supervisor-guard-" + secrets.token_hex(16) + ".tmp"
     runtime.guard(contract, [directory_path / name, directory_path / "supervisor-status.json"])
+    if record.get("status") in {"stopped", "blocked"} and journal.exists_at(directory, "supervisor-status.json"):
+        try:
+            previous, _ = journal.read_at(directory, "supervisor-status.json")
+        except json.JSONDecodeError:
+            previous = None
+        if isinstance(previous, dict):
+            if previous.get("status") in {"stopped", "blocked"} and isinstance(previous.get("last_result"), dict):
+                previous = previous["last_result"]
+            if isinstance(previous, dict):
+                record = {**record, "last_result": previous}
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

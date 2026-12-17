@@ -288,6 +288,8 @@ def _step(project, contract, value, host, executable, deadline):
                           "slice_id": selected["slice_id"], "reason": "Autonomous handling for this slice stage is not implemented"}
             if selected.get("slice_id") is not None:
                 result = {**result, "slice_id": selected["slice_id"]}
+            if selected.get("action"):
+                result = {"stage": "slice-" + selected["action"], **result}
         elif current == "ready" and not value.get("from_review") and not value.get("slice_schedules", {}).get(repo):
             if not value.get("telemetry_policy", {}).get("agent_implementation_required"):
                 return {"status": "blocked", "repo": repo, "stage": current,
@@ -356,7 +358,16 @@ def _step(project, contract, value, host, executable, deadline):
         else:
             return {"status": "blocked", "repo": repo, "stage": current,
                     "reason": "Autonomous handling for this lifecycle stage is not implemented"}
-        return {**result, "repo": repo, "deadline_at": deadline.isoformat()}
+        stages = {"uninitialized": "setup", "initialized": "preflight", "ready": "implementation",
+                  "implemented": "pre-review", "edited-unverified": "pre-review",
+                  "pre-review-passed": "review", "needs-fix": "review-fix",
+                  "reviewed": "gates", "reviewed-with-findings": "gates", "gates-passed": "assessment"}
+        policy = value.get("autonomy", {})
+        for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries"):
+            if name + "_used" in result and name + "_limit" not in result and name in policy:
+                result[name + "_limit"] = policy[name]
+        return {"stage": stages.get(current, current), "lifecycle_status": current, **result,
+                "repo": repo, "deadline_at": deadline.isoformat()}
     completion = contract.parent / "completion.json"
     runtime.guard(contract, [completion])
     review.helper(project, "complete", "--contract", contract, "--out", completion)

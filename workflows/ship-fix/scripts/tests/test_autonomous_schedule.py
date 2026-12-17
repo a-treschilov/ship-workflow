@@ -590,6 +590,8 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                 self.assertEqual(0, observed.returncode, observed.stderr)
                 status = json.loads(observed.stdout)
                 self.assertEqual(("blocked", expected), (status["status"], status.get("scenario_observation")))
+                self.assertEqual("scenario-before", status["diagnosis"]["stage"])
+                self.assertEqual("inspect-evidence", status["diagnosis"]["next_action"])
             return
         self.assertEqual("completed", outcome["status"], outcome)
         self.assertEqual("after\n", self.source.read_text())
@@ -939,7 +941,14 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                        "--read-policy", args[args.index("--read-policy") + 1]]
         status_result = subprocess.run(status_args, cwd=self.project, capture_output=True, text=True, timeout=30)
         self.assertEqual(0, status_result.returncode, status_result.stderr)
-        self.assertEqual(str(run / "contract.json"), json.loads(status_result.stdout).get("contract_path"))
+        status_value = json.loads(status_result.stdout)
+        self.assertEqual(str(run / "contract.json"), status_value.get("contract_path"))
+        self.assertEqual(1, status_value["diagnosis"]["schema_version"])
+        bootstrap_result = Path(starts[0]["bootstrap_dir"]) / "bootstrap-1-result.json"
+        bootstrap_result.unlink()
+        recovered = subprocess.run(status_args, cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, recovered.returncode, recovered.stderr)
+        self.assertEqual(str(run / "contract.json"), json.loads(recovered.stdout).get("contract_path"))
         self.assertEqual("xxx", counter.read_text())
         self.assertEqual("static", contract["preflight_checks"]["api"][0]["kind"])
         validations = list((self.project / "plans/.proposal-operations").glob("*/contract-validation.json"))
@@ -1827,7 +1836,12 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                 break
             time.sleep(.05)
         self.assertEqual("stopped", observed["status"])
+        self.assertEqual("review", observed["last_result"]["stage"])
+        self.assertTrue(observed["last_result"]["phase_id"].startswith("auto-review-"))
         self.assertEqual("pre-review-passed", workflow.history(self.run / "api")[-1][2]["status"])
+        backup = self.executable.with_name("saved-host")
+        self.executable.rename(backup)
+        self.addCleanup(lambda: backup.rename(self.executable) if backup.exists() else None)
         release.touch()
         self.assertEqual("running", supervisor.start(*args)["status"])
         deadline = time.monotonic() + 180

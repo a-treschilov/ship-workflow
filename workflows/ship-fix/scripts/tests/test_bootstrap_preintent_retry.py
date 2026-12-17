@@ -140,10 +140,86 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("blocked", result["status"], result)
         self.assertFalse(args[2].exists())
 
+    def test_completed_bootstrap_response_is_recovered_after_worker_result_loss(self):
+        args = self.args()
+        self.response.write_text("not a valid proposal")
+        first = bootstrap.advance(*args)
+        directory = Path(first["bootstrap_dir"])
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            observed = bootstrap.journal.inspect(directory, "bootstrap-1")
+            if observed.get("status") == "finished":
+                break
+            time.sleep(.05)
+        self.assertEqual("finished", observed["status"], observed)
+        self.assertEqual(0, observed["result"]["exit_code"])
+        (directory / "bootstrap-1-result.json").unlink()
+        with patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            status = bootstrap.status(self.project, directory, args[6], args[7])
+            resumed = bootstrap.advance(*args)
+        self.assertEqual("blocked", status["status"])
+        self.assertEqual("Bootstrap exit status is unavailable", status["reason"])
+        self.assertIsInstance(status["recovered_response"], dict)
+        self.assertEqual(status, resumed)
+        self.assertEqual("exited", bootstrap.journal.inspect(directory, "bootstrap-1")["process"]["status"])
+        self.assertFalse((directory / "bootstrap-2-intent.json").exists())
+        stdout = directory / "bootstrap-1-stdout"
+        stdout.write_text('{"status":')
+        end_path = directory / "bootstrap-1-process-end.json"
+        end = json.loads(end_path.read_text())
+        end["stdout_sha256"] = hashlib.sha256(stdout.read_bytes()).hexdigest()
+        end_path.write_text(json.dumps(end))
+        with patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            incomplete = bootstrap.advance(*args)
+        self.assertEqual("blocked", incomplete["status"])
+        self.assertEqual("Exited bootstrap has no complete response", incomplete["reason"])
+        (directory / "bootstrap-1-stdout").write_text("tampered")
+        with self.assertRaisesRegex(ValueError, "output changed"):
+            bootstrap.status(self.project, directory, args[6], args[7])
+
+    def test_existing_later_attempt_is_observed_after_an_incomplete_exited_attempt(self):
+        args = self.args()
+        self.response.write_text("not a valid proposal")
+        first = bootstrap.advance(*args)
+        directory = Path(first["bootstrap_dir"])
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            observed = bootstrap.journal.inspect(directory, "bootstrap-1")
+            if observed.get("status") == "finished":
+                break
+            time.sleep(.05)
+        self.assertEqual("finished", observed["status"], observed)
+        config = json.loads((directory / "bootstrap-config.json").read_text())
+        intent = observed["intent"]
+        later = bootstrap.journal.execute(directory, "bootstrap-2", intent["argv"], self.project,
+                    json.dumps(config, sort_keys=True, ensure_ascii=True), intent["locks"], deadline=intent.get("deadline"))
+        self.assertEqual("finished", later["status"], later)
+        self.assertEqual(0, later["result"]["exit_code"])
+        (directory / "bootstrap-1-result.json").unlink()
+        stdout = directory / "bootstrap-1-stdout"
+        stdout.write_text('{"status":')
+        end_path = directory / "bootstrap-1-process-end.json"
+        end = json.loads(end_path.read_text())
+        end["stdout_sha256"] = hashlib.sha256(stdout.read_bytes()).hexdigest()
+        end_path.write_text(json.dumps(end))
+        with (directory / "bootstrap-2.lock").open("r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual("running", bootstrap.status(self.project, directory, args[6], args[7])["status"])
+            self.assertEqual("running", bootstrap.advance(*args)["status"])
+        with patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            status = bootstrap.status(self.project, directory, args[6], args[7])
+            resumed = bootstrap.advance(*args)
+        self.assertEqual(status, resumed)
+        self.assertEqual("blocked", status["status"])
+        self.assertNotEqual("Exited bootstrap has no complete response", status.get("reason"))
+        self.assertFalse((directory / "bootstrap-3-intent.json").exists())
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite([BootstrapPreintentRetryTests("test_preintent_failure_retires_once_and_retries_without_resetting_identity"),
                                BootstrapPreintentRetryTests("test_preintent_failures_consume_bounded_attempts"),
                                BootstrapPreintentRetryTests("test_missing_launch_evidence_is_not_assumed_safe_to_retry"),
                                BootstrapPreintentRetryTests("test_rejoining_running_worker_uses_its_recorded_interpreter"),
-                               BootstrapPreintentRetryTests("test_second_attempt_runs_real_bootstrap_worker")])
+                               BootstrapPreintentRetryTests("test_second_attempt_runs_real_bootstrap_worker"),
+                               BootstrapPreintentRetryTests("test_completed_bootstrap_response_is_recovered_after_worker_result_loss"),
+                               BootstrapPreintentRetryTests("test_existing_later_attempt_is_observed_after_an_incomplete_exited_attempt")])

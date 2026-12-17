@@ -466,6 +466,8 @@ condition changed and the worker status permits it. This procedure does not run 
 `agent_operation.reported_blocker_reason` extracts a reason only from a completed, observed incomplete response;
 review and supported repair steps carry it into status without changing their retry or evidence decisions. Exercise
 malformed and interrupted observations as well as real blocked reviewer and author operations when changing it.
+`status_diagnosis.py` projects the recorded status and counters for the CLI without modifying run state. The
+bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
 Detached process groups and partial edits
 still require separate recovery. Verified fixes and eligible whole-plan ship runs can publish and reconcile their
 completion evidence; other lifecycle stages remain to be implemented.

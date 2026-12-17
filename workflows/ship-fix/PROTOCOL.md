@@ -434,6 +434,17 @@ the run policy and the observed state before acting.
 Repository and slice reviewers and supported repair authors expose an explicit blocker reason from their observed
 completed response in status; a missing or malformed reason falls back to the phase evidence. This changes no
 phase result and does not treat a reported blocker as a technical failure.
+`status` and `auto-status` include a versioned `diagnosis` projection of the latest available observation,
+including its stage, repository, slice, phase, reason, evidence references, recorded budget counters, deadline
+and next action. Missing data remains null or absent. A running controller's diagnosis describes its last recorded
+result and recommends observation. The original status fields remain available.
+If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
+stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
+reconciled against that controller. A response without a controller remains diagnostic when the process exit code
+is unavailable. An incomplete response remains blocked for diagnosis and cannot authorize another bootstrap operation.
+An existing controller may resume while its saved host executable is unavailable so that it can reconcile an
+already-dispatched operation. A new agent dispatch checks that executable before publishing its phase; if it is
+unavailable, the controller reports a blocker without consuming an exception retry.
 
 Make a concrete correction within the user's request and existing permissions when one is available: for example,
 repair a local environment or configuration problem, or use the recorded author's supported lifecycle repair path

@@ -146,8 +146,11 @@ def resume(supervisor, contract):
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.command == "auto-status":
-        return bootstrap_module().status(Path.cwd().resolve(), args.bootstrap_dir,
-                                         json.loads(args.repositories), json.loads(args.read_policy))
+        result = bootstrap_module().status(Path.cwd().resolve(), args.bootstrap_dir,
+                                           json.loads(args.repositories), json.loads(args.read_policy))
+        supervisor = supervisor_module()
+        return supervisor.load("status_diagnosis").attach_budget(result, result.get("contract_path"), supervisor.workflow,
+                                                                  supervisor.journal, supervisor.runtime)
     if args.command in {"proposal-context", "propose"}:
         module = context_module()
         context = module.build(Path.cwd().resolve(), args.workflow, args.request,
@@ -266,8 +269,9 @@ def main(argv=None):
         if current.get("status") == "completed":
             value = supervisor.workflow.contract(str(contract))
             checked = supervisor.schedule.completion_status(contract, value)
-            return {**({"at": current["at"]} if "at" in current else {}), **checked}
-        return current
+            current = {**({"at": current["at"]} if "at" in current else {}), **checked}
+        return supervisor.load("status_diagnosis").attach_budget(current, contract, supervisor.workflow,
+                                                                  supervisor.journal, supervisor.runtime)
     if args.command == "stop":
         return supervisor.stop(contract)
     if args.command == "start":
