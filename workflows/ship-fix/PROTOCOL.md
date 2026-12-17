@@ -498,10 +498,12 @@ original reason. Each distinct completed unsuccessful correction consumes a run-
 later correction needs a new reason. A confirmed available observation authorizes one new attempt of the exact
 failed check phase, not a passing result. Resume the controller and require the actual checks, review and
 assessment to pass. The original state, failed operation, observations, request and result are sealed in the
-successful transition. A scheduler-bound probe task remains eligible to start until the original autonomous
+successful transition. A newly created scheduler-bound probe task remains eligible to start until the original autonomous
 deadline; once dispatched, its execution is limited to ten seconds or the remaining run time, whichever is less.
 Normal guarded-process termination and its grace period apply at that execution deadline. An unstarted task is
 reused after a controller restart; a worker request or uncertain operation is observed rather than relaunched.
+A task already recorded with an earlier, shorter launch deadline retains that deadline and remains blocked if it
+expired before launch. Its immutable task cannot be extended by starting another operation.
 An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
 does not authorize a retry. Contracts without this allowance preserve their existing behavior.
 An exhausted initial-author or repository-reviewer launch confirmed retired before intent can use the same command

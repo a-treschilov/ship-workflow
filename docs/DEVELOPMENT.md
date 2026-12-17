@@ -471,9 +471,10 @@ auditing fails it reports the error and requires evidence inspection, retaining 
 the budget error alone does not change a completed run's action. Guard recovery adapters against read exclusions
 before importing them. The
 bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
-Scheduler-bound recovery probe tasks keep the original run deadline across a controller restart; the operation
+New scheduler-bound recovery probe tasks keep the original run deadline across a controller restart; the operation
 guardian applies the separate ten-second execution limit after locked preflight. An existing worker request or
-uncertain operation must never be treated as an unstarted task.
+uncertain operation must never be treated as an unstarted task. Previously recorded tasks with a shorter deadline
+retain it and remain blocked if it expired before launch.
 Detached process groups and partial edits
 still require separate recovery. Verified fixes and eligible whole-plan ship runs can publish and reconcile their
 completion evidence; other lifecycle stages remain to be implemented.
