@@ -519,7 +519,11 @@ participant lock. Scenario retry selection and historical selection audit retain
 original multi-repository state binding.
 `author_host_diagnostic.py` reports a live executable observation bound to an exhausted, retired initial-author
 launch. It is not an immutable recovery record; its diagnostic does not establish causation or grant another
-attempt. Exercise changed source, excluded paths, a busy worker or lock, and tampered observations.
+attempt. `author_recovery_probe.py` separately journals the unavailable and corrected executable condition, and
+`author_recovery_proof.py` validates the shared recovery ledger and seals it into a later implementation. Retry
+accounting includes prior technical and scope categories; audit uses the caller's inherited read policy and the
+recorded interpreter. Exercise changed source, excluded paths, a busy worker or lock, mixed retry categories,
+concurrent recovery, exhausted allowance and tampered observations.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet

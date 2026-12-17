@@ -53,10 +53,21 @@ def scenario_adapter():
     return module
 
 
-def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline):
+def author_adapter():
+    spec = importlib.util.spec_from_file_location("ship_recovery_author_adapter", Path(__file__).with_name("author_recovery_probe.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *, context=None):
     """Recheck a declared probe and its failed check while repository locks are held."""
-    gates = gates_module()
-    workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
+    if context is None:
+        gates = gates_module()
+        workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
+        inherited_value = None
+    else:
+        workflow, journal, runtime, inherited_value = context
     contract = Path(contract_path)
     task_path = contract.parent / "operations" / (operation_id + "-recovery-probe-task.json")
     runtime.guard(contract, [task_path, Path(cwd), *(Path(item["path"]) for item in locks)])
@@ -77,7 +88,7 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline):
     original_deadline = journal.autonomous_deadline(str(contract))
     if original_deadline is not None and expires > original_deadline:
         raise ValueError("Recovery probe exceeds the original autonomous deadline")
-    value = workflow.contract(str(contract))
+    value = workflow.contract(str(contract)) if inherited_value is None else inherited_value
     if (workflow.guarded_sha(contract, value) != task["contract_sha256"]
             or (value.get("autonomy") or {}).get("recovery_retries", 0) <= 0 or task["repo"] not in value["repos"]):
         raise ValueError("Recovery probe has no current authorized contract")
@@ -93,6 +104,8 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline):
         raise ValueError("Recovery probe has an invalid failed operation")
     if operation_id != identifier(state_hash, phase_id, task["check_id"], task["boundary"], task["reason"]):
         raise ValueError("Recovery probe does not bind its failed operation")
+    if phase_id.startswith("auto-implement-"):
+        return author_adapter().preflight(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
     if phase_id.startswith("auto-scenario-"):
         declared, _, _, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
                             task["check_id"], workflow=workflow, journal=journal, runtime=runtime)
@@ -216,7 +229,19 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     match = re.fullmatch(r"auto-(pre-review|gates)-" + state_hash + r"(?:-retry-[1-9][0-9]*)?", phase_id)
     if repo not in value["repos"]:
         raise ValueError("Recovery observation does not name a failed check")
-    if phase_id.startswith("auto-scenario-"):
+    if phase_id.startswith("auto-implement-"):
+        operations = contract.parent / "operations"
+        candidate = operations / (operation_id + "-recovery-probe-task.json")
+        if boundary == "after" and not workflow.guarded_exists(candidate, value):
+            before_id = identifier(state_hash, phase_id, check_id, "before", "")
+            candidate = operations / (before_id + "-recovery-probe-task.json")
+        runtime.guard(contract, [candidate])
+        prior = workflow.guarded_load(candidate, value) if workflow.guarded_exists(candidate, value) else None
+        declared, locks, failure, _ = author_adapter().declaration(contract, value, repo, state_path, phase_id,
+                                        check_id, workflow=workflow, journal=journal, runtime=runtime, live=False,
+                                        probe_argv=prior.get("argv") if isinstance(prior, dict) else None)
+        declared = validate(declared)
+    elif phase_id.startswith("auto-scenario-"):
         declared, locks, failure, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
                                         check_id, workflow=workflow, journal=journal, runtime=runtime)
         declared = validate(declared)
@@ -257,6 +282,19 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     task, _ = journal.read(task_path)
     if not isinstance(task, dict) or {key: task.get(key) for key in common} != common:
         raise ValueError("Recorded recovery observation differs from its request")
+    if boundary == "after" and workflow.guarded_exists(observation_path, value):
+        # A published after-observation already passed its locked preflight. Reuse
+        # its sealed result to finish publication without rerunning that operation.
+        record = workflow.guarded_load(observation_path, value)
+        status = record.get("status") if isinstance(record, dict) else None
+        if status not in {"available", "unavailable", "unverified"}:
+            raise ValueError("Invalid recorded recovery observation")
+        spec = importlib.util.spec_from_file_location("ship_recovery_observation_ledger", Path(__file__).with_name("recovery_ledger.py"))
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        _, _, path, digest = ledger.observation(contract, value, operation_id, status,
+                                                 workflow=workflow, journal=journal, runtime=runtime)
+        return {"status": status, "operation": operation_id, "path": str(path), "sha256": digest}
     observed = journal.inspect(operations, operation_id)
     if observed["status"] == "absent":
         launch = operations / (operation_id + "-worker-request.json")
@@ -290,7 +328,16 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         classification = "unverified"
     original_deadline = journal.autonomous_deadline(str(contract))
     with ExitStack() as stack:
-        for descriptor in journal.acquire_repository_locks(locks, deadline=original_deadline.isoformat() if original_deadline else None):
+        wait_until = datetime.now(timezone.utc) + timedelta(seconds=1)
+        if original_deadline is not None:
+            wait_until = min(wait_until, original_deadline)
+        try:
+            descriptors = journal.acquire_repository_locks(locks, deadline=wait_until.isoformat())
+        except TimeoutError:
+            if original_deadline is not None and datetime.now(timezone.utc) >= original_deadline:
+                return {"status": "blocked", "operation": operation_id, "reason": "Autonomous deadline reached"}
+            return {"status": "running", "operation": operation_id, "reason": "Waiting for repository locks to collect observation"}
+        for descriptor in descriptors:
             stack.callback(os.close, descriptor)
         proof_paths = preflight(str(contract), operation_id, task["argv"], task["cwd"], None, locks, task["deadline"])
         paths = [contract, state_path, failure, task_path, *proof_paths,

@@ -3,6 +3,8 @@
 import fcntl
 import importlib.util
 import os
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 
@@ -59,7 +61,11 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     kind = "pre_review_checks" if phase.startswith("auto-pre-review-") else "required_gates" if phase.startswith("auto-gates-") else None
     declaration = next((item for item in value.get(kind, {}).get(repo, [])
                         if item.get("id") == task.get("check_id")), None) if kind else None
-    if phase.startswith("auto-scenario-"):
+    if phase.startswith("auto-implement-"):
+        declared, _, _, _ = probe.author_adapter().declaration(Path(contract), value, repo, Path(task["state_path"]),
+                            phase, task.get("check_id"), workflow=workflow, journal=journal, runtime=runtime, live=False,
+                            probe_argv=task.get("argv"))
+    elif phase.startswith("auto-scenario-"):
         declared, _, _, _ = probe.scenario_adapter().declaration(Path(contract), value, repo, Path(task["state_path"]),
                             phase, task.get("check_id"), workflow=workflow, journal=journal, runtime=runtime)
     elif isinstance(declaration, dict) and declaration.get("kind") == "empirical":
@@ -70,6 +76,20 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
         raise ValueError("Recovery observation does not name a declared check")
     declared = probe.validate(declared)
     observed = journal.inspect(operations, identifier)
+    if observed.get("status") == "running":
+        # A published observation already seals these exact completed-operation files.
+        intent_path, result_path, stdout, stderr = (operations / (identifier + suffix) for suffix in
+                                                    ("-intent.json", "-result.json", "-stdout", "-stderr"))
+        runtime.guard(contract, [operations, intent_path, result_path, stdout, stderr])
+        intent, intent_sha = journal.read(intent_path)
+        result, result_sha = journal.read(result_path)
+        if (not isinstance(intent, dict) or not isinstance(result, dict) or result.get("schema_version") != 1
+                or result.get("id") != identifier or result.get("intent_sha256") != intent_sha
+                or intent_sha != hashes[str(intent_path)] or result_sha != hashes[str(result_path)]
+                or any(workflow.guarded_sha(path, value) != hashes[str(path)] or result.get(key) != hashes[str(path)]
+                       for path, key in ((stdout, "stdout_sha256"), (stderr, "stderr_sha256")))):
+            raise ValueError("Recovery operation evidence changed during inspection")
+        observed = {"status": "finished", "intent": intent, "result": result}
     if observed.get("status") != "finished":
         raise ValueError("Recovery observation operation is not confirmed complete")
     journal.require_same_request(observed.get("intent"), declared["argv"], task.get("cwd"), None,
@@ -174,9 +194,20 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
             record_path = Path(contract).parent / "operations" / (observed_id + "-observation.json")
             record = workflow.guarded_load(record_path, value)
             seals.extend([str(record_path), *record["artifact_hashes"].keys()])
-    for identifier, task in ((request["blocker"], before), (after_id, after)):
-        if live:
-            probe.preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"], task["deadline"])
+    if live:
+        is_author = phase_id.startswith("auto-implement-")
+        with ExitStack() as stack:
+            if is_author:
+                original_deadline = journal.autonomous_deadline(str(contract))
+                wait_until = datetime.now(timezone.utc) + timedelta(seconds=1)
+                if original_deadline is not None:
+                    wait_until = min(wait_until, original_deadline)
+                for descriptor in journal.acquire_repository_locks(before["locks"], deadline=wait_until.isoformat()):
+                    stack.callback(os.close, descriptor)
+            for identifier, task in ((request["blocker"], before), (after_id, after)):
+                context = (workflow, journal, runtime, value) if is_author else None
+                probe.preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"], task["deadline"],
+                                context=context)
     return {"request_path": str(request_path), "request_sha256": request_sha,
             "result_path": str(result_path), "paths": list(dict.fromkeys(seals))}
 
@@ -223,6 +254,10 @@ def recover(contract_path, blocker, reason):
                                                                workflow=workflow, journal=journal, runtime=runtime)
                 live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
                                      task["check_id"], "before")
+                if live.get("status") in {"running", "uncertain", "blocked"}:
+                    return {"status": live["status"], "reason": live.get("reason", "Waiting for blocker observation"),
+                            "blocker": blocker, "observation": live, "recovery_retries_used": len(entries),
+                            "recovery_retries_limit": limit}
                 if live.get("status") != "unavailable" or live.get("sha256") != before_sha:
                     raise ValueError("Recovery blocker is no longer independently verified")
                 after_id = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"], "after", reason)

@@ -70,7 +70,7 @@ def verify_git_protection(record, contract_path, value, repo, phase_id, protecte
         return agent.operation_journal.read(Path(path))[0]
     facade = SimpleNamespace(state=access.state, require=access.require, guard_path=access.guard_path,
         guarded_sha=access.guarded_sha, guarded_resolve=access.guarded_resolve, guarded_load=guarded_load,
-        read_policy=lambda current: access.state.contract_read_policy(str(contract_path)),
+        read_policy=lambda current: current.get("_read_policy", access.state.read_policy_input(current)),
         repo_read_excludes=access.repo_read_excludes)
     load("git_protected_baselines").verify(record["protection"], contract_path, value, repo, phase_id,
                                              record["source"], protected, workflow=facade)
@@ -91,7 +91,8 @@ def prior_retry_paths(contract_path, value, repo, previous_path, previous, ident
     count = int(match.group(1))
     technical_limit = value.get("autonomy", {}).get("technical_retries", 0)
     scope_limit = value.get("autonomy", {}).get("scope_reconciliation_retries", 0)
-    access.require(count <= technical_limit + scope_limit, "Implementation retry budget exceeded")
+    recovery_limit = value.get("autonomy", {}).get("recovery_retries", 0)
+    access.require(count <= technical_limit + scope_limit + recovery_limit, "Implementation retry budget exceeded")
     technical_used, scope_used = 0, 0
     root = Path(contract_path).parent
     operations = root / "operations"
@@ -181,8 +182,13 @@ def prior_retry_paths(contract_path, value, repo, previous_path, previous, ident
                                    "Unstarted Git author source differs from its predecessor")
                 access.require(decision.get("git_source") == full, "Unstarted Git author snapshot changed")
                 expected_full = full
-            technical_used += 1
-            access.require(technical_used <= technical_limit, "Implementation retry category budget exceeded")
+            if technical_used < technical_limit:
+                technical_used += 1
+            else:
+                recovered = load("author_recovery_proof").successful(contract_path, value, repo, state_hash, prior, live=False)
+                access.require(recovered is not None and access.timestamp(recovered["finished_at"]) <= access.timestamp(final_start["at"]),
+                               "Implementation host recovery is missing or not yet complete")
+                sealed.extend(recovered["paths"])
             expected_source = captured
             expected_binding = {"path": str(marker), "sha256": access.guarded_sha(marker, value)}
             sealed.extend(paths)
@@ -269,7 +275,8 @@ def prior_retry_paths(contract_path, value, repo, previous_path, previous, ident
                          "evidence_dir": str(root / repo / "author" / prior / "evidence"),
                          "scope_file": normalized["scope_path"], "source_scope": normalized["source_scope_path"]}
         access.require(artifact_task == expected_task, "Prior author artifact task does not match the ready state")
-        observed = agent.inspect(operations, prior, recorded_end=end)
+        observed = agent.inspect(operations, prior, recorded_end=end,
+                                 read_policy=lambda _: value.get("_read_policy", access.state.read_policy_input(value)))
         evidence = root / repo / "author" / prior / "evidence"
         failure = retry.failure_for_decision(observed, evidence, decision)
         if (failure is None and end.get("status") == "blocked" and retry.completed_handoff(observed)
@@ -502,7 +509,8 @@ def validate(contract_path, value, repo, previous_path, previous, request, final
         access.require(task["prompt"].splitlines().count(handoff_workflow.repo_handoffs.reference_marker(handoff_reference)) == 1,
                        "Implementer task does not bind the producer handoff")
         handoff_paths = binding["sealed_paths"]
-    observation = agent.inspect(operations, identifier, recorded_end=end)
+    observation = agent.inspect(operations, identifier, recorded_end=end,
+                                read_policy=lambda _: value.get("_read_policy", access.state.read_policy_input(value)))
     access.require(observation.get("status") in {"result", "recovered-result"}, "Implementer response is unavailable")
     author = observation["agent"]
     access.require(author.get("status") == "completed" and author.get("session_id") == end["agent_id"],

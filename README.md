@@ -147,7 +147,9 @@ still pass and its recovery evidence is retained in the run history.
 Concurrent controller starts or resumes join an observed controller; if its control operation is still being
 published, the command reports `uncertain` and preserves the last result for a subsequent status check.
 An exhausted initial-author launch can report the live host-executable condition alongside its retirement evidence;
-this diagnosis does not by itself authorize a retry.
+this diagnosis does not by itself authorize a retry. With an opted-in recovery allowance, a separately recorded
+unavailable observation can be followed by `ship_run.py recover` after the active host corrects the executable;
+the available observation permits one author retry in the same run and retains the original budgets and evidence.
 The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
 demonstrate the expected symptom or success.
 For a failed check after slice integration, an independent observer can identify a uniquely owned source path

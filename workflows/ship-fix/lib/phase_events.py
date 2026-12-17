@@ -883,7 +883,8 @@ class PhaseRecorder:
                 if matched:
                     attempt = int(matched.group(1))
                     self.state.require(attempt <= (value.get("autonomy", {}).get("technical_retries", 0)
-                                                  + value.get("autonomy", {}).get("scope_reconciliation_retries", 0)),
+                                                  + value.get("autonomy", {}).get("scope_reconciliation_retries", 0)
+                                                  + value.get("autonomy", {}).get("recovery_retries", 0)),
                                        "Implementation retry budget exceeded")
                     technical_used = scope_used = 0
                     def load_retry_module(name):
@@ -892,11 +893,19 @@ class PhaseRecorder:
                         module = importlib.util.module_from_spec(spec)
                         spec.loader.exec_module(module)
                         return module
-                    separated = "scope_reconciliation_retries" in value.get("autonomy", {})
-                    author_operation = load_retry_module("agent_operation") if separated else None
+                    separated = ("scope_reconciliation_retries" in value.get("autonomy", {})
+                                 or attempt > value.get("autonomy", {}).get("technical_retries", 0))
+                    policies = self.artifacts.read_policy(value)
+                    def guarded_author_operation():
+                        operation = load_retry_module("agent_operation")
+                        def guard(contract, paths):
+                            for path in (contract, *paths):
+                                self.state.guard_excluded_paths(Path(path), policies, pinned=bool(policies))
+                        operation.runtime_access = SimpleNamespace(guard=guard, state=self.state)
+                        return operation
+                    author_operation = guarded_author_operation() if separated else None
                     author_retry = load_retry_module("agent_implementation_retry") if separated else None
                     preintent = load_retry_module("author_preintent_retry")
-                    policies = self.artifacts.read_policy(value)
                     facade = SimpleNamespace(guard_path=lambda path, _: self.state.guard_excluded_paths(
                         path, policies, pinned=bool(policies)), guarded_sha=self.access.guarded_sha, state=self.state)
                     for number in range(attempt):
@@ -908,7 +917,15 @@ class PhaseRecorder:
                             preintent.validate(contract_path, value, record["repo"], previous_id, previous_path,
                                                workflow=facade, journal=author_operation.operation_journal,
                                                agent=author_operation, live=False)
-                            technical_used += 1
+                            if technical_used < value.get("autonomy", {}).get("technical_retries", 0):
+                                technical_used += 1
+                            else:
+                                recovery = load_retry_module("author_recovery_proof").successful(
+                                    contract_path, value, record["repo"], record["previous_state_sha256"], previous_id,
+                                    live=False)
+                                self.state.require(recovery is not None and self.access.timestamp(recovery["finished_at"])
+                                                   <= self.access.timestamp(record["at"]),
+                                                   "Implementation host recovery is missing or not yet complete")
                             continue
                         decision_file = Path(contract_path).parent / record["repo"] / "author" / previous_id / "retry-decision.json"
                         prior_decision = self.access.guarded_load(decision_file, value)
@@ -918,7 +935,8 @@ class PhaseRecorder:
                             end_file = Path(contract_path).parent / "telemetry" / (previous_id + "-end.json")
                             prior_boundary = self.access.guarded_load(end_file, value)
                             observed = author_operation.inspect(Path(contract_path).parent / "operations", previous_id,
-                                                                recorded_end=prior_boundary)
+                                                                recorded_end=prior_boundary,
+                                                                read_policy=lambda _: policies)
                             evidence = Path(contract_path).parent / record["repo"] / "author" / previous_id / "evidence"
                             actual_failure = author_retry.failure_for_decision(observed, evidence, prior_decision)
                             if (actual_failure is None and prior_boundary.get("status") == "blocked"
@@ -939,7 +957,7 @@ class PhaseRecorder:
                     marker, *_ = preintent.paths(contract_path, prior)
                     retired = self.access.guarded_exists(marker, value)
                     if retired:
-                        operation = author_operation or load_retry_module("agent_operation")
+                        operation = author_operation or guarded_author_operation()
                         preintent.validate(contract_path, value, record["repo"], prior, previous_path,
                                            workflow=facade, journal=operation.operation_journal, agent=operation, live=False)
                         retry_path = marker

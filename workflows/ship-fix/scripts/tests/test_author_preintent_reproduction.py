@@ -1,10 +1,12 @@
 """Reproduce the initial-author worker failure before recorded intent."""
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,17 @@ from test_autonomous_implementation import AutonomousImplementationTests, author
 
 
 class AuthorPreintentReproductionTests(AutonomousImplementationTests):
+    def wait_for_unavailable_dependency(self):
+        deadline = time.monotonic() + 15
+        while True:
+            result = self.finish()
+            diagnostic = result.get("diagnostic", {})
+            if (diagnostic.get("status") != "unverified"
+                    or "waiting for repository lock" not in diagnostic.get("reason", "")
+                    or time.monotonic() >= deadline):
+                return result
+            time.sleep(.05)
+
     def test_host_diagnostic_does_not_follow_swapped_parent(self):
         safe = self.root / "safe-host"
         safe.mkdir()
@@ -230,6 +243,133 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         with self.assertRaises(ValueError):
             self.finish()
 
+    def test_exhausted_author_host_probe_binds_real_correction(self):
+        self.c["autonomy"].update(technical_retries=0, recovery_retries=1)
+        self.save("contract.json", self.c)
+        identifier, _ = self.prepare_failed_launch()
+        self.assertEqual("blocked", self.finish()["status"])
+        self.executable.chmod(0o644)
+        self.addCleanup(self.executable.chmod, 0o755)
+        blocked = self.wait_for_unavailable_dependency()
+        self.assertEqual("blocked", blocked["status"], blocked)
+        self.assertEqual("unavailable", blocked.get("dependency_observation", {}).get("status"), blocked)
+        self.assertTrue(blocked["blocker"].startswith("recovery-probe-"))
+        probe = implementation.load("recovery_probe")
+        gates = probe.gates_module()
+        probe_task = json.loads((self.run / "operations" / (blocked["blocker"] + "-recovery-probe-task.json")).read_text())
+        with patch.object(probe, "gates_module", return_value=gates), \
+             patch.object(gates.journal, "acquire_repository_locks", side_effect=TimeoutError) as acquire:
+            waiting = probe.observe(self.contract, "api", probe_task["state_path"], identifier,
+                                    probe.author_adapter().CHECK_ID, "before")
+        self.assertEqual("running", waiting["status"], waiting)
+        self.assertIsNotNone(acquire.call_args.kwargs["deadline"])
+        self.executable.chmod(0o755)
+        ledger = implementation.load("recovery_ledger")
+        with patch.object(ledger.probe, "observe", return_value={"status": "running", "reason": "Waiting for locks"}):
+            waiting = ledger.recover(self.contract, blocked["blocker"], "Restored author host executable")
+        self.assertEqual("running", waiting["status"], waiting)
+        self.assertEqual(0, waiting["recovery_retries_used"])
+        self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
+        def request(_):
+            return ledger.recover(self.contract, blocked["blocker"], "Restored author host executable")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            joined = list(pool.map(request, range(4)))
+        self.assertTrue(all(item["recovery"] == 1 for item in joined), joined)
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            recovered = ledger.recover(self.contract, blocked["blocker"], "Restored author host executable")
+            if recovered["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovered["status"], recovered)
+        self.assertEqual(1, recovered["recovery_retries_used"])
+        self.assertTrue((self.run / "operations" / (identifier + "-author-retired.json")).exists())
+        proof = implementation.load("author_recovery_proof")
+        value = workflow.contract(self.contract)
+        state_hash = identifier.removeprefix("auto-implement-")
+        self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=True))
+        after = json.loads(Path(recovered["result_path"]).read_text())["after_path"]
+        after_id = json.loads(Path(after).read_text())["operation"]
+        locked = []
+        try:
+            for operation in (blocked["blocker"], after_id):
+                descriptor = os.open(self.run / "operations" / (operation + ".lock"), os.O_RDWR)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked.append(descriptor)
+            self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=False))
+            output = self.run / "operations" / (after_id + "-stdout")
+            original = output.read_bytes()
+            try:
+                output.write_bytes(original + b"tampered")
+                with self.assertRaises(ValueError):
+                    proof.successful(self.contract, value, "api", state_hash, identifier, live=False)
+            finally:
+                output.write_bytes(original)
+        finally:
+            for descriptor in locked:
+                os.close(descriptor)
+        locks = workflow.repo_handoffs.consumer_locks(value, "api", workflow=workflow, journal=implementation.journal)
+        descriptors = implementation.journal.acquire_repository_locks(locks)
+        try:
+            started = time.monotonic()
+            rejoined = probe.observe(self.contract, "api", probe_task["state_path"], identifier,
+                                     probe.author_adapter().CHECK_ID, "after", "Restored author host executable")
+            self.assertEqual("available", rejoined["status"], rejoined)
+            self.assertEqual(after_id, rejoined["operation"])
+            with self.assertRaises(TimeoutError):
+                proof.successful(self.contract, value, "api", state_hash, identifier, live=True)
+            self.assertLess(time.monotonic() - started, 5)
+        finally:
+            for descriptor in descriptors:
+                os.close(descriptor)
+        excluded = self.run / "api" / "state-1.json"
+        inherited = workflow.with_read_policy(value, ((str(self.run), ("api/state-1.json",)),))
+        with patch("os.open", wraps=os.open) as opened:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                proof.successful(self.contract, inherited, "api", state_hash, identifier, live=True)
+            self.assertNotIn(excluded.name, [str(call.args[0]) for call in opened.call_args_list])
+        finished = self.finish()
+        self.assertEqual("implemented", finished["status"], finished)
+        self.assertEqual(0, finished["technical_retries_used"])
+        self.assertTrue(finished["phase_id"].endswith("-retry-1"))
+        self.assertEqual("after\n", self.source.read_text())
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        event = workflow.history(self.run / "api")[-1][2]
+        self.assertIn(recovered["recovery_path"], event["artifact_hashes"])
+        self.assertIn(recovered["result_path"], event["artifact_hashes"])
+        for excluded in (Path(recovered["recovery_path"]), self.run / "telemetry" / (identifier + "-start.json")):
+            inherited = workflow.with_read_policy(value, ((str(self.run), (str(excluded.relative_to(self.run)),)),))
+            with self.subTest(excluded=excluded), patch("os.open", wraps=os.open) as opened:
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    proof.successful(self.contract, inherited, "api", identifier.removeprefix("auto-implement-"),
+                                     identifier, live=False)
+                self.assertNotIn(excluded.name, [str(call.args[0]) for call in opened.call_args_list])
+        with patch.object(sys, "executable", str(self.project / "different-python")):
+            self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_failed_author_host_correction_exhausts_recovery_without_restarting(self):
+        self.c["autonomy"].update(technical_retries=0, recovery_retries=1)
+        self.save("contract.json", self.c)
+        identifier, _ = self.prepare_failed_launch()
+        self.assertEqual("blocked", self.finish()["status"])
+        self.executable.chmod(0o644)
+        self.addCleanup(self.executable.chmod, 0o755)
+        blocked = self.wait_for_unavailable_dependency()
+        ledger = implementation.load("recovery_ledger")
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            result = ledger.recover(self.contract, blocked["blocker"], "Attempted host repair")
+            if result["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("blocked", result["status"], result)
+        self.assertEqual("unavailable", result["observation"]["status"])
+        self.executable.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "Recovery budget exhausted"):
+            ledger.recover(self.contract, blocked["blocker"], "Made host executable")
+        self.assertEqual("blocked", self.finish()["status"])
+        self.assertFalse(list((self.run / "operations").glob(identifier + "-retry-*-task.json")))
+
     def test_preintent_then_failed_author_preserves_both_attempts(self):
         identifier, _ = self.prepare_failed_launch()
         marker = self.project / "failed-author"
@@ -286,6 +426,78 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         self.assertEqual(2, result["technical_retries_used"])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
+    def test_failed_author_then_host_recovery_preserves_retry_history(self):
+        self.c["autonomy"].update(technical_retries=1, recovery_retries=1)
+        self.save("contract.json", self.c)
+        self.ready()
+        marker = self.project / "failed-author"
+        first = ('if not pathlib.Path(' + repr(str(marker)) + ').exists():\n'
+                 ' pathlib.Path(' + repr(str(marker)) + ').touch()\n'
+                 ' for event in [{"type":"thread.started","thread_id":"failed-writer"},'
+                 '{"type":"item.completed","item":{"type":"agent_message","text":"not json"}},'
+                 '{"type":"turn.completed","usage":{}}]: print(json.dumps(event))\n'
+                 ' sys.exit(0)\n')
+        self.executable.write_text(author_script().replace("prompt = sys.stdin.read()\n", "prompt = sys.stdin.read()\n" + first))
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        actual_start = implementation.phase.agent_operation.start
+        def intercept(*args, **kwargs):
+            return None if "-retry-1" in args[1] else actual_start(*args, **kwargs)
+        deadline = time.monotonic() + 120
+        with patch.object(implementation.phase.agent_operation, "start", side_effect=intercept):
+            while time.monotonic() < deadline:
+                result = implementation.advance(*args, verify_models=False)
+                if "-retry-1" in result.get("phase_id", ""):
+                    break
+                self.assertEqual("running", result["status"], result)
+                time.sleep(.02)
+            else:
+                self.fail("Retry did not start")
+        identifier = result["phase_id"]
+        operations = self.run / "operations"
+        task = json.loads((operations / (identifier + "-task.json")).read_text())
+        launch = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
+                  "stdin_sha256": hashlib.sha256(task["prompt"].encode()).hexdigest(), "locks": task["locks"],
+                  "policy_contract": task["contract_path"]}
+        (operations / (identifier + "-worker-request.json")).write_text(json.dumps(launch))
+        (operations / (identifier + "-worker-stderr")).write_text("retry failed before intent")
+        self.assertEqual("blocked", self.finish()["status"])
+        self.executable.chmod(0o644)
+        self.addCleanup(self.executable.chmod, 0o755)
+        blocked = self.wait_for_unavailable_dependency()
+        self.assertEqual("unavailable", blocked.get("dependency_observation", {}).get("status"), blocked)
+        self.executable.chmod(0o755)
+        ledger = implementation.load("recovery_ledger")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            recovery = ledger.recover(self.contract, blocked["blocker"], "Restored author host executable")
+            if recovery["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovery["status"], recovery)
+        result = self.finish()
+        self.assertEqual("implemented", result["status"], result)
+        self.assertEqual(1, result["technical_retries_used"])
+        self.assertTrue(result["phase_id"].endswith("-retry-2"))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        prior = identifier.removesuffix("-retry-1")
+        boundary = json.loads((self.run / "telemetry" / (prior + "-end.json")).read_text())
+        protected = operations / (prior + "-stdout")
+        policy = ((str(self.run), (str(protected.relative_to(self.run)),)),)
+        agent = implementation.load("agent_operation")
+        with patch("os.open", wraps=os.open) as opened:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                agent.inspect(operations, prior, recorded_end=boundary, read_policy=lambda _: policy)
+            self.assertNotIn(protected.name, [str(call.args[0]) for call in opened.call_args_list])
+        lock = os.open(operations / (prior + ".lock"), os.O_RDWR)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch("os.open", wraps=os.open) as opened:
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    agent.inspect(operations, prior, recorded_end=boundary, read_policy=lambda _: policy)
+                self.assertNotIn(protected.name, [str(call.args[0]) for call in opened.call_args_list])
+        finally:
+            os.close(lock)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite([AuthorPreintentReproductionTests("test_author_recovers_a_confirmed_preintent_failure"),
@@ -296,5 +508,8 @@ def load_tests(loader, tests, pattern):
                                AuthorPreintentReproductionTests("test_host_diagnostic_does_not_wait_indefinitely_for_locks"),
                                AuthorPreintentReproductionTests("test_host_diagnostic_guards_lock_paths_before_acquisition"),
                                AuthorPreintentReproductionTests("test_exhausted_preintent_reports_host_condition_without_resetting_budget"),
+                               AuthorPreintentReproductionTests("test_exhausted_author_host_probe_binds_real_correction"),
+                               AuthorPreintentReproductionTests("test_failed_author_host_correction_exhausts_recovery_without_restarting"),
                                AuthorPreintentReproductionTests("test_preintent_then_failed_author_preserves_both_attempts"),
-                               AuthorPreintentReproductionTests("test_failed_author_then_preintent_preserves_both_attempts")])
+                               AuthorPreintentReproductionTests("test_failed_author_then_preintent_preserves_both_attempts"),
+                               AuthorPreintentReproductionTests("test_failed_author_then_host_recovery_preserves_retry_history")])

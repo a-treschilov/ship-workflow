@@ -445,9 +445,8 @@ other request has not yet made a live status observable, the response is `uncert
 status again instead of starting another controller.
 For an initial repository author whose confirmed pre-intent failures exhausted the technical limit, the controller
 can also report a live observation of its original host executable, linked to the recorded retirement evidence.
-The observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
-executable caused the launch failure and does not authorize a retry. The initial-author recovery path remains
-unsupported.
+The live observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
+executable caused the launch failure and does not authorize a retry.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
 stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
 reconciled against that controller. A response without a controller remains diagnostic when the process exit code
@@ -500,6 +499,14 @@ successful transition. The probe's deadline is at most ten seconds and never lat
 deadline; normal guarded-process termination and its grace period apply at that deadline.
 An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
 does not authorize a retry. Contracts without this allowance preserve their existing behavior.
+An exhausted initial-author launch confirmed retired before intent can use the same command when the separately
+journaled host-executable observation reports unavailable. The probe checks the executable from that exact retired
+task under the repository locks; its before and after results, retirement and source binding are sealed. The active
+supervising host must first correct the condition and supply the reported blocker and a concrete reason. A confirmed
+available after-observation permits one new author attempt within the shared run-wide recovery allowance; it does not
+prove why the earlier launch failed or that implementation succeeded. Previous technical and scope retries remain
+counted by category, and the original source, baselines, deadline and author evidence remain binding. If no unavailable
+before-observation was recorded, no such correction can be inferred from a currently available executable.
 An autonomous fix scenario may declare the same `recovery_probe` in its scenario probe. A failed initial or final
 scenario then observes that dependency under all participant locks. A confirmed correction permits a fresh
 scenario operation against the same bound states; the initial selection or final selection seals the failed
