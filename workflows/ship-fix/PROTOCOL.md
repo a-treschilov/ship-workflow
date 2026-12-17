@@ -439,7 +439,8 @@ including its stage, repository, slice, phase, reason, evidence references, reco
 and next action. Missing data remains null or absent. A running controller's diagnosis describes its last recorded
 result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
 if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
-status fields remain available.
+status fields remain available. An unavailable budget audit also requires evidence inspection before resuming;
+running operations still require observation and that error alone does not change a completed result's `none` action.
 Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
 other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
 status again instead of starting another controller.

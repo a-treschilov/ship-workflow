@@ -47,8 +47,11 @@ def gates_module():
     return module
 
 
-def scenario_adapter():
-    spec = importlib.util.spec_from_file_location("ship_recovery_scenario_adapter", Path(__file__).with_name("scenario_recovery_probe.py"))
+def scenario_adapter(*, contract, value, workflow, runtime):
+    source = Path(__file__).with_name("scenario_recovery_probe.py")
+    runtime.guard(contract, [source])
+    workflow.guard_path(source, value)
+    spec = importlib.util.spec_from_file_location("ship_recovery_scenario_adapter", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -85,7 +88,9 @@ def authorize_host_launch(contract, value, task, *, workflow, journal, runtime):
             raise ValueError("Unstarted host probe interpreter differs from the current interpreter")
         return
     before_id = identifier(task["state_sha256"], task["phase_id"], task["check_id"], "before", "")
-    spec = importlib.util.spec_from_file_location("ship_recovery_before_ledger", Path(__file__).with_name("recovery_ledger.py"))
+    source = Path(__file__).with_name("recovery_ledger.py")
+    runtime.guard(contract, [source, Path(__file__)])
+    spec = importlib.util.spec_from_file_location("ship_recovery_before_ledger", source)
     ledger = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ledger)
     entries = ledger.history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
@@ -114,6 +119,8 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *,
     contract = Path(contract_path)
     task_path = contract.parent / "operations" / (operation_id + "-recovery-probe-task.json")
     runtime.guard(contract, [task_path, Path(cwd), *(Path(item["path"]) for item in locks)])
+    if inherited_value is not None:
+        workflow.guard_path(task_path, inherited_value)
     task, _ = journal.read(task_path)
     fields = {"schema_version", "id", "contract_path", "contract_sha256", "repo", "state_path", "state_sha256",
               "phase_id", "check_id", "boundary", "reason", "failure_path", "argv", "cwd", "locks",
@@ -153,11 +160,12 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *,
             authorize_host_launch(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
         return adapter.preflight(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
     if phase_id.startswith("auto-scenario-"):
-        declared, _, _, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
+        scenario = scenario_adapter(contract=contract, value=value, workflow=workflow, runtime=runtime)
+        declared, _, _, _ = scenario.declaration(contract, value, repo, state_path, phase_id,
                             task["check_id"], workflow=workflow, journal=journal, runtime=runtime)
         if validate(declared)["argv"] != argv or cwd != value["repo_paths"][repo]:
             raise ValueError("Recovery probe differs from its declared scenario")
-        return scenario_adapter().preflight(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
+        return scenario.preflight(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
     match = re.fullmatch(r"auto-(pre-review|gates)-" + re.escape(state_hash) + r"(?:-retry-[1-9][0-9]*)?", phase_id)
     if match is None:
         raise ValueError("Recovery probe does not bind its failed operation")
@@ -289,7 +297,7 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
                                         probe_argv=prior.get("argv") if isinstance(prior, dict) else None)
         declared = validate(declared)
     elif phase_id.startswith("auto-scenario-"):
-        declared, locks, failure, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
+        declared, locks, failure, _ = scenario_adapter(contract=contract, value=value, workflow=workflow, runtime=runtime).declaration(contract, value, repo, state_path, phase_id,
                                         check_id, workflow=workflow, journal=journal, runtime=runtime)
         declared = validate(declared)
     else:
@@ -338,7 +346,9 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         status = record.get("status") if isinstance(record, dict) else None
         if status not in {"available", "unavailable", "unverified"}:
             raise ValueError("Invalid recorded recovery observation")
-        spec = importlib.util.spec_from_file_location("ship_recovery_observation_ledger", Path(__file__).with_name("recovery_ledger.py"))
+        source = Path(__file__).with_name("recovery_ledger.py")
+        runtime.guard(contract, [source, Path(__file__)])
+        spec = importlib.util.spec_from_file_location("ship_recovery_observation_ledger", source)
         ledger = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ledger)
         _, _, path, digest = ledger.observation(contract, value, operation_id, status,

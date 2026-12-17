@@ -354,7 +354,7 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
                 if (value.get("autonomy") or {}).get("recovery_retries", 0) > 0:
                     runtime.guard(contract, [Path(__file__).with_name("recovery_probe.py")])
                     probe = load("recovery_probe")
-                    check_id = probe.author_adapter().CHECK_ID
+                    check_id = probe.author_adapter(contract=contract, runtime=runtime).CHECK_ID
                     observation_id = probe.identifier(workflow.guarded_sha(previous_path, value), identifier,
                                                       check_id, "before", "")
                     task_path = contract.parent / "operations" / (observation_id + "-recovery-probe-task.json")

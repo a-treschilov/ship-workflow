@@ -102,6 +102,131 @@ class StatusDiagnosisTests(unittest.TestCase):
             diagnostic = diagnosis.attach_budget(stopped, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
 
+    def test_excluded_recovery_ledger_is_not_loaded_for_status(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 1}}
+        runtime.guard.side_effect = ValueError("read_excludes")
+        result = {"status": "blocked", "repo": "api", "blocker": "probe"}
+        with patch.object(diagnosis.importlib.util, "spec_from_file_location") as load:
+            diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        load.assert_not_called()
+        self.assertIn("read_excludes", diagnostic["budget_error"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        stopped = {**result, "status": "stopped", "contract_path": "/run/contract.json"}
+        diagnostic = diagnosis.attach_budget(stopped, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        running = {**result, "status": "running"}
+        diagnostic = diagnosis.attach_budget(running, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        completed = {**result, "status": "completed"}
+        diagnostic = diagnosis.attach_budget(completed, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("none", diagnostic["next_action"])
+        no_repo = {"status": "stopped", "contract_path": "/run/contract.json"}
+        diagnostic = diagnosis.attach_budget(no_repo, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertIn("read_excludes", diagnostic["budget_error"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+
+    def test_excluded_scenario_adapter_is_guarded_before_import(self):
+        source = path.with_name("recovery_probe.py")
+        spec = importlib.util.spec_from_file_location("status_recovery_probe_subject", source)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        runtime = Mock()
+        runtime.guard.side_effect = ValueError("read_excludes")
+        with patch.object(probe.importlib.util, "spec_from_file_location") as load:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                probe.scenario_adapter(contract="/run/contract.json", value={}, workflow=Mock(), runtime=runtime)
+        load.assert_not_called()
+        self.assertEqual("scenario_recovery_probe.py", runtime.guard.call_args.args[1][0].name)
+        runtime.guard.side_effect = None
+        workflow = Mock()
+        workflow.guard_path.side_effect = ValueError("inherited read_excludes")
+        with patch.object(probe.importlib.util, "spec_from_file_location") as load:
+            with self.assertRaisesRegex(ValueError, "inherited read_excludes"):
+                probe.scenario_adapter(contract="/run/contract.json", value={}, workflow=workflow, runtime=runtime)
+        load.assert_not_called()
+
+    def test_scenario_module_uses_inherited_context_without_reloading_workflow(self):
+        source = path.with_name("scenario_recovery_probe.py")
+        spec = importlib.util.spec_from_file_location("status_scenario_adapter_subject", source)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        workflow, journal, runtime = Mock(), Mock(), Mock()
+        with patch.object(adapter.importlib.util, "spec_from_file_location",
+                          wraps=importlib.util.spec_from_file_location) as loaded:
+            module = adapter.scenario_module(contract="/run/contract.json", value={}, workflow=workflow, journal=journal,
+                                             runtime=runtime)
+        self.assertIs(module.workflow, workflow)
+        self.assertIs(module.runtime.state, runtime.state)
+        module.runtime.guard("/run/contract.json", [Path("/run/evidence")])
+        workflow.guard_path.assert_any_call(Path("/run/evidence"), {})
+        self.assertNotIn("autonomous_gates.py", [Path(call.args[1]).name for call in loaded.call_args_list])
+        workflow.guard_path.side_effect = ValueError("read_excludes")
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            module.journal.autonomous_deadline("/run/contract.json")
+        journal.autonomous_deadline.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            module.runtime.guard("/run/contract.json", [Path("/run/operations/prior-scenario-task.json")])
+        with patch.object(adapter.importlib.util, "spec_from_file_location") as loaded:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                adapter.scenario_module(contract="/run/contract.json", value={}, workflow=workflow, journal=journal,
+                                        runtime=runtime)
+        loaded.assert_not_called()
+
+    def test_scenario_recovery_guards_tasks_with_inherited_policy(self):
+        source = path.with_name("recovery_probe.py")
+        spec = importlib.util.spec_from_file_location("status_recovery_context_subject", source)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        workflow, journal, runtime = Mock(), Mock(), Mock()
+        workflow.guard_path.side_effect = ValueError("inherited read_excludes")
+        with self.assertRaisesRegex(ValueError, "inherited read_excludes"):
+            probe.preflight("/run/contract.json", "probe", [], "/project", None, [], None,
+                            context=(workflow, journal, runtime, {}))
+        journal.read.assert_not_called()
+        source = path.with_name("scenario_recovery_probe.py")
+        spec = importlib.util.spec_from_file_location("status_scenario_context_subject", source)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        value = {"acceptance": {"scenario_probes": {"api": {"recovery_probe": {}}}}}
+        with self.assertRaisesRegex(ValueError, "inherited read_excludes"):
+            adapter.declaration(Path("/run/contract.json"), value, "api", Path("/run/api/state.json"),
+                                "auto-scenario-" + "a" * 64, "scenario.probe", workflow=workflow,
+                                journal=journal, runtime=runtime)
+        journal.read.assert_not_called()
+
+    def test_recovery_history_guards_requests_before_journal_read(self):
+        source = path.with_name("recovery_ledger.py")
+        spec = importlib.util.spec_from_file_location("status_recovery_ledger_subject", source)
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        workflow, journal, runtime = Mock(), Mock(), Mock()
+        workflow.guarded_exists.return_value = True
+        workflow.guarded_names.return_value = ["same-run-recovery-1-request.json"]
+        workflow.guard_path.side_effect = ValueError("inherited read_excludes")
+        with self.assertRaisesRegex(ValueError, "inherited read_excludes"):
+            ledger.history(Path("/run/contract.json"), {"autonomy": {"recovery_retries": 1}},
+                           workflow=workflow, journal=journal, runtime=runtime)
+        journal.read.assert_not_called()
+
+    def test_scenario_retry_guards_ledger_before_import(self):
+        source = path.with_name("autonomous_scenario_operation.py")
+        spec = importlib.util.spec_from_file_location("status_scenario_operation_subject", source)
+        operation = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(operation)
+        workflow, runtime = Mock(), Mock()
+        workflow.guarded_exists.return_value = False
+        workflow.guard_path.side_effect = ValueError("read_excludes")
+        saved = {"attempt": 1, "repo": "api", "boundary": "before"}
+        prior = {"id": "prior", "states": {"api": {"state_sha256": "a" * 64}}}
+        with patch.object(operation, "workflow", workflow), patch.object(operation, "runtime", runtime), \
+             patch.object(operation, "task", return_value=prior), patch.object(operation, "load") as load:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                operation.prior_retirements(Path("/project"), Path("/run/contract.json"),
+                    {"autonomy": {"technical_retries": 1}}, saved, deadline=object())
+        load.assert_not_called()
+        self.assertEqual("recovery_ledger.py", workflow.guard_path.call_args.args[0].name)
+
     def test_running_controller_retains_diagnosis_through_stopped_result(self):
         result = {"status": "running", "last_result": {"status": "stopped", "last_result": {
                   "status": "blocked", "stage": "review", "repo": "api", "phase_id": "review-1",

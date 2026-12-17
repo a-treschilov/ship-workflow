@@ -5,9 +5,39 @@ from pathlib import Path
 import re
 
 
-def scenario_module():
-    spec = importlib.util.spec_from_file_location("ship_recovery_scenario", Path(__file__).with_name("autonomous_scenario_operation.py"))
+def scenario_module(*, contract, value, workflow, journal, runtime):
+    source = Path(__file__).with_name("autonomous_scenario_operation.py")
+    dependencies = [source, Path(__file__).with_name("preintent_retirement.py")]
+    runtime.guard(contract, dependencies)
+    for path in dependencies:
+        workflow.guard_path(path, value)
+    class GuardedRuntime:
+        def __getattr__(self, name):
+            return getattr(runtime, name)
+
+        def guard(self, current_contract, paths):
+            runtime.guard(current_contract, paths)
+            for path in (current_contract, *paths):
+                workflow.guard_path(Path(path), value)
+
+    class GuardedJournal:
+        def __getattr__(self, name):
+            return getattr(journal, name)
+
+        def autonomous_deadline(self, current_contract):
+            root = Path(current_contract).parent
+            operations = root / "operations"
+            library = Path(__file__).parent
+            paths = [root / "run.json", operations, *(operations / name for name in
+                     ("scheduler-start.json", "scheduler.lock", "supervisor-config.json")),
+                     *(library / (name + ".py") for name in ("runtime_access", "git_index", "artifact_validation",
+                       "state_operations", "baseline", "touched_scope", "git_capture", "descriptor_paths")),
+                     library.parent / "scripts" / "ship_state.py"]
+            GuardedRuntime().guard(current_contract, paths)
+            return journal.autonomous_deadline(current_contract)
+    spec = importlib.util.spec_from_file_location("ship_recovery_scenario", source)
     module = importlib.util.module_from_spec(spec)
+    module._scenario_context = (workflow, GuardedJournal(), GuardedRuntime())
     spec.loader.exec_module(module)
     return module
 
@@ -21,6 +51,7 @@ def declaration(contract, value, repo, state_path, phase_id, check_id, *, workfl
         raise ValueError("Scenario has no declared dependency observation")
     path = contract.parent / "operations" / (phase_id + "-scenario-task.json")
     runtime.guard(contract, [path])
+    workflow.guard_path(path, value)
     saved, _ = journal.read(path)
     own = saved.get("states", {}).get(repo) if isinstance(saved, dict) and isinstance(saved.get("states"), dict) else None
     if (not isinstance(saved, dict) or saved.get("id") != phase_id or saved.get("repo") != repo
@@ -38,7 +69,7 @@ def preflight(contract, value, task, *, workflow, journal, runtime):
                                                    task["check_id"], workflow=workflow, journal=journal, runtime=runtime)
     if task["argv"] != declared.get("argv") or task["locks"] != locks or task["failure_path"] != str(failure):
         raise ValueError("Scenario recovery differs from the declared observation")
-    scenario = scenario_module()
+    scenario = scenario_module(contract=contract, value=value, workflow=workflow, journal=journal, runtime=runtime)
     project = Path(saved.get("cwd", ""))
     if not project.is_absolute():
         raise ValueError("Scenario recovery has no absolute project")

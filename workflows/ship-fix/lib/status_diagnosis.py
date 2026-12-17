@@ -99,13 +99,15 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             operation_unavailable = True
             if diagnostic["next_action"] != "observe":
                 diagnostic["next_action"] = "inspect-evidence"
-    if not contract or not repo:
+    if not contract:
         return result
     try:
         value = workflow.contract(str(contract)) if journal is not None and runtime is not None else {}
         limit = (value.get("autonomy") or {}).get("recovery_retries", 0) if isinstance(value, dict) else 0
         if limit:
-            spec = importlib.util.spec_from_file_location("ship_status_recovery_ledger", Path(__file__).with_name("recovery_ledger.py"))
+            source = Path(__file__).with_name("recovery_ledger.py")
+            runtime.guard(contract, [source, Path(__file__).with_name("recovery_probe.py")])
+            spec = importlib.util.spec_from_file_location("ship_status_recovery_ledger", source)
             ledger = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(ledger)
             entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime)
@@ -119,6 +121,8 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     diagnostic["next_action"] = "resume"
                 elif len(entries) < limit or (matching and matching[3] is None):
                     diagnostic["next_action"] = "recover"
+        if not repo:
+            return result
         budget = workflow.review_budget_status(str(contract), repo)
         if budget.get("status") != "valid":
             return result
@@ -147,4 +151,6 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                                                                "historical_used": slice_budget.get("historical_used_passes", 0)}
     except (OSError, ValueError, KeyError, TypeError) as error:
         diagnostic["budget_error"] = str(error)
+        if diagnostic["next_action"] not in {"observe", "none"}:
+            diagnostic["next_action"] = "inspect-evidence"
     return result

@@ -872,6 +872,14 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         first = finish(lambda: ledger.recover(self.contract, failed_scenario["blocker"], "Restored scenario dependency"))
         self.assertEqual(("recorded", 1), (first["status"], first["recovery_retries_used"]))
         self.assertIsNone(finish(lambda: operation.advance_initial(project, contract, value, deadline)))
+        operations = self.run / "operations"
+        inherited = workflow.with_read_policy(value, ((str(operations), ("scheduler-start.json",)),))
+        adapter = operation.load("scenario_recovery_probe")
+        guarded = adapter.scenario_module(contract=contract, value=inherited, workflow=operation.workflow,
+                                          journal=operation.journal, runtime=operation.runtime)
+        retry = operation.task(project, contract, value, "api", "before", 1)
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            guarded.prior_retirements(project, contract, inherited, retry)
         report = self.save("manual-preflight.json", self.artifact(status="passed", evidence_paths=[self.evidence("env.runtime", "static")]))
         self.move("ready", preflight_path=report)
         self.implement()

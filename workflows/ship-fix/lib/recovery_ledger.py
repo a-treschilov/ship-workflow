@@ -33,6 +33,8 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     task_path = operations / (identifier + "-recovery-probe-task.json")
     record_path = operations / (identifier + "-observation.json")
     runtime.guard(contract, [task_path, record_path])
+    for path in (task_path, record_path):
+        workflow.guard_path(path, value)
     task, _ = journal.read(task_path)
     record, digest = journal.read(record_path)
     if (not isinstance(task, dict) or not isinstance(record, dict) or record.get("schema_version") != 1
@@ -61,13 +63,17 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     kind = "pre_review_checks" if phase.startswith("auto-pre-review-") else "required_gates" if phase.startswith("auto-gates-") else None
     declaration = next((item for item in value.get(kind, {}).get(repo, [])
                         if item.get("id") == task.get("check_id")), None) if kind else None
+    host_module = ("author_recovery_probe.py" if phase.startswith("auto-implement-") else
+                   "reviewer_recovery_probe.py" if phase.startswith("auto-review-") else None)
+    if host_module:
+        workflow.guard_path(Path(__file__).with_name(host_module), value)
     adapter = probe.host_adapter(phase, contract=contract, runtime=runtime)
     if adapter is not None:
         declared, _, _, _ = adapter.declaration(Path(contract), value, repo, Path(task["state_path"]),
                             phase, task.get("check_id"), workflow=workflow, journal=journal, runtime=runtime, live=False,
                             probe_argv=task.get("argv"))
     elif phase.startswith("auto-scenario-"):
-        declared, _, _, _ = probe.scenario_adapter().declaration(Path(contract), value, repo, Path(task["state_path"]),
+        declared, _, _, _ = probe.scenario_adapter(contract=contract, value=value, workflow=workflow, runtime=runtime).declaration(Path(contract), value, repo, Path(task["state_path"]),
                             phase, task.get("check_id"), workflow=workflow, journal=journal, runtime=runtime)
     elif isinstance(declaration, dict) and declaration.get("kind") == "empirical":
         declared = declaration.get("recovery_probe")
@@ -76,6 +82,8 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     if declared is None or task.get("contract_sha256") != workflow.guarded_sha(contract, value):
         raise ValueError("Recovery observation does not name a declared check")
     declared = probe.validate(declared)
+    for suffix in (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr"):
+        workflow.guard_path(operations / (identifier + suffix), value)
     observed = journal.inspect(operations, identifier)
     if observed.get("status") == "running":
         # A published observation already seals these exact completed-operation files.
@@ -122,6 +130,8 @@ def history(contract, value, *, workflow, journal, runtime):
     for number in numbers:
         request_path, result_path = paths(contract, number)
         runtime.guard(contract, [request_path, result_path])
+        for path in (request_path, result_path):
+            workflow.guard_path(path, value)
         request, request_sha = journal.read(request_path)
         fields = {"schema_version", "number", "run_id", "contract_sha256", "blocker", "reason",
                   "before_path", "before_sha256", "previous_request_sha256", "created_at"}
@@ -137,7 +147,9 @@ def history(contract, value, *, workflow, journal, runtime):
         if (task.get("boundary") != "before" or task.get("reason") != ""
                 or request["before_path"] != str(before_path) or request["before_sha256"] != before_sha):
             raise ValueError("Recovery request does not bind its blocker")
-        before_result, _ = journal.read(operations / (request["blocker"] + "-result.json"))
+        before_result_path = operations / (request["blocker"] + "-result.json")
+        workflow.guard_path(before_result_path, value)
+        before_result, _ = journal.read(before_result_path)
         before_finished = journal.parse_deadline(before_result.get("finished_at"))
         requested = journal.parse_deadline(request.get("created_at"))
         if before_finished is None or requested is None or before_finished > requested:
@@ -206,7 +218,7 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
                 for descriptor in journal.acquire_repository_locks(before["locks"], deadline=wait_until.isoformat()):
                     stack.callback(os.close, descriptor)
             for identifier, task in ((request["blocker"], before), (after_id, after)):
-                context = (workflow, journal, runtime, value) if is_host else None
+                context = (workflow, journal, runtime, value) if is_host or phase_id.startswith("auto-scenario-") else None
                 probe.preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"], task["deadline"],
                                 context=context)
     return {"request_path": str(request_path), "request_sha256": request_sha,

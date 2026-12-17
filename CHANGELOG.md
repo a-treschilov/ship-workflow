@@ -9,6 +9,8 @@
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
+- Require evidence inspection before resuming when status cannot audit recovery budgets, while preserving active
+  observation and completed-run guidance.
 - Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
 - Report the same diagnostic for an exhausted repository reviewer's retired pre-intent launch.
 - Permit a separately observed reviewer host correction to resume the same independent review within the shared

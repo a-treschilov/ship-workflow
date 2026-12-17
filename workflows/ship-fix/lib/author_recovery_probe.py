@@ -45,6 +45,16 @@ def declaration(contract, value, repo, state_path, phase_id, check_id, *, workfl
                      "Host recovery does not bind an exhausted initial-author attempt")
     previous = workflow.guarded_load(state_path, value)
     workflow.require(previous.get("status") == "ready", "Host recovery requires the original ready state")
+    library = Path(__file__).parent
+    dependencies = ("agent_operation", "module_loader", "agent_command", "agent_result", "operation_journal",
+                    "runtime_access", "descriptor_paths", "repository_locks", "process_guard", "git_index",
+                    "artifact_validation", "state_operations", "baseline", "touched_scope", "git_capture",
+                    "author_preintent_retry", "preintent_retirement", "agent_implementation_retry",
+                    "agent_implementation_result")
+    paths = [*(library / (name + ".py") for name in dependencies), library.parent / "scripts" / "ship_state.py"]
+    runtime.guard(contract, paths)
+    for path in paths:
+        workflow.guard_path(path, value)
     agent = load("agent_operation")
     # Historical callers may supply a stricter read policy than the contract.
     # All task and journal reads must use that caller's guarded adapters.

@@ -4,6 +4,7 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -289,6 +290,13 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         value = workflow.contract(self.contract)
         state_hash = identifier.removeprefix("auto-implement-")
         self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=True, guard_path=workflow.guard_path))
+        excluded_module = Path(implementation.__file__).with_name("agent_implementation_retry.py")
+        inherited_module = workflow.with_read_policy(value, ((str(excluded_module.parent), (excluded_module.name,)),))
+        with patch("importlib.util.spec_from_file_location", wraps=importlib.util.spec_from_file_location) as loaded:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                proof.successful(self.contract, inherited_module, "api", state_hash, identifier, live=False,
+                                 guard_path=workflow.guard_path)
+            self.assertNotIn(str(excluded_module), [str(call.args[1]) for call in loaded.call_args_list if len(call.args) > 1])
         after = json.loads(Path(recovered["result_path"]).read_text())["after_path"]
         after_id = json.loads(Path(after).read_text())["operation"]
         locked = []
