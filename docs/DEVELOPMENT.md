@@ -601,6 +601,14 @@ macOS process-group guardian provides no equivalent descendant containment. Impl
 report unsupported or unverified platforms rather than infer containment from a PID, process-group exit or a
 caller-supplied assertion.
 
+For future macOS research, [XNU's coalition documentation](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
+describes membership inherited across `fork`, `exec` and `posix_spawn`, with creation and assignment managed by
+launchd. A dedicated launchd job may provide a boundary for operations started inside it, but the currently
+available `launchctl print` output is explicitly not a stable API. Before using coalitions, establish a supported,
+race-free way to bind and inspect the unique boundary, prevent restart or reassignment, retain repository locks
+and account for work delegated through services outside that boundary. This cannot prove containment for an
+operation already started outside it; the current code does not implement a coalition provider.
+
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix
