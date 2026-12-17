@@ -175,7 +175,7 @@ def select_attempt(project, contract, value, repo, state_hash, previous):
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if number == limit:
                 return identifier, number, {"status": "blocked", "phase_id": identifier,
-                    "reason": "Review technical retries exhausted", "technical_retries_used": number,
+                    "reason": "Review technical retries exhausted", "failure": "pre-intent", "technical_retries_used": number,
                     "technical_retries_limit": limit}
             scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
             workflow.fresh(value, repo, previous["source_manifest"], scope, previous.get("excludes", []))
@@ -211,6 +211,15 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
     state_hash = workflow.guarded_sha(previous_path, value)
     identifier, retry_number, stopped = select_attempt(project, contract, value, repo, state_hash, previous)
     if stopped is not None:
+        if stopped.get("status") == "blocked" and stopped.get("failure") == "pre-intent":
+            try:
+                diagnostic = load("author_host_diagnostic").observe(contract, value, repo, previous_path, identifier,
+                    workflow=workflow, journal=journal, runtime=phase.agent_operation.runtime_access,
+                    agent=phase.agent_operation, preintent=preintent_retry, readonly=True)
+            except (OSError, ValueError) as error:
+                return {**stopped, "diagnostic": {"status": "unverified", "reason": str(error)}}
+            if diagnostic is not None:
+                return {**stopped, "diagnostic": diagnostic}
         return stopped
     operations = contract.parent / "operations"
     declaration = operations / (identifier + "-dispatch.json")

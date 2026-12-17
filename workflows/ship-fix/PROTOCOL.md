@@ -445,6 +445,8 @@ other request has not yet made a live status observable, the response is `uncert
 status again instead of starting another controller.
 For an initial repository author whose confirmed pre-intent failures exhausted the technical limit, the controller
 can also report a live observation of its original host executable, linked to the recorded retirement evidence.
+The same diagnostic is available for an exhausted repository reviewer's confirmed pre-intent launch. It binds that
+review's source state and original executable; a busy lock or changed source makes the observation unverified.
 The live observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
 executable caused the launch failure and does not authorize a retry.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded

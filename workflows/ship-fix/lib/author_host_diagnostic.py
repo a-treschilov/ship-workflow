@@ -1,4 +1,4 @@
-"""Diagnose the executable of a retired initial author launch."""
+"""Diagnose the executable of a retired initial author or reviewer launch."""
 
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -26,7 +26,8 @@ def executable_condition(path, *, workflow, value):
         return "missing"
 
 
-def observe(contract, value, repo, state_path, phase_id, *, workflow, journal, runtime, agent, preintent):
+def observe(contract, value, repo, state_path, phase_id, *, workflow, journal, runtime, agent, preintent,
+            readonly=False):
     """Report a live observation bound to existing retirement evidence, without authorizing a retry."""
     contract, state_path = Path(contract), Path(state_path)
     operations = contract.parent / "operations"
@@ -46,10 +47,16 @@ def observe(contract, value, repo, state_path, phase_id, *, workflow, journal, r
             current = workflow.contract(str(contract))
             workflow.require(current == value, "Contract changed before host observation")
             rows = workflow.history(contract.parent / repo, value)
-            workflow.require(rows and rows[-1][1] == state_path and rows[-1][2].get("status") == "ready",
-                             "Author state changed before host observation")
-            paths = preintent.validate(contract, value, repo, phase_id, state_path, workflow=workflow,
-                                       journal=journal, agent=agent)
+            expected_status = "pre-review-passed" if readonly else "ready"
+            workflow.require(rows and rows[-1][1] == state_path and rows[-1][2].get("status") == expected_status,
+                             "Agent state changed before host observation")
+            if readonly:
+                preintent.validate(contract, value, repo, phase_id, workflow.guarded_sha(state_path, value),
+                                   workflow=workflow, journal=journal, agent=agent)
+                paths = list(map(str, preintent.paths(contract, phase_id)))
+            else:
+                paths = preintent.validate(contract, value, repo, phase_id, state_path, workflow=workflow,
+                                           journal=journal, agent=agent)
             decision = workflow.guarded_load(marker, value)
             task = agent.load_task(operations, phase_id, check_live_role=False)
             recorded_task, task_sha = journal.read(task_path)

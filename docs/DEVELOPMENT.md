@@ -518,7 +518,7 @@ Test concurrent requests, exhaustion, unchanged conditions, missing results, dea
 participant lock. Scenario retry selection and historical selection audit retain both observations and the
 original multi-repository state binding.
 `author_host_diagnostic.py` reports a live executable observation bound to an exhausted, retired initial-author
-launch. It is not an immutable recovery record; its diagnostic does not establish causation or grant another
+or repository-reviewer launch. It is not an immutable recovery record; its diagnostic does not establish causation or grant another
 attempt. `author_recovery_probe.py` separately journals the unavailable and corrected executable condition, and
 `author_recovery_proof.py` validates the shared recovery ledger and seals it into a later implementation. Retry
 accounting includes prior technical and scope categories; audit uses the caller's inherited read policy and the
