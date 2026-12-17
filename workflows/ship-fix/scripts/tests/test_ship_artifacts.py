@@ -76,6 +76,27 @@ class ArtifactTests(unittest.TestCase):
                                "--evidence-dir", str(self.evidence), "--out", str(out), *extra],
                               capture_output=True, text=True)
 
+    def test_task_run_does_not_settle_while_descendant_survives(self):
+        pid_file = self.root / "descendant.pid"
+        child = "import os,pathlib,time; pathlib.Path(%r).write_text(str(os.getpid())); time.sleep(30)" % str(pid_file)
+        parent = ("import subprocess,sys,time; "
+                  "subprocess.Popen([sys.executable,'-c',%r], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                  "time.sleep(.2)") % child
+        try:
+            result = self.cli("run", "lingering", "--", sys.executable, "-c", parent)
+            self.assertEqual(0, result.returncode, result.stderr)
+            starts = list((self.run_dir / "operations").glob("direct-check-*-start.json"))
+            self.assertEqual(1, len(starts))
+            identifier = json.loads(starts[0].read_text())["id"]
+            self.assertFalse((starts[0].parent / (identifier + "-end.json")).exists())
+            os.kill(int(pid_file.read_text()), 0)  # The descendant was actually still alive.
+        finally:
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text()), 9)
+                except ProcessLookupError:
+                    pass
+
     def test_backup_streams_large_file_in_bounded_reads(self):
         source = self.repo / "large.bin"
         source.write_bytes(b"x" * (2 * 1024 * 1024 + 17))

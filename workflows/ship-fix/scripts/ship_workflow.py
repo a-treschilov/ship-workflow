@@ -590,6 +590,7 @@ def repo_transition_access():
         pending_repo_recovery=pending_repo_recovery,
         pending_slice_repo_recovery=pending_slice_repo_recovery,
         pending_slice_plan_gap=pending_slice_plan_gap,
+        pending_slice_failed_check=pending_slice_failed_check,
         phase_binding_recovery=phase_binding_recovery,
         preflight=preflight,
         pre_review_retry_proof=pre_review_retry_proof,
@@ -661,6 +662,7 @@ def slice_transition_access():
         pending_repo_recovery=pending_repo_recovery,
         pending_slice_repo_recovery=pending_slice_repo_recovery,
         pending_slice_plan_gap=pending_slice_plan_gap,
+        pending_slice_failed_check=pending_slice_failed_check,
         predecessor_provenance=predecessor_provenance,
         read_policy=read_policy,
         recheck_pre_review=recheck_pre_review,
@@ -2219,6 +2221,22 @@ def pending_slice_plan_gap(contract_path, repo):
     return _load_internal("slice_plan_gap_reservation").pending(contract_path, repo, workflow=access)
 
 
+def pending_slice_failed_check(contract_path, repo):
+    value = contract(contract_path)
+    if repo not in value.get("slice_schedules", {}):
+        return None
+    rows = history(Path(contract_path).parent / repo, value)
+    if not any(row[2].get("slice_failed_check_reservation") is not None for row in rows):
+        return None
+    return _load_internal("slice_failed_check_reservation").pending(contract_path, repo)
+
+
+def failed_check_boundary(contract_path):
+    access = SimpleNamespace(contract=contract, guarded_resolve=guarded_resolve, guard_path=guard_path,
+                             state=state, _load_internal=_load_internal)
+    return _load_internal("failed_check_lock").hold(contract_path, workflow=access)
+
+
 def slice_plan_gap_access():
     access = slice_repo_recovery_access()
     for name in ("agent_assessment_proof", "historical_agent_assessment_proof", "check_seals", "criteria_for", "event_manifest", "fresh_non_git_inventory",
@@ -2931,7 +2949,8 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         require(not any(row[2].get("slice_failed_check_reservation", {}).get("path") == reference["path"]
                         for row in events[:index] if isinstance(row[2].get("slice_failed_check_reservation"), dict)),
                 "Failed-check authorization was already reserved")
-        allowed = {"sequence", "at", "gate_fix_count", "gate_fix_budget", "slice_failed_check_reservation", "artifact_hashes"}
+        allowed = {"sequence", "at", "gate_fix_count", "gate_fix_budget", "slice_failed_check_reservation",
+                   "slice_failed_check_settlement_paths", "artifact_hashes"}
         require({key: value for key, value in event.items() if key not in allowed}
                 == {key: value for key, value in previous.items() if key not in allowed},
                 "Failed-check reservation changed repository state")
@@ -2943,6 +2962,11 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
                 "Failed-check reservation differs from its predecessor")
         proof = guarded_load(auth["attribution_path"], lineage.value)
         seals = event.get("artifact_hashes", {})
+        # Early reservation events predate settlement seals and remain immutable.
+        settlement = event.get("slice_failed_check_settlement_paths", [])
+        require(isinstance(settlement, list) and all(isinstance(item, str) and item for item in settlement)
+                and settlement == sorted(set(settlement)) and all(path in seals for path in settlement),
+                "Failed-check reservation does not seal its settlement observations")
         require(seals.get(str(previous_path)) == auth["previous_state_sha256"]
                 and seals.get(reference["path"]) == reference["sha256"]
                 and seals.get(auth["attribution_path"]) == auth["attribution_sha256"]
@@ -3340,7 +3364,8 @@ def accept_review_findings(contract_path, value, repo, events, request, final, s
 
 
 def transition(contract_path, repo, request_path, out):
-    return repo_transition_module.transition(contract_path, repo, request_path, out, access=repo_transition_access())
+    with failed_check_boundary(contract_path):
+        return repo_transition_module.transition(contract_path, repo, request_path, out, access=repo_transition_access())
 
 
 def require_run_local(value, root, paths):
@@ -3371,7 +3396,8 @@ def predecessor_provenance(value, repo, contract_path, items, slice_id, final, r
 
 
 def slice_transition(contract_path, repo, slice_id, schedule_path, request_path, out):
-    return slice_transition_module.slice_transition(contract_path, repo, slice_id, schedule_path, request_path, out, access=slice_transition_access())
+    with failed_check_boundary(contract_path):
+        return slice_transition_module.slice_transition(contract_path, repo, slice_id, schedule_path, request_path, out, access=slice_transition_access())
 
 
 def check_accepted_delivery(value, repo, item, event):
@@ -4052,6 +4078,7 @@ def phase_from_record(contract_path, record, out):
         pending_repo_recovery=pending_repo_recovery,
         pending_slice_repo_recovery=pending_slice_repo_recovery,
         pending_slice_plan_gap=pending_slice_plan_gap,
+        pending_slice_failed_check=pending_slice_failed_check,
         repo_retry_dependency_snapshots=repo_retry_dependency_snapshots,
         repo_retry_evidence_context=repo_retry_evidence_context,
         require_unreserved=require_unreserved,
@@ -4066,7 +4093,8 @@ def phase_from_record(contract_path, record, out):
         guarded_sha=guarded_sha,
         guarded_exists=guarded_exists)
     recorder = phase_events.PhaseRecorder(state, _artifact_access, slicer, VERSION, END_REASONS, access)
-    return recorder.phase_from_record(contract_path, record, out)
+    with failed_check_boundary(contract_path):
+        return recorder.phase_from_record(contract_path, record, out)
 
 
 def digest_access():

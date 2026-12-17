@@ -40,6 +40,7 @@ class SliceTransitionAccess(NamedTuple):
     pending_repo_recovery: Any
     pending_slice_repo_recovery: Any
     pending_slice_plan_gap: Any
+    pending_slice_failed_check: Any
     predecessor_provenance: Any
     read_policy: Any
     recheck_pre_review: Any
@@ -472,6 +473,8 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
         inherited_seals = event.get("artifact_hashes", {})
     request = guarded_load(absolute_file(request_path, value), value)
     require(isinstance(request, dict), "Slice request must be an object")
+    require(not access.pending_slice_failed_check(contract_path, repo),
+            "A failed-check repair reserves this repository")
     reserved = access.pending_slice_repo_recovery(contract_path, repo)
     if reserved:
         candidate_path = request.get("integration_path") or previous.get("integration_path")

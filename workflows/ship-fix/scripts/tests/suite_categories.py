@@ -31,6 +31,7 @@ UNIT = frozenset({
     "test_autonomous_slicer_unit",
     "test_codex_telemetry_unit",
     "test_contract_policy_unit",
+    "test_direct_check_boundary_unit",
     "test_fix_amendment_recheck",
     "test_fix_amendment_unit",
     "test_failed_check_history_unit",

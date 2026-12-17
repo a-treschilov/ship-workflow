@@ -504,9 +504,23 @@ attribution and affected dependent slices. Automatic author repair for this part
 available; retain the run and its budgets until that capability is available. Internal failed-check repair
 authorization binds the original user authorization, exact attributed paths, authors and dependency order. A
 reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
-the authorization and underlying observation. Repeated reservation requests join the same event. While such a
+the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event. While such a
 reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check
-or author operation. A terminal state remains available to the normal terminal lifecycle.
+or author operation; direct lifecycle transitions, new phases and edit preparation also reject competing work.
+Reservation and edit preparation share a boundary lock, and reservation requires prior author phases to have
+settled or to have the corresponding confirmed pre-intent retirement proof. A terminal state remains available to
+the normal terminal lifecycle. Direct check execution publishes a run-local start and completion boundary. A
+missing completion boundary prevents reservation unless a bound enclosing operation's guardian independently
+confirms that its process group exited; an unbound or uncertain operation remains blocked. Process-group exit does
+not establish that a descendant which changed its group or session has exited. The current internal reservation
+proof does not cover that case. New reservations are therefore refused until descendant containment or equivalent
+independent evidence is available; they do not consume a repair attempt.
+Direct commands that actually start a subprocess currently leave this boundary open: a returned leader alone does
+not establish that descendants have stopped. Consequently an unbound direct check can prevent this reservation
+even after the command returns; retain the run until completion can be independently established.
+For a prepared failed-check reservation, the artifact helper can initialize the selected original author's task
+with the attributed paths as its write scope and the original first-touch files. This is task preparation only;
+the helper rejects author execution until the corresponding operation and verification path is implemented.
 
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,

@@ -521,12 +521,18 @@ For an integrated sliced repository, failed pre-review and gate checks dispatch 
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet
 authorize an author operation from it. The internal `slice_failed_check_authorization.py` binds the original
-authorization, owner, narrow path scope and dependent order; `slice_failed_check_reservation.py` can record one
-gate-fix budget reservation against that proof. These helpers do not dispatch a writer or complete the repair.
+authorization, owner, narrow path scope and dependent order; `slice_failed_check_reservation.py` validates the
+proposed budget reservation but refuses new reservations until descendant containment is independently established.
+These helpers do not dispatch a writer or complete the repair.
 `slice_failed_check_checkpoint.py` binds the reserved operation to the selected original author, source and
 accepted sibling states, and rejects an out-of-order slice before publishing its checkpoint.
 `slice_failed_check_dispatch.py` derives the task and prompt from that evidence while preserving the original
-first-touch files; operation dispatch and result verification remain to be connected.
+first-touch files; `ship_artifacts.py init-task` validates the narrow task against that derivation. Operation dispatch
+and result verification remain to be connected. A guardian's process-group exit alone does not establish that an
+escaped descendant exited, so the current internal reservation cannot consume budget without stronger containment
+or independent evidence.
+`slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
+publish a phase or authorize retry attempts.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.

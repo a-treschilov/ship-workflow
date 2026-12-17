@@ -21,6 +21,7 @@ class PhaseAccess(NamedTuple):
     pending_repo_recovery: Callable[..., Any]
     pending_slice_repo_recovery: Callable[..., Any]
     pending_slice_plan_gap: Callable[..., Any]
+    pending_slice_failed_check: Callable[..., Any]
     repo_retry_dependency_snapshots: Callable[..., Any]
     repo_retry_evidence_context: Callable[..., Any]
     require_unreserved: Callable[..., Any]
@@ -139,6 +140,11 @@ class PhaseRecorder:
             "Wrong telemetry run/workflow",
         )
         self.state.require(record.get("event") in {"phase-start", "phase-end"}, "Invalid phase event")
+        if record.get("event") == "phase-start":
+            repos = value.get("repos", []) if record.get("repo") is None else [record.get("repo")]
+            if all(repo in value.get("repos", []) for repo in repos):
+                self.state.require(not any(self.access.pending_slice_failed_check(contract_path, repo) for repo in repos),
+                                   "A failed-check repair reserves this repository")
         self.state.require(
             record.get("phase")
             in {

@@ -66,6 +66,7 @@ class RepoTransitionAccess(NamedTuple):
     pending_repo_recovery: Any
     pending_slice_repo_recovery: Any
     pending_slice_plan_gap: Any
+    pending_slice_failed_check: Any
     phase_binding_recovery: Any
     preflight: Any
     pre_review_retry_proof: Any
@@ -544,6 +545,8 @@ def transition(contract_path, repo, request_path, out, *, access):
     budget_limit, applied_grants = review_budget(events, contract_path, value, repo, gate_lineage=lineage)
     request = guarded_load(absolute_file(request_path, value), value)
     require(isinstance(request, dict), "Transition request must be an object")
+    require(not access.pending_slice_failed_check(contract_path, repo) or request.get("status") in access.TERMINAL,
+            "A failed-check repair reserves this repository")
     slice_reservation = access.pending_slice_repo_recovery(contract_path, repo)
     if slice_reservation:
         recovery_path = request.get("slice_repair_recovery_path")

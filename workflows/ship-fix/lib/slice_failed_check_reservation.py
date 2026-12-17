@@ -21,6 +21,141 @@ def require_eligible(value, *, workflow):
                      "Failed-check reservation requires autonomous operation-bound slice authors")
 
 
+def retired_writer(contract, value, repo, start, identifier, *, workflow, journal, agent):
+    """Accept only the existing stage-specific proof of a launch retired before intent."""
+    phase, slice_id, action = start.get("phase"), start.get("slice_id"), start.get("action")
+    previous = start.get("previous_state_path")
+    checkpoint, digest = start.get("integration_checkpoint_path"), start.get("integration_checkpoint_sha256")
+    if phase == "implement" and slice_id:
+        name, args = "slice_author_preintent", (contract, value, repo, slice_id, identifier)
+    elif phase == "implement":
+        name, args = "author_preintent_retry", (contract, value, repo, identifier, previous)
+    elif phase == "review-fix" and action == "integration-fix" and slice_id and checkpoint and digest:
+        saved = workflow.guarded_load(checkpoint, value)
+        auth = workflow.guarded_load(saved["authorization_path"], value)
+        name = "slice_plan_gap_preintent" if auth.get("kind") == "autonomous-slice-plan-gap-v1" else "slice_repo_preintent"
+        args = (contract, value, repo, slice_id, identifier, checkpoint, digest)
+    elif phase == "review-fix" and action == "plan-gap" and not slice_id:
+        name, args = "gate_author_preintent", (contract, value, repo, identifier, previous, "plan-gap")
+    elif phase == "review-fix" and slice_id:
+        name, args = "slice_repair_preintent", (contract, value, repo, slice_id, identifier, previous)
+    elif phase == "review-fix":
+        name, args = "repair_preintent_retry", (contract, value, repo, identifier, previous)
+    elif phase == "gate-fix" and slice_id:
+        name, args = "slice_gate_preintent", (contract, value, repo, slice_id, identifier, previous,
+                                               start.get("gate_reservation_state_path"))
+    elif phase == "gate-fix":
+        name, args = "gate_author_preintent", (contract, value, repo, identifier, previous, "gate-fix")
+    else:
+        return None
+    module = load(name)
+    if name == "gate_author_preintent":
+        marker = module.paths(contract, repo, identifier, args[-1])[0]
+    elif name == "repair_preintent_retry":
+        marker = module.paths(contract, repo, identifier)[0]
+    else:
+        marker = module.paths(contract, identifier)[0]
+    workflow.guard_path(marker, value)
+    if not workflow.guarded_exists(marker, value):
+        return None
+    return module.validate(*args, workflow=workflow, journal=journal, agent=agent)
+
+
+def require_settled_writers(contract, value, repo, *, workflow, journal, agent):
+    """Never reserve over an author whose phase has no recorded end boundary."""
+    evidence = []
+    operations = contract.parent / "operations"
+    workflow.guard_path(operations, value)
+    if workflow.guarded_exists(operations, value):
+        for name in workflow.guarded_names(operations, value):
+            if not name.startswith("direct-check-") or not name.endswith("-start.json"):
+                continue
+            path = operations / name
+            start = workflow.guarded_load(path, value)
+            workflow.require(isinstance(start, dict), "Invalid direct-check boundary")
+            if start.get("repo") != repo:
+                continue
+            identifier = start.get("id")
+            workflow.require(isinstance(identifier, str) and name == identifier + "-start.json"
+                             and start.get("schema_version") == 1 and start.get("run_id") == value["run_id"],
+                             "Invalid direct-check boundary")
+            end_path = operations / (identifier + "-end.json")
+            workflow.guard_path(end_path, value)
+            if not workflow.guarded_exists(end_path, value) and load("direct_check_boundary").confirmed_exit(
+                    contract, value, repo, start, workflow=workflow, journal=journal):
+                outer = start["origin"]["operation_id"]
+                is_author = start["origin"].get("kind") == "author"
+                suffixes = (("-task.json", "-role.json") if is_author else ("-gate-task.json",)) + (
+                    "-intent.json", "-process.json", "-process-end.json", "-stdout", "-stderr")
+                evidence.extend([str(path), *(str(operations / (outer + suffix)) for suffix in suffixes)])
+                if is_author:
+                    evidence.append(str(contract.parent / "telemetry" / (outer + "-start.json")))
+                result_path = operations / (outer + "-result.json")
+                if workflow.guarded_exists(result_path, value):
+                    evidence.append(str(result_path))
+                continue
+            workflow.require(workflow.guarded_exists(end_path, value), "A direct check is not settled")
+            end = workflow.guarded_load(end_path, value)
+            workflow.require(isinstance(end, dict) and end.get("schema_version") == 1 and end.get("id") == identifier
+                             and end.get("start_sha256") == workflow.guarded_sha(path, value)
+                             and end.get("status") in {"returned", "returned-error"},
+                             "A direct check has no valid completion boundary")
+            evidence.extend((str(path), str(end_path)))
+    telemetry = contract.parent / "telemetry"
+    workflow.guard_path(telemetry, value)
+    if not workflow.guarded_exists(telemetry, value):
+        return sorted(set(evidence))
+    for name in workflow.guarded_names(telemetry, value):
+        if not name.endswith("-start.json"):
+            continue
+        path = telemetry / name
+        start = workflow.guarded_load(path, value)
+        if (not isinstance(start, dict) or start.get("event") != "phase-start"
+                or start.get("repo") != repo or start.get("phase") not in {"implement", "review-fix", "gate-fix"}):
+            continue
+        identifier = start.get("phase_id")
+        workflow.require(isinstance(identifier, str) and name == identifier + "-start.json",
+                         "Invalid author phase boundary")
+        end_path = telemetry / (identifier + "-end.json")
+        workflow.guard_path(end_path, value)
+        if not workflow.guarded_exists(end_path, value):
+            retired = retired_writer(contract, value, repo, start, identifier, workflow=workflow, journal=journal, agent=agent)
+            if retired:
+                evidence.extend(retired)
+                continue
+        workflow.require(workflow.guarded_exists(end_path, value), "An author operation is not settled")
+        end = workflow.guarded_load(end_path, value)
+        workflow.require(isinstance(end, dict) and end.get("event") == "phase-end"
+                         and end.get("phase_id") == identifier and end.get("repo") == repo
+                         and end.get("phase") == start["phase"]
+                         and end.get("start_sha256") == workflow.guarded_sha(path, value),
+                         "An author operation has no valid end boundary")
+        evidence.extend((str(path), str(end_path)))
+        task_path = operations / (identifier + "-task.json")
+        workflow.guard_path(task_path, value)
+        workflow.require(workflow.guarded_exists(task_path, value),
+                         "An author phase without a bound operation cannot prove process exit")
+        observed = agent.inspect(contract.parent / "operations", identifier, recorded_end=end)
+        workflow.require(observed.get("status") in {"result", "recovered-result", "process-failed", "invalid-result"}
+                         or (observed.get("status") == "incomplete-result"
+                             and observed.get("process", {}).get("status") == "exited"),
+                         "An author operation is not confirmed complete")
+        operation_evidence = workflow.agent_operation_seals(str(contract), value, end)
+        workflow.require(operation_evidence, "Settled author operation lacks sealed evidence")
+        evidence.extend(operation_evidence)
+    return sorted(set(evidence))
+
+
+def require_descendant_containment():
+    """Fail closed until an independently verifiable process-tree boundary exists.
+
+    The current guardian observes a process group, which does not include children
+    that create another group or session. A group exit therefore cannot authorize
+    a new writer. No supported containment proof exists yet.
+    """
+    raise ValueError("Failed-check repair cannot reserve until descendant process containment is confirmed")
+
+
 def pending(contract_path, repo, *, attribution=None):
     """Return the currently reserved attempt after auditing its complete history."""
     attribution = attribution or load("slice_failed_check_attribution")
@@ -103,7 +238,8 @@ def reserve(project, contract_path, repo, attribution_path, attribution_sha, *, 
     with ExitStack() as stack:
         for descriptor in journal.acquire_repository_locks(locks, deadline=deadline.isoformat() if deadline else None):
             stack.callback(os.close, descriptor)
-        with workflow.prepare_run_artifact(str(contract), repo):
+        with workflow.prepare_run_artifact(str(contract), repo), load("failed_check_lock").hold(
+                contract, workflow=workflow, deadline=deadline):
             value = workflow.contract(str(contract))
             require_eligible(value, workflow=workflow)
             auth = load("slice_failed_check_authorization").verify_historical(contract, repo, authorized["path"],
@@ -130,8 +266,11 @@ def reserve(project, contract_path, repo, attribution_path, attribution_sha, *, 
                                  "Slice changed before failed-check reservation")
             workflow.check_related_budgets(value, repo, str(contract))
             audited = workflow.validate_history(str(contract), repo)
+            settled = require_settled_writers(contract, value, repo, workflow=workflow, journal=journal,
+                                              agent=attribution.phase.agent_operation)
             budget = dict(audited["gate_fix_budget"])
             workflow.require(budget["remaining_attempts"] > 0, "Gate-fix budget exhausted")
+            require_descendant_containment()
             workflow.require(previous.get("gate_fix_count", 0) == budget["current_used_attempts"],
                              "Repository gate-fix counter differs from the audited budget")
             count = budget["current_used_attempts"] + 1
@@ -140,9 +279,10 @@ def reserve(project, contract_path, repo, attribution_path, attribution_sha, *, 
             budget["remaining_attempts"] = max(0, budget["limit"] - budget["cumulative_used_attempts"])
             proof = workflow.guarded_load(auth["attribution_path"], value)
             seals = workflow.extend_seals(value, previous, [str(previous_path), authorized["path"],
-                                          auth["attribution_path"], *proof["artifact_hashes"]], None)
+                                          auth["attribution_path"], *proof["artifact_hashes"], *settled], None)
             event = {**previous, "sequence": len(events) + 1, "at": datetime.now(timezone.utc).isoformat(),
                      "gate_fix_count": count, "gate_fix_budget": budget, "slice_failed_check_reservation": reference,
+                     "slice_failed_check_settlement_paths": settled,
                      "artifact_hashes": seals}
             output = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")
             workflow.guard_path(output, value)

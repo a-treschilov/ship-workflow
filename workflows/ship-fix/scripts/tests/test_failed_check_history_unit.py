@@ -4,7 +4,7 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location("ship_test_failed_check_history",
@@ -23,6 +23,10 @@ def require(condition, message):
 
 
 class FailedCheckHistoryTests(unittest.TestCase):
+    def test_group_exit_alone_cannot_authorize_new_reservation(self):
+        with self.assertRaisesRegex(ValueError, "descendant process containment"):
+            reservation.require_descendant_containment()
+
     def test_reservation_requires_the_same_policy_as_history_audit(self):
         eligible = {"autonomy": {}, "telemetry_policy": {"agent_slice_implementation_required": True}}
         reservation.require_eligible(eligible, workflow=SimpleNamespace(require=require))
@@ -30,6 +34,49 @@ class FailedCheckHistoryTests(unittest.TestCase):
                       {"telemetry_policy": {"agent_slice_implementation_required": True}}):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 reservation.require_eligible(value, workflow=SimpleNamespace(require=require))
+
+    def test_retired_writers_use_stage_specific_evidence_and_live_validation(self):
+        workflow = SimpleNamespace(guard_path=Mock(), guarded_exists=Mock(return_value=True),
+                                   guarded_load=Mock(side_effect=[{"authorization_path": "/auth"},
+                                                                  {"kind": "autonomous-slice-plan-gap-v1"}]))
+        journal, agent = object(), object()
+        cases = [({"phase": "implement", "slice_id": "a"}, "slice_author_preintent"),
+                 ({"phase": "implement", "previous_state_path": "/s"}, "author_preintent_retry"),
+                 ({"phase": "review-fix", "slice_id": "a", "action": "integration-fix",
+                   "integration_checkpoint_path": "/checkpoint", "integration_checkpoint_sha256": "sha"},
+                  "slice_plan_gap_preintent"),
+                 ({"phase": "review-fix", "action": "plan-gap", "previous_state_path": "/s"}, "gate_author_preintent"),
+                 ({"phase": "review-fix", "slice_id": "a", "previous_state_path": "/s"}, "slice_repair_preintent"),
+                 ({"phase": "review-fix", "previous_state_path": "/s"}, "repair_preintent_retry"),
+                 ({"phase": "gate-fix", "slice_id": "a", "previous_state_path": "/s",
+                   "gate_reservation_state_path": "/r"}, "slice_gate_preintent"),
+                 ({"phase": "gate-fix", "previous_state_path": "/s"}, "gate_author_preintent")]
+        for start, expected in cases:
+            module = SimpleNamespace(paths=Mock(return_value=(Path("/retired"),)), validate=Mock())
+            with self.subTest(start=start), patch.object(reservation, "load", return_value=module) as loader:
+                self.assertTrue(reservation.retired_writer(Path("/run/contract.json"), {}, "repo", start, "id",
+                                                           workflow=workflow, journal=journal, agent=agent))
+                loader.assert_called_once_with(expected)
+                self.assertEqual({"workflow": workflow, "journal": journal, "agent": agent}, module.validate.call_args.kwargs)
+
+    def test_manual_end_cannot_prove_author_process_exit(self):
+        root = Path("/run")
+        start = {"event": "phase-start", "phase": "review-fix", "phase_id": "manual", "repo": "repo"}
+        end = {"event": "phase-end", "phase": "review-fix", "phase_id": "manual", "repo": "repo",
+               "status": "passed", "start_sha256": "start-hash"}
+        files = {str(root / "telemetry" / "manual-start.json"): start,
+                 str(root / "telemetry" / "manual-end.json"): end}
+        workflow = SimpleNamespace(guard_path=Mock(), guarded_exists=lambda path, value: str(path) in files
+                                   or str(path) == str(root / "telemetry"),
+                                   guarded_names=lambda path, value: ["manual-start.json"],
+                                   guarded_load=lambda path, value: files[str(path)],
+                                   guarded_sha=lambda path, value: "start-hash", require=require)
+        agent = SimpleNamespace(inspect=Mock())
+        for policy in ({}, {"agent_repair_required": True}):
+            with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, "without a bound operation"):
+                reservation.require_settled_writers(root / "contract.json", {"telemetry_policy": policy}, "repo",
+                                                     workflow=workflow, journal=object(), agent=agent)
+        agent.inspect.assert_not_called()
 
     def test_budget_grant_cannot_inject_reservation_into_ready_state(self):
         names = ("absolute_file", "accept_review_findings", "audit_review_deferral", "guarded_load", "manifest",
