@@ -837,12 +837,15 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("unavailable", result["status"], result)
 
     def test_unstarted_recovery_probe_survives_controller_restart(self):
+        counter = self.project / "restart-probe-count"
         self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
                               "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
                               "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
                               "recovery_retries": 2, "deadline_seconds": 86400}
+        code = ("import pathlib; p=pathlib.Path(" + repr(str(counter)) + "); "
+                "p.write_text(p.read_text()+'x' if p.exists() else 'x'); raise SystemExit(7)")
         self.c["required_gates"]["api"][0]["recovery_probe"] = {
-            "argv": [sys.executable, "-I", "-B", "-c", "raise SystemExit(7)"], "unavailable_exit_code": 7}
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
         self.reviewed("raise SystemExit(1)")
         failed = self.finish()
         self.assertEqual("blocked", failed["status"], failed)
@@ -869,6 +872,10 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
              patch.object(gates.journal, "start_worker", side_effect=RuntimeError("controller stopped")):
             with self.assertRaisesRegex(RuntimeError, "controller stopped"):
                 probe.observe(*args)
+        before_count = counter.read_text()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            concurrent = list(pool.map(lambda _: probe.observe(*args), range(6)))
+        self.assertTrue(all(item["status"] in {"running", "unavailable"} for item in concurrent), concurrent)
         end = time.monotonic() + 30
         while time.monotonic() < end:
             result = probe.observe(*args)
@@ -876,6 +883,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                 break
             time.sleep(.05)
         self.assertEqual("unavailable", result["status"], result)
+        self.assertEqual(before_count + "x", counter.read_text())
         task = json.loads((self.run / "operations" / (result["operation"] + "-recovery-probe-task.json")).read_text())
         self.assertEqual(original_deadline.isoformat(), task["deadline"])
 
