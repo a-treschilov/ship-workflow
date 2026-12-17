@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
@@ -290,6 +291,31 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                  "at": datetime.now(timezone.utc).isoformat()}
         task = dispatch.task_for(self.contract, value, "api", "a", identifier, prepared["path"], prepared["sha256"],
                                  granted["record"], workflow=workflow)
+        assignment = dispatch.prepare(self.contract, "api", "a", "codex", attribution=attribution)
+        self.assertEqual("ready", assignment["status"])
+        self.assertEqual("author-a", assignment["session_id"])
+        self.assertEqual(identifier, assignment["phase_id"])
+        self.assertEqual(task, assignment["task"])
+        self.assertIn('"write_scope": ["a.txt"]', assignment["prompt"])
+        original_contract = attribution.workflow.contract
+        for suffix in (".lock", "-role.json", "-task.json"):
+            excluded = self.run / "operations" / (assignment["original_phase_id"] + suffix)
+            original_open, opened = os.open, []
+            def inherited_contract(*args, **kwargs):
+                return attribution.workflow.with_read_policy(original_contract(*args, **kwargs),
+                    ((str(excluded.parent), (excluded.name,)),))
+            def tracked_open(path, *args, **kwargs):
+                if str(path) == excluded.name:
+                    opened.append(str(path))
+                return original_open(path, *args, **kwargs)
+            with self.subTest(excluded=excluded.name), \
+                 patch.object(attribution.workflow, "contract", side_effect=inherited_contract), \
+                 patch("os.open", new=tracked_open):
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    dispatch.prepare(self.contract, "api", "a", "codex", attribution=attribution)
+                self.assertFalse(opened, "Excluded original operation artifact was opened")
+        with self.assertRaisesRegex(ValueError, "original author result is unavailable"):
+            dispatch.prepare(self.contract, "api", "a", "claude", attribution=attribution)
         original_author = workflow.history(self.run / "api/slices/a")[0][2]
         original_task = json.loads(Path(original_author["implementation_task_path"]).read_text())
         task_check = subprocess.run([sys.executable, "-I", "-B", str(self.project / ".agents/workflows/ship-fix/scripts/ship_artifacts.py"),

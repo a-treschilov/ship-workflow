@@ -541,7 +541,9 @@ These helpers do not dispatch a writer or complete the repair.
 `slice_failed_check_checkpoint.py` binds the reserved operation to the selected original author, source and
 accepted sibling states, and rejects an out-of-order slice before publishing its checkpoint.
 `slice_failed_check_dispatch.py` derives the task and prompt from that evidence while preserving the original
-first-touch files; `ship_artifacts.py init-task` validates the narrow task against that derivation. Operation dispatch
+first-touch files. Its preparation also verifies the original author operation and current checkpoint before returning
+the proposed assignment; this preparation does not authorize or start a worker. `ship_artifacts.py init-task`
+validates the narrow task against that derivation. Operation dispatch
 and result verification remain to be connected. A guardian's process-group exit alone does not establish that an
 escaped descendant exited, so the current internal reservation cannot consume budget without stronger containment
 or independent evidence.

@@ -1,8 +1,92 @@
-"""Derive a scoped task and prompt for the original failed-check author."""
+"""Prepare a scoped task and prompt for the original failed-check author."""
 
+import importlib.util
 import json
 from pathlib import Path
 import re
+
+
+def load(name):
+    source = Path(__file__).with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location("ship_failed_check_dispatch_" + name, source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def prepare(contract_path, repo, slice_id, host, *, attribution):
+    """Authenticate the original author and derive the next reserved assignment.
+
+    A ready assignment alone does not publish an author phase or start a worker.
+    """
+    workflow, agent = attribution.workflow, attribution.phase.agent_operation
+    contract = Path(contract_path)
+    workflow.require(contract.is_absolute() and contract.name == "contract.json"
+                     and host in {"codex", "claude"}, "Invalid failed-check author preparation")
+    value = workflow.contract(str(contract))
+    workflow.state.relative_path(repo)
+    workflow.state.relative_path(slice_id)
+    rows = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+    workflow.require(rows, "Failed-check original author history is missing")
+    original_id = rows[0][2].get("implementation_phase_id")
+    workflow.require(isinstance(original_id, str), "Failed-check original author phase is missing")
+    agent.operation_journal.validate_identifier(original_id)
+    operations = contract.parent / "operations"
+    for path in (contract, *(operations / (original_id + suffix) for suffix in
+            (".lock", "-task.json", "-role.json", "-dispatch.json", "-intent.json", "-result.json",
+             "-process.json", "-process-end.json", "-stdout", "-stderr")),
+            *(contract.parent / "telemetry" / (original_id + suffix) for suffix in ("-start.json", "-end.json"))):
+        workflow.guard_path(path, value)
+    for name in ("slice_failed_check_checkpoint", "slice_failed_check_authorization"):
+        workflow.guard_path(Path(__file__).with_name(name + ".py"), value)
+    prepared = load("slice_failed_check_checkpoint").publish(contract, repo, slice_id, attribution=attribution)
+    checkpoint = prepared["record"]
+    if checkpoint["mode"] != "repair":
+        return {**prepared, "status": "dependency-recheck"}
+    auth = load("slice_failed_check_authorization").verify_historical(
+        contract, repo, checkpoint["authorization_path"], checkpoint["authorization_sha256"], attribution=attribution)
+    evidence_path = auth["attribution_path"]
+    workflow.guard_path(evidence_path, value)
+    workflow.require(workflow.guarded_sha(evidence_path, value) == auth["attribution_sha256"],
+                     "Failed-check attribution changed before author preparation")
+    evidence = workflow.guarded_load(evidence_path, value)
+    rows = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+    workflow.require(rows and rows[0][2].get("author_agent_id") == checkpoint["author_agent_id"],
+                     "Failed-check author differs from the original author")
+    workflow.require(rows[0][2].get("implementation_phase_id") == original_id,
+                     "Failed-check original author phase changed")
+    for path in (contract, operations / (original_id + "-task.json"), operations / (original_id + "-role.json"),
+                 contract.parent / "telemetry" / (original_id + "-start.json")):
+        workflow.guard_path(path, value)
+    saved_task = workflow.guarded_load(operations / (original_id + "-task.json"), value)
+    workflow.require(isinstance(saved_task, dict) and saved_task.get("session_id") is None
+                     and isinstance(saved_task.get("cwd"), str) and Path(saved_task["cwd"]).is_absolute(),
+                     "Failed-check original author task is invalid")
+    workflow.guard_path(Path(saved_task["cwd"]), value)
+    original = agent.load_task(operations, original_id, check_live_role=False)
+    workflow.require(original == saved_task, "Failed-check original author task changed")
+    end_path = contract.parent / "telemetry" / (original_id + "-end.json")
+    workflow.guard_path(end_path, value)
+    end = workflow.guarded_load(end_path, value)
+    observed = agent.inspect(operations, original_id, recorded_end=end, read_policy=lambda _: workflow.read_policy(value))
+    workflow.require(original.get("role") == "implementer" and original.get("host") == host
+                     and end.get("status") == "passed" and end.get("agent_id") == checkpoint["author_agent_id"]
+                     and observed.get("status") in {"result", "recovered-result"}
+                     and observed.get("agent", {}).get("status") == "completed"
+                     and observed["agent"].get("session_id") == checkpoint["author_agent_id"],
+                     "Failed-check original author result is unavailable")
+    identifier = "auto-slice-failed-check-" + prepared["sha256"]
+    task_path = contract.parent / "tasks" / (identifier + ".json")
+    task = task_for(contract, value, repo, slice_id, identifier, prepared["path"], prepared["sha256"], auth,
+                    workflow=workflow)
+    prompt = bound_prompt(value, repo, slice_id, task_path, prepared["path"], prepared["sha256"], checkpoint,
+                          auth, evidence, workflow=workflow)
+    current = load("slice_failed_check_checkpoint").verify_current(contract, repo, slice_id, prepared["path"],
+                                                                    prepared["sha256"], attribution=attribution)
+    workflow.require(current == checkpoint, "Failed-check checkpoint changed during author preparation")
+    return {**prepared, "status": "ready", "phase_id": identifier, "session_id": checkpoint["author_agent_id"],
+            "original_phase_id": original_id, "role_sha256": original["role_sha256"], "task_path": str(task_path),
+            "task": task, "prompt": prompt}
 
 
 def task_for(contract_path, value, repo, slice_id, identifier, checkpoint_path, checkpoint_sha, auth, *, workflow):
