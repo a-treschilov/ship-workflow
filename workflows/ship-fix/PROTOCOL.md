@@ -501,7 +501,12 @@ independent plan-checker against the captured failure logs and source. Its attri
 check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
 their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
 attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
-available; retain the run and its budgets until that capability is available.
+available; retain the run and its budgets until that capability is available. Internal failed-check repair
+authorization binds the original user authorization, exact attributed paths, authors and dependency order. A
+reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
+the authorization and underlying observation. Repeated reservation requests join the same event. While such a
+reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check
+or author operation. A terminal state remains available to the normal terminal lifecycle.
 
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,

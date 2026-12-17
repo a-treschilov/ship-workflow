@@ -2917,6 +2917,49 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
                    and event.get("status") in {"ready", "gates-passed"}
                    and event.get("slice_gate_reservation") is not None
                    and event.get("slice_gate_reservation") != previous.get("slice_gate_reservation"))
+    failed_check_reservation = (index > 0 and event.get("status") == previous.get("status")
+                   and event.get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                   and event.get("slice_failed_check_reservation") is not None
+                   and event.get("slice_failed_check_reservation") != previous.get("slice_failed_check_reservation"))
+    if failed_check_reservation:
+        require(lineage.value.get("autonomy") is not None and not lineage.value.get("from_review")
+                and lineage.value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
+                "Failed-check reservation requires autonomous operation-bound slice authors")
+        reference = event["slice_failed_check_reservation"]
+        require(isinstance(reference, dict) and set(reference) == {"path", "sha256"},
+                "Invalid failed-check reservation")
+        require(not any(row[2].get("slice_failed_check_reservation", {}).get("path") == reference["path"]
+                        for row in events[:index] if isinstance(row[2].get("slice_failed_check_reservation"), dict)),
+                "Failed-check authorization was already reserved")
+        allowed = {"sequence", "at", "gate_fix_count", "gate_fix_budget", "slice_failed_check_reservation", "artifact_hashes"}
+        require({key: value for key, value in event.items() if key not in allowed}
+                == {key: value for key, value in previous.items() if key not in allowed},
+                "Failed-check reservation changed repository state")
+        auth = _load_internal("slice_failed_check_authorization").verify_historical(
+            contract_seal[0], lineage.repo, reference["path"], reference["sha256"])
+        previous_path = events[index - 1][1]
+        require(auth["previous_state_path"] == str(previous_path)
+                and auth["previous_state_sha256"] == guarded_sha(previous_path, lineage.value),
+                "Failed-check reservation differs from its predecessor")
+        proof = guarded_load(auth["attribution_path"], lineage.value)
+        seals = event.get("artifact_hashes", {})
+        require(seals.get(str(previous_path)) == auth["previous_state_sha256"]
+                and seals.get(reference["path"]) == reference["sha256"]
+                and seals.get(auth["attribution_path"]) == auth["attribution_sha256"]
+                and all(seals.get(name) == digest for name, digest in proof["artifact_hashes"].items()),
+                "Failed-check reservation does not seal its evidence")
+        require(timestamp(previous["at"]) <= timestamp(auth["at"]) <= timestamp(event["at"]),
+                "Failed-check reservation predates its authorization")
+        for slice_id, original in auth["starting_slices"].items():
+            rows = history(Path(contract_seal[0]).parent / lineage.repo / "slices" / slice_id, lineage.value)
+            prior_rows = [row for row in rows if timestamp(row[2]["at"]) <= timestamp(event["at"])]
+            require(prior_rows and str(prior_rows[-1][1]) == original["state_path"]
+                    and guarded_sha(prior_rows[-1][1], lineage.value) == original["state_sha256"],
+                    "Failed-check reservation does not bind the current slice state")
+            audited = audit_slice_history(contract_seal[0], lineage.repo, slice_id, strict=True,
+                                          upto_state=original["state_path"])
+            require(audited["state_sha256"] == original["state_sha256"],
+                    "Failed-check reservation does not bind audited slice history")
     if reservation:
         require(lineage.value.get("autonomy") is not None and not lineage.value.get("from_review")
                 and lineage.value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
@@ -2958,7 +3001,7 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         require(slice_audit["state_path"] == reference["slice_state_path"]
                 and slice_audit["state_sha256"] == reference["slice_state_sha256"],
                 "Slice gate reservation does not bind audited slice history")
-    repair = (event["status"] == "edited-unverified" and event.get("action") == "gate-fix"
+    repair = (event["status"] == "edited-unverified" and event.get("action") == "gate-fix" and not failed_check_reservation
               and not event.get("fix_requirement_amendment_applied"))
     if repair:
         require(index > 0, "Gate fix needs a preceding lifecycle state")
@@ -2966,7 +3009,7 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
                            event.get("gate_failure_path"), previous,
                            historical_seals=event.get("artifact_hashes", {}))
     current = event.get("gate_fix_count", 0)
-    require(type(current) is int and current == previous.get("gate_fix_count", 0) + int(repair or reservation),
+    require(type(current) is int and current == previous.get("gate_fix_count", 0) + int(repair or reservation or failed_check_reservation),
             "Historical gate-fix counter is not derived from repair events")
     require(current <= lineage.limit, "Historical local gate-fix budget exceeded")
     budget = lineage.summary(current)
@@ -2974,7 +3017,7 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         require(state.digest(event.get("gate_fix_budget")) == state.digest(budget)
                 and event.get("gate_fix_sources_sha256") == lineage.source_hash(),
                 "Historical gate-fix budget disagrees with audited history")
-        require(not (repair or reservation) or budget["cumulative_used_attempts"] <= lineage.limit,
+        require(not (repair or reservation or failed_check_reservation) or budget["cumulative_used_attempts"] <= lineage.limit,
                 "Historical cumulative gate-fix budget exceeded")
         if index:
             previous_path = str(events[index - 1][1])

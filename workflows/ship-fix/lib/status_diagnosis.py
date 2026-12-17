@@ -43,6 +43,7 @@ def describe(result):
                      "repairable_failures", "diagnostic", "failure", "digest", "precheck",
                      "scenario_observation", "dependency_observation", "check_id", "blocker",
                      "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
+                     "reservation_path", "authorization_path",
                      "handoff_observations", "handoff_path", "handoff_sha256",
                      "diagnostic_path", "descriptor_path", "controller_recovery_path",
                      "gate_path", "publication_path")

@@ -191,6 +191,16 @@ def _step(project, contract, value, host, executable, deadline):
         events = workflow.history(contract.parent / repo, value)
         if events:
             workflow.validate_history(str(contract), repo)
+            latest = events[-1][2]
+            reference = next((row[2].get("slice_failed_check_reservation") for row in reversed(events)
+                              if row[2].get("slice_failed_check_reservation") is not None), None)
+            if isinstance(reference, dict) and latest.get("status") not in workflow.TERMINAL:
+                pending = load("slice_failed_check_reservation").pending(contract, repo)
+                workflow.require(pending is not None, "Failed-check reservation is not auditable")
+                return {"status": "blocked", "repo": repo, "stage": "slice-check-repair",
+                        "reason": "A failed-check repair is reserved; scoped author dispatch is not yet available",
+                        "reservation_path": pending["path"], "authorization_path": reference["path"],
+                        "deadline_at": deadline.isoformat()}
         current = summary.get("current_status")
         if current == "verified":
             latest = events[-1][2]

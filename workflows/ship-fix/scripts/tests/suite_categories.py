@@ -33,6 +33,7 @@ UNIT = frozenset({
     "test_contract_policy_unit",
     "test_fix_amendment_recheck",
     "test_fix_amendment_unit",
+    "test_failed_check_history_unit",
     "test_git_initial_slice_author",
     "test_git_slice_baselines_unit",
     "test_git_slice_inventory",

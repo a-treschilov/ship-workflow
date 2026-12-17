@@ -413,6 +413,7 @@ def worker(config, lock):
                                                     "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",
                                                     "check_id", "blocker", "dependency_observation", "failed_phase_status",
                                                     "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
+                                                    "reservation_path", "authorization_path",
                                                     "preparation_path", "preview_path", "destination_path",
                                                     "indexes_path", "index_candidates", "unresolved_indexes",
                                                     "selection_path", "index_update_paths", "archive_status", "archive_path",

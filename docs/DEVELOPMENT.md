@@ -520,7 +520,12 @@ original multi-repository state binding.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet
-authorize an author operation from it. Test unknown or shared owners, stale logs, mixed retry history and exclusions.
+authorize an author operation from it. The internal `slice_failed_check_authorization.py` binds the original
+authorization, owner, narrow path scope and dependent order; `slice_failed_check_reservation.py` can record one
+gate-fix budget reservation against that proof. These helpers do not dispatch a writer or complete the repair.
+`slice_failed_check_checkpoint.py` binds the reserved operation to the selected original author, source and
+accepted sibling states, and rejects an out-of-order slice before publishing its checkpoint.
+Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix

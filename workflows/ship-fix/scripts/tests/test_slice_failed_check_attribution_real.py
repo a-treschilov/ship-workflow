@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import time
@@ -24,11 +25,16 @@ def load(name):
 integration, gates, review = (load(name) for name in ("autonomous_slice_integration", "autonomous_gates", "autonomous_review"))
 attribution = load("slice_failed_check_attribution")
 proof = load("slice_failed_check_proof")
+authorization = load("slice_failed_check_authorization")
+reservation = load("slice_failed_check_reservation")
+checkpoint = load("slice_failed_check_checkpoint")
 schedule = load("autonomous_schedule")
 
 
 class SliceFailedAttributionTests(AutonomousSliceImplementationTests):
     def prepare_run(self, **kwargs):
+        if getattr(self, "exhaust_gate_budget", False):
+            kwargs["gate_fix_limit"] = 0
         if getattr(self, "fail_early", False):
             marker = self.project / "whole-repo-pre-review"
             kwargs["check_code"] = ("import pathlib,sys; p=pathlib.Path(" + repr(str(marker)) + "); "
@@ -103,11 +109,30 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertIn(str(self.run / "operations" / (retired["phase_id"] + "-worker-stderr")), record["artifact_hashes"])
         self.assertEqual(record, proof.verify(self.contract, "api", result["attribution_path"],
                                               result["attribution_sha256"], attribution=attribution))
+        def publish_authorization():
+            return authorization.publish(self.project, self.contract, "api", result["attribution_path"],
+                                         result["attribution_sha256"], attribution=attribution)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [future.result() for future in (pool.submit(publish_authorization),
+                                                            pool.submit(publish_authorization))]
+        self.assertEqual(first, second)
+        granted = first
+        self.assertEqual("authorized", granted["status"])
+        self.assertEqual({"a": ["a.txt"]}, granted["record"]["write_scopes"])
+        self.assertEqual(["a", "b"], granted["record"]["execution_order"])
+        self.assertEqual("author-a", granted["record"]["starting_slices"]["a"]["author_agent_id"])
+        self.assertEqual(granted, authorization.publish(self.project, self.contract, "api", result["attribution_path"],
+                                                         result["attribution_sha256"], attribution=attribution))
         source = self.repo / "a.txt"
         original = source.read_text()
         source.write_text("subsequent scoped edit\n")
         self.assertEqual(record, proof.verify(self.contract, "api", result["attribution_path"],
                                               result["attribution_sha256"], attribution=attribution))
+        self.assertEqual(granted["record"], authorization.verify_historical(self.contract, "api", granted["path"],
+                                                                            granted["sha256"], attribution=attribution))
+        with self.assertRaises(ValueError):
+            authorization.publish(self.project, self.contract, "api", result["attribution_path"],
+                                  result["attribution_sha256"], attribution=attribution)
         source.write_text(original)
         value = workflow.contract(self.contract)
         ordinary_load = schedule.load
@@ -121,6 +146,72 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertEqual(result["attribution_path"], scheduled["attribution_path"])
         self.assertEqual("slice-check-attribution", scheduled["stage"])
         self.assertEqual(result, self.run_attribution("gates"))
+        def reserve_attempt():
+            return reservation.reserve(self.project, self.contract, "api", result["attribution_path"],
+                                       result["attribution_sha256"], attribution=attribution)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [future.result() for future in (pool.submit(reserve_attempt), pool.submit(reserve_attempt))]
+        self.assertEqual(first, second)
+        self.assertEqual("reserved", first["status"])
+        state = json.loads(Path(first["state_path"]).read_text())
+        self.assertEqual(1, state["gate_fix_count"])
+        self.assertEqual(1, workflow.validate_history(self.contract, "api")["gate_fix_budget"]["current_used_attempts"])
+        self.assertEqual(first, reserve_attempt())
+        pending = reservation.pending(self.contract, "api", attribution=attribution)
+        self.assertEqual(first["state_path"], pending["path"])
+        self.assertEqual(granted["record"], pending["authorization"])
+        self.assertEqual(pending, reservation.verify_historical(self.contract, "api", pending["path"],
+                                                                pending["sha256"], attribution=attribution))
+        prepared = checkpoint.publish(self.contract, "api", "a", attribution=attribution)
+        self.assertEqual("repair", prepared["record"]["mode"])
+        self.assertEqual("author-a", prepared["record"]["author_agent_id"])
+        self.assertEqual(prepared, checkpoint.publish(self.contract, "api", "a", attribution=attribution))
+        self.assertEqual(prepared["record"], checkpoint.verify_current(self.contract, "api", "a", prepared["path"],
+                                                                       prepared["sha256"], attribution=attribution))
+        with self.assertRaises(ValueError):
+            checkpoint.publish(self.contract, "api", "b", attribution=attribution)
+        self.assertFalse((Path(prepared["path"]).parent / "b-source.json").exists())
+        source.write_text("subsequent scoped edit\n")
+        self.assertEqual(prepared["record"], checkpoint.verify_historical(self.contract, "api", "a", prepared["path"],
+                                                                          prepared["sha256"], workflow=workflow))
+        with self.assertRaises(ValueError):
+            checkpoint.verify_current(self.contract, "api", "a", prepared["path"], prepared["sha256"],
+                                      attribution=attribution)
+        source.write_text(original)
+        captured = Path(prepared["record"]["start_manifest"])
+        captured_original = captured.read_bytes()
+        captured.write_text("{}")
+        with self.assertRaises(ValueError):
+            checkpoint.verify_historical(self.contract, "api", "a", prepared["path"], prepared["sha256"], workflow=workflow)
+        captured.write_bytes(captured_original)
+        rows = workflow.history(self.run / "api")
+        inherited = (*rows[-1][:1], Path(first["state_path"] + ".later"), dict(rows[-1][2]))
+        with patch.object(attribution.workflow, "history", return_value=rows + [inherited]), \
+             patch.object(attribution.workflow, "validate_history"), \
+             patch.object(authorization, "verify_historical", return_value=granted["record"]), \
+             patch.object(reservation, "load", return_value=authorization):
+            self.assertEqual(first["state_path"], reservation.pending(self.contract, "api", attribution=attribution)["path"])
+        terminal = (rows[-1][0] + 1, Path(first["state_path"] + ".terminal"), {"status": "blocked"})
+        with patch.object(attribution.workflow, "history", return_value=rows + [terminal]):
+            self.assertIsNone(reservation.pending(self.contract, "api", attribution=attribution))
+        resumed = (terminal[0] + 1, Path(first["state_path"] + ".resumed"), {"status": "reviewed"})
+        with patch.object(attribution.workflow, "history", return_value=rows + [terminal, resumed]), \
+             patch.object(attribution.workflow, "validate_history"), \
+             patch.object(authorization, "verify_historical", return_value=granted["record"]), \
+             patch.object(reservation, "load", return_value=authorization):
+            self.assertEqual(first["state_path"], reservation.pending(self.contract, "api", attribution=attribution)["path"])
+        blocked = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable),
+                                 datetime.now(timezone.utc) + timedelta(seconds=90))
+        self.assertEqual("blocked", blocked["status"], blocked)
+        self.assertEqual("slice-check-repair", blocked["stage"])
+        self.assertEqual(first["state_path"], blocked["reservation_path"])
+        state_path = Path(first["state_path"])
+        original_state = state_path.read_bytes()
+        state["gate_fix_count"] = 0
+        state_path.write_text(json.dumps(state))
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
+        state_path.write_bytes(original_state)
         evidence = json.loads(Path(failed["evidence_paths"]["gate.tests"]).read_text())
         execution = json.loads(Path(evidence["execution_record"]).read_text())
         log = Path(execution["log"])
@@ -128,10 +219,13 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         with self.assertRaises(ValueError):
             proof.verify(self.contract, "api", result["attribution_path"], result["attribution_sha256"], attribution=attribution)
         with self.assertRaises(ValueError):
+            authorization.verify_historical(self.contract, "api", granted["path"], granted["sha256"], attribution=attribution)
+        with self.assertRaises(ValueError):
             self.run_attribution("gates")
 
     def test_independent_pre_review_attribution_binds_failure_and_original_writer(self):
         self.fail_early = True
+        self.exhaust_gate_budget = True
         self.prepare_integrated()
         (self.project / "whole-repo-pre-review").touch()
         failed = self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")
@@ -146,6 +240,11 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertIn(failed["evidence_paths"]["early.tests"], record["artifact_hashes"])
         self.assertEqual(record, proof.verify(self.contract, "api", result["attribution_path"],
                                               result["attribution_sha256"], attribution=attribution))
+        before = workflow.history(self.run / "api")
+        with self.assertRaisesRegex(ValueError, "Gate-fix budget exhausted"):
+            reservation.reserve(self.project, self.contract, "api", result["attribution_path"],
+                                result["attribution_sha256"], attribution=attribution)
+        self.assertEqual(before, workflow.history(self.run / "api"))
 
     def run_step(self, module, args, **kwargs):
         result = module.advance(*args, **kwargs)
