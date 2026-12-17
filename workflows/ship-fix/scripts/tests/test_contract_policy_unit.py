@@ -98,6 +98,37 @@ class ContractPolicyUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "preflight_recovery_retries"):
                     self.validate()
 
+    def test_recovery_budget_is_optional_nonnegative_integer(self):
+        self.assertEqual(["api"], self.validate())
+        for value in (0, 2):
+            self.value["autonomy"]["recovery_retries"] = value
+            self.assertEqual(["api"], self.validate())
+        for value in (True, -1, 1.5, "2"):
+            self.value["autonomy"]["recovery_retries"] = value
+            with self.assertRaisesRegex(ValueError, "recovery_retries"):
+                self.validate()
+
+    def test_check_recovery_probe_is_validated_only_for_opted_in_contracts(self):
+        def check(identifier):
+            return {"id": identifier, "kind": "empirical", "verification": "check", "argv": ["check"]}
+        value = {"autonomy": {"recovery_retries": 2}, "required_gates": {"api": [check("gate")]},
+                 "pre_review_checks": {"api": [check("review")]},
+                 "preflight_checks": {"api": [check("preflight")]}, "required_passes": {"api": ["logic"]}}
+        entry = value["required_gates"]["api"][0]
+        entry["recovery_probe"] = {"argv": ["health"], "unavailable_exit_code": 4}
+
+        def validate():
+            return rules.validate_contract_checks(value, ["api"], set(), state=workflow.state,
+                unique_ids=workflow.unique_ids, store_file=None, guard_path=None, require_local_mode=None,
+                check_command=workflow.check_command)
+
+        validate()
+        entry["recovery_probe"]["unavailable_exit_code"] = 0
+        with self.assertRaisesRegex(ValueError, "unavailable_exit_code"):
+            validate()
+        del value["autonomy"]["recovery_retries"]
+        validate()
+
     def test_cross_repo_checker_policy_requires_a_real_boolean_and_operation_bound_checker(self):
         self.value["telemetry_policy"] = {"repair_phase_required": True, "cross_repo_checker_binding_required": True}
         with self.assertRaisesRegex(ValueError, "operation-bound checker"):

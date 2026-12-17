@@ -13,6 +13,14 @@ spec.loader.exec_module(diagnosis)
 
 
 class StatusDiagnosisTests(unittest.TestCase):
+    def test_running_dependency_reports_the_live_probe_operation(self):
+        result = {"status": "running", "last_result": {"stage": "gates", "phase_id": "failed-check",
+                  "dependency_observation": {"status": "running", "operation": "dependency-probe"}}}
+        diagnostic = diagnosis.describe(result)
+        self.assertEqual("dependency-probe", diagnostic["operation"])
+        self.assertEqual("running", diagnostic["operation_status"])
+        self.assertEqual("observe", diagnostic["next_action"])
+
     def test_running_status_preserves_last_observation_and_budget(self):
         record = {"status": "running", "last_result": {"stage": "pre-review", "repo": "api",
                   "phase_id": "check-1", "reason": "waiting", "observation": {"status": "running"},

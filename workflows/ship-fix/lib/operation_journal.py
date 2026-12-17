@@ -485,7 +485,12 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
             agent = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(agent)
             validate_lock_fds(locks, lock_fds)
-            if identifier.startswith("auto-scenario-"):
+            if identifier.startswith("recovery-probe-") and exists_at(parent, identifier + "-recovery-probe-task.json"):
+                probe_spec = importlib.util.spec_from_file_location("ship_worker_recovery_probe", Path(__file__).with_name("recovery_probe.py"))
+                probe = importlib.util.module_from_spec(probe_spec)
+                probe_spec.loader.exec_module(probe)
+                probe.preflight(policy_contract, identifier, argv, str(cwd), stdin, locks, requested_deadline)
+            elif identifier.startswith("auto-scenario-"):
                 scenario_spec = importlib.util.spec_from_file_location("ship_worker_scenario", Path(__file__).with_name("autonomous_scenario_operation.py"))
                 scenario = importlib.util.module_from_spec(scenario_spec)
                 scenario_spec.loader.exec_module(scenario)

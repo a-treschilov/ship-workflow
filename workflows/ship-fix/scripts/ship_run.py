@@ -112,6 +112,10 @@ def parser():
     recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--reason", required=True, help="Describe the correction that warrants a recheck")
+    recovery = commands.add_parser("recover", help="Record a bounded recovery after correcting a diagnosed blocker")
+    recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
+    recovery.add_argument("--blocker", required=True, help="Blocker identifier reported by status")
+    recovery.add_argument("--reason", required=True, help="Describe the concrete correction")
     return result
 
 
@@ -257,6 +261,12 @@ def main(argv=None):
             running = resume(supervisor, contract)
         return {**running, "contract_path": str(contract), "preparation_status": prepared["status"]}
     contract = contract_path(args.contract)
+    if args.command == "recover":
+        path = Path(__file__).resolve().parent.parent / "lib" / "recovery_ledger.py"
+        spec = importlib.util.spec_from_file_location("ship_run_recovery", path)
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        return ledger.recover(str(contract), args.blocker, args.reason)
     if args.command == "recover-preflight":
         path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_gates.py"
         spec = importlib.util.spec_from_file_location("ship_run_gates", path)

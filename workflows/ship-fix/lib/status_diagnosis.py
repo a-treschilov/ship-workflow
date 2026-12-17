@@ -1,6 +1,7 @@
 """Present the last observed controller result without changing run state."""
 
 from pathlib import Path
+import importlib.util
 
 
 def describe(result):
@@ -10,7 +11,7 @@ def describe(result):
         detail = detail["last_result"]
     budgets = {}
     for name in ("technical_retries", "scope_reconciliation_retries",
-                 "preflight_recovery_retries", "controller_retries"):
+                 "preflight_recovery_retries", "recovery_retries", "controller_retries"):
         used, limit = detail.get(name + "_used"), detail.get(name + "_limit")
         if type(used) is int and type(limit) is int and 0 <= used <= limit:
             budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
@@ -40,11 +41,16 @@ def describe(result):
         action = "inspect-evidence"
     evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
                      "repairable_failures", "diagnostic", "failure", "digest", "precheck",
-                     "scenario_observation", "handoff_observations", "handoff_path", "handoff_sha256",
+                     "scenario_observation", "dependency_observation", "check_id", "blocker",
+                     "handoff_observations", "handoff_path", "handoff_sha256",
                      "diagnostic_path", "descriptor_path", "controller_recovery_path",
                      "gate_path", "publication_path")
     observation = detail.get("observation")
     operation_status = observation.get("status") if isinstance(observation, dict) else detail.get("phase_status")
+    operation = detail.get("phase_id")
+    dependency = detail.get("dependency_observation")
+    if isinstance(dependency, dict) and dependency.get("status") in {"running", "uncertain"}:
+        operation, operation_status = dependency.get("operation"), dependency["status"]
     stage = detail.get("stage")
     if stage is None and result.get("bootstrap_dir") and not result.get("contract_path"):
         stage = "bootstrap"
@@ -53,7 +59,7 @@ def describe(result):
         reason = "Phase " + detail["phase_status"]
     return {"schema_version": 1, "stage": stage, "repo": detail.get("repo"),
             "slice_id": detail.get("slice_id"), "lifecycle_status": detail.get("lifecycle_status"),
-            "operation": detail.get("phase_id"),
+            "operation": operation,
             "operation_status": operation_status, "reason": reason,
             "operation_reason": detail.get("reason"),
             "evidence": {key: detail[key] for key in evidence_keys if key in detail},
@@ -90,6 +96,22 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
     if not contract or not repo:
         return result
     try:
+        value = workflow.contract(str(contract)) if journal is not None and runtime is not None else {}
+        limit = (value.get("autonomy") or {}).get("recovery_retries", 0) if isinstance(value, dict) else 0
+        if limit:
+            spec = importlib.util.spec_from_file_location("ship_status_recovery_ledger", Path(__file__).with_name("recovery_ledger.py"))
+            ledger = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ledger)
+            entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime)
+            diagnostic["budgets"]["recovery_retries"] = {"used": len(entries), "limit": limit,
+                                                          "remaining": limit - len(entries)}
+            blocker = diagnostic["evidence"].get("blocker")
+            matching = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
+            if blocker and result.get("status") == "blocked":
+                if matching and matching[3] and matching[3]["status"] == "available":
+                    diagnostic["next_action"] = "resume"
+                elif len(entries) < limit or (matching and matching[3] is None):
+                    diagnostic["next_action"] = "recover"
         budget = workflow.review_budget_status(str(contract), repo)
         if budget.get("status") != "valid":
             return result

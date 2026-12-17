@@ -1881,13 +1881,16 @@ def retry_evidence_location(contract_path, value, repo, state_hash, group, stage
 
 
 def check_retry_proof(contract_path, value, repo, previous_path, binding, evidence_paths, *, kind):
-    """Bind each retired launch to the successful check evidence directory."""
-    require(isinstance(binding, dict) and set(binding) == {"successful_phase", "retired_phases"}
+    """Bind each retired launch or corrected failure to the successful check."""
+    require(isinstance(binding, dict) and {"successful_phase", "retired_phases"} <= set(binding)
+            and set(binding) <= {"successful_phase", "retired_phases", "recovery_requests"}
             and isinstance(binding["successful_phase"], str), "Invalid check retry binding")
     state_hash = guarded_sha(previous_path, value)
     base = ("auto-pre-review-" if kind == "pre-review" else "auto-gates-") + state_hash
     match = re.fullmatch(re.escape(base) + r"-retry-([1-9][0-9]*)", binding["successful_phase"])
-    require(match is not None and int(match.group(1)) <= value.get("autonomy", {}).get("technical_retries", 0),
+    technical = (value.get("autonomy") or {}).get("technical_retries", 0)
+    recovery_limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
+    require(match is not None and int(match.group(1)) <= technical + recovery_limit,
             "Invalid successful check retry phase")
     expected = [base if number == 0 else base + "-retry-" + str(number) for number in range(int(match.group(1)))]
     require(binding["retired_phases"] == expected, "Check retry history is incomplete")
@@ -1898,10 +1901,24 @@ def check_retry_proof(contract_path, value, repo, previous_path, binding, eviden
     module = _load_internal("preflight_preintent_retry" if kind == "pre-review" else "gate_preintent_retry")
     journal = agent_implementation_proof_module.agent.operation_journal
     facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha)
+    recovered = binding.get("recovery_requests", {})
+    require(isinstance(recovered, dict) and set(recovered) <= set(expected)
+            and ("recovery_requests" not in binding or bool(recovered)), "Invalid check recovery binding")
+    require(len(expected) - len(recovered) <= technical, "Check technical retry budget exceeded")
+    ledger = _load_internal("recovery_ledger") if recovered else None
+    gate_module = ledger.probe.gates_module() if ledger else None
     paths = []
     for identifier in expected:
-        paths += module.validate(contract_path, value, repo, identifier, state_hash,
-                                 workflow=facade, journal=journal, live=False)
+        if identifier in recovered:
+            item = ledger.successful(contract_path, value, repo, state_hash, identifier,
+                                     workflow=gate_module.workflow, journal=gate_module.journal,
+                                     runtime=gate_module.runtime, live=True)
+            require(item is not None and recovered[identifier] == item["request_path"],
+                    "Check recovery does not bind the failed phase")
+            paths += item["paths"]
+        else:
+            paths += module.validate(contract_path, value, repo, identifier, state_hash,
+                                     workflow=facade, journal=journal, live=False)
     return paths
 
 

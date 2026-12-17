@@ -224,9 +224,44 @@ def advance(project_root, contract_path, repo, *, kind="gates", matrix_refresh=N
                                                        0o600, dir_fd=directory)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            return _advance(project, contract, value, repo, kind, matrix_refresh=matrix_refresh)
+            result = _advance(project, contract, value, repo, kind, matrix_refresh=matrix_refresh)
+            return observe_failed_dependencies(contract, value, repo, kind, result)
         finally:
             os.close(fd)
+
+
+def observe_failed_dependencies(contract, value, repo, kind, result):
+    """Observe explicitly declared dependencies before dispatching a source repair."""
+    if (kind not in {"pre-review", "gates"} or result.get("status") != "blocked"
+            or result.get("phase_status") != "failed"
+            or (value.get("autonomy") or {}).get("recovery_retries", 0) <= 0):
+        return result
+    group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+    checks = result.get("checks" if kind == "pre-review" else "gate_results")
+    if not isinstance(checks, dict):
+        return result
+    declared = {item["id"]: item for item in value[group][repo]}
+    events = workflow.history(contract.parent / repo, value)
+    if not events:
+        raise ValueError("Failed check has no current repository state")
+    for check_id in sorted(checks):
+        check, declaration = checks[check_id], declared.get(check_id, {})
+        if (not isinstance(check, dict) or check.get("status") != "failed"
+                or "recovery_probe" not in declaration):
+            continue
+        observation = load("recovery_probe").observe(str(contract), repo, events[-1][1],
+                                                       result["phase_id"], check_id, "before")
+        if observation["status"] == "available":
+            continue
+        if observation["status"] in {"running", "uncertain"}:
+            return {**result, "status": observation["status"], "reason": "Observing failed check dependency",
+                    "dependency_observation": observation, "check_id": check_id}
+        reason = ("Declared check dependency is unavailable" if observation["status"] == "unavailable"
+                  else "Declared check dependency could not be verified")
+        return {**result, "phase_status": "blocked", "failed_phase_status": "failed", "reason": reason,
+                "check_id": check_id, "blocker": observation.get("operation"),
+                "dependency_observation": observation}
+    return result
 
 
 def finish_pre_review(project, contract, value, repo, previous, events, identifier, out_dir, observation, matrix_refresh=None):
@@ -328,9 +363,8 @@ def finish_pre_review(project, contract, value, repo, previous, events, identifi
     base = "auto-pre-review-" + state_hash
     match = re.fullmatch(re.escape(base) + r"-retry-([1-9][0-9]*)", identifier)
     if match:
-        request["pre_review_retry"] = {"successful_phase": identifier,
-            "retired_phases": [base if number == 0 else base + "-retry-" + str(number)
-                               for number in range(int(match.group(1)))]}
+        request["pre_review_retry"] = check_retry_binding(contract, value, repo, state_hash, "pre-review",
+                                                          identifier, int(match.group(1)))
     if matrix_refresh is not None:
         if (not isinstance(matrix_refresh, dict) or matrix_refresh.get("status") != "ready"
                 or not isinstance(matrix_refresh.get("phase_id"), str) or not isinstance(matrix_refresh.get("matrix_path"), str)):
@@ -743,11 +777,13 @@ def record_preflight_recovery(project_root, contract_path, repo, reason):
 
 
 def check_attempt(contract, value, repo, state_hash, *, kind):
-    """Retry only workers confirmed to have failed before publishing intent."""
+    """Select a retry only after a retired launch or a verified correction."""
     limit = value.get("autonomy", {}).get("technical_retries", 0)
+    recovery_limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
     base = ("auto-pre-review-" if kind == "pre-review" else "auto-gates-") + state_hash
     retry = preintent_retry if kind == "pre-review" else gate_preintent_retry
-    for attempt in range(limit + 1):
+    retired = 0
+    for attempt in range(limit + recovery_limit + 1):
         identifier = base if attempt == 0 else base + "-retry-" + str(attempt)
         marker, *_ = retry.paths(contract, identifier)
         runtime.guard(contract, [marker])
@@ -756,7 +792,15 @@ def check_attempt(contract, value, repo, state_hash, *, kind):
         if (review.phase.artifact_exists(marker) and any(item.get("kind") == "static" for item in value[group][repo])
                 and historical_retirement(contract, identifier, flag)):
             return attempt
-        if not review.phase.artifact_exists(marker):
+        if review.phase.artifact_exists(marker):
+            retry.validate(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal)
+            if retired == limit:
+                return attempt
+            retired += 1
+            continue
+        recovered = (load("recovery_ledger").successful(contract, value, repo, state_hash, identifier,
+                        workflow=workflow, journal=journal, runtime=runtime, live=True) if recovery_limit else None)
+        if not recovered:
             for directory in (contract.parent / "telemetry", contract.parent / "operations"):
                 runtime.guard(contract, [directory])
                 if workflow.guarded_exists(directory, value):
@@ -765,10 +809,24 @@ def check_attempt(contract, value, repo, state_hash, *, kind):
                         if match and int(match.group(1)) > attempt:
                             raise ValueError("Check attempt history has a missing earlier boundary")
             return attempt
-        retry.validate(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal)
-        if attempt == limit:
-            return attempt
     raise ValueError("Check retry selection failed")
+
+
+def check_retry_binding(contract, value, repo, state_hash, kind, identifier, attempt):
+    base = ("auto-pre-review-" if kind == "pre-review" else "auto-gates-") + state_hash
+    prior = [base if number == 0 else base + "-retry-" + str(number) for number in range(attempt)]
+    binding = {"successful_phase": identifier, "retired_phases": prior}
+    if (value.get("autonomy") or {}).get("recovery_retries", 0):
+        ledger = load("recovery_ledger")
+        recovered = {}
+        for phase in prior:
+            item = ledger.successful(contract, value, repo, state_hash, phase, workflow=workflow,
+                                     journal=journal, runtime=runtime, live=True)
+            if item:
+                recovered[phase] = item["request_path"]
+        if recovered:
+            binding["recovery_requests"] = recovered
+    return binding
 
 
 def pre_review_attempt(contract, value, repo, state_hash):
@@ -947,9 +1005,8 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
     base = "auto-gates-" + state_hash
     match = re.fullmatch(re.escape(base) + r"-retry-([1-9][0-9]*)", identifier)
     if match:
-        request["gate_retry"] = {"successful_phase": identifier,
-            "retired_phases": [base if number == 0 else base + "-retry-" + str(number)
-                               for number in range(int(match.group(1)))]}
+        request["gate_retry"] = check_retry_binding(contract, value, repo, state_hash, "gates",
+                                                    identifier, int(match.group(1)))
     runtime.guard(contract, [request_path])
     review.review.publish_once(request_path, request)
     out = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")

@@ -1,0 +1,237 @@
+"""Serialize and audit bounded same-run dependency recovery requests."""
+
+import fcntl
+import importlib.util
+import os
+from pathlib import Path
+import re
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("ship_recovery_ledger_" + name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+probe = load("recovery_probe")
+
+
+def paths(contract, number):
+    root = Path(contract).parent / "operations"
+    return (root / ("same-run-recovery-" + str(number) + "-request.json"),
+            root / ("same-run-recovery-" + str(number) + "-result.json"))
+
+
+def observation(contract, value, identifier, expected_status, *, workflow, journal, runtime):
+    """Verify sealed observation artifacts without assuming the source is still current."""
+    if not isinstance(identifier, str) or not re.fullmatch(r"recovery-probe-[0-9a-f]{64}", identifier):
+        raise ValueError("Invalid recovery observation identifier")
+    operations = Path(contract).parent / "operations"
+    task_path = operations / (identifier + "-recovery-probe-task.json")
+    record_path = operations / (identifier + "-observation.json")
+    runtime.guard(contract, [task_path, record_path])
+    task, _ = journal.read(task_path)
+    record, digest = journal.read(record_path)
+    if (not isinstance(task, dict) or not isinstance(record, dict) or record.get("schema_version") != 1
+            or task.get("id") != identifier or record.get("operation") != identifier
+            or task.get("contract_path") != str(contract) or record.get("run_id") != value["run_id"]
+            or record.get("status") != expected_status
+            or any(record.get(key) != task.get(key) for key in ("repo", "phase_id", "check_id", "boundary", "reason"))
+            or identifier != probe.identifier(task.get("state_sha256"), task.get("phase_id"), task.get("check_id"),
+                                               task.get("boundary"), task.get("reason"))):
+        raise ValueError("Recovery observation does not match its task")
+    hashes = record.get("artifact_hashes")
+    required = {str(contract), task.get("state_path"), task.get("failure_path"), str(task_path),
+                *(str(operations / (identifier + suffix)) for suffix in
+                  ("-intent.json", "-result.json", "-stdout", "-stderr"))}
+    if not isinstance(hashes, dict) or not required <= hashes.keys():
+        raise ValueError("Recovery observation is missing artifact seals")
+    for path, digest_value in hashes.items():
+        if not isinstance(path, str) or not Path(path).is_absolute() or not isinstance(digest_value, str):
+            raise ValueError("Invalid recovery observation artifact seal")
+        runtime.guard(contract, [Path(path)])
+        if workflow.guarded_sha(path, value) != digest_value:
+            raise ValueError("Recovery observation artifact changed")
+    repo, phase = task.get("repo"), task.get("phase_id")
+    if repo not in value.get("repos", []) or not isinstance(phase, str):
+        raise ValueError("Recovery observation names an unknown repository or phase")
+    kind = "pre_review_checks" if phase.startswith("auto-pre-review-") else "required_gates" if phase.startswith("auto-gates-") else None
+    declaration = next((item for item in value.get(kind, {}).get(repo, [])
+                        if item.get("id") == task.get("check_id")), None) if kind else None
+    if (not isinstance(declaration, dict) or declaration.get("kind") != "empirical"
+            or task.get("contract_sha256") != workflow.guarded_sha(contract, value)):
+        raise ValueError("Recovery observation does not name a declared check")
+    declared = probe.validate(declaration.get("recovery_probe"))
+    observed = journal.inspect(operations, identifier)
+    if observed.get("status") != "finished":
+        raise ValueError("Recovery observation operation is not confirmed complete")
+    journal.require_same_request(observed.get("intent"), declared["argv"], task.get("cwd"), None,
+                                 task.get("locks"), str(contract), task.get("deadline"))
+    result = observed["result"]
+    code = result.get("exit_code")
+    actual = ("unverified" if result.get("error") is not None or result.get("deadline_expired") or type(code) is not int
+              else "available" if code == 0 else "unavailable" if code == declared["unavailable_exit_code"]
+              else "unverified")
+    if (task.get("argv") != declared["argv"] or task.get("cwd") != value["repo_paths"][repo]
+            or record.get("exit_code") != code or actual != expected_status):
+        raise ValueError("Recovery observation does not match the operation result")
+    return task, record, record_path, digest
+
+
+def history(contract, value, *, workflow, journal, runtime):
+    operations = Path(contract).parent / "operations"
+    runtime.guard(contract, [operations])
+    names = workflow.guarded_names(operations, value) if workflow.guarded_exists(operations, value) else []
+    numbers = sorted(int(match.group(1)) for name in names
+                     if (match := re.fullmatch(r"same-run-recovery-([1-9][0-9]*)-request\.json", name)))
+    results = {int(match.group(1)) for name in names
+               if (match := re.fullmatch(r"same-run-recovery-([1-9][0-9]*)-result\.json", name))}
+    limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
+    if numbers != list(range(1, len(numbers) + 1)) or len(numbers) > limit or not results <= set(numbers):
+        raise ValueError("Recovery history has a gap or exceeds its budget")
+    result = []
+    predecessor = None
+    for number in numbers:
+        request_path, result_path = paths(contract, number)
+        runtime.guard(contract, [request_path, result_path])
+        request, request_sha = journal.read(request_path)
+        fields = {"schema_version", "number", "run_id", "contract_sha256", "blocker", "reason",
+                  "before_path", "before_sha256", "previous_request_sha256", "created_at"}
+        if (not isinstance(request, dict) or set(request) != fields or request.get("schema_version") != 1
+                or request.get("number") != number or request.get("run_id") != value["run_id"]
+                or request.get("contract_sha256") != workflow.guarded_sha(contract, value)
+                or request.get("previous_request_sha256") != predecessor
+                or not isinstance(request.get("reason"), str) or not request["reason"].strip()
+                or len(request["reason"]) > 4000):
+            raise ValueError("Invalid recovery request history")
+        task, _, before_path, before_sha = observation(contract, value, request["blocker"], "unavailable",
+                                                       workflow=workflow, journal=journal, runtime=runtime)
+        if (task.get("boundary") != "before" or task.get("reason") != ""
+                or request["before_path"] != str(before_path) or request["before_sha256"] != before_sha):
+            raise ValueError("Recovery request does not bind its blocker")
+        before_result, _ = journal.read(operations / (request["blocker"] + "-result.json"))
+        before_finished = journal.parse_deadline(before_result.get("finished_at"))
+        requested = journal.parse_deadline(request.get("created_at"))
+        if before_finished is None or requested is None or before_finished > requested:
+            raise ValueError("Recovery request predates its blocker observation")
+        outcome = None
+        if workflow.guarded_exists(result_path, value):
+            outcome, _ = journal.read(result_path)
+            after_id = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"],
+                                        "after", request["reason"])
+            if (not isinstance(outcome, dict) or set(outcome) != {"schema_version", "request_sha256", "status",
+                                                                  "after_path", "after_sha256"}
+                    or outcome.get("schema_version") != 1 or outcome.get("request_sha256") != request_sha
+                    or outcome.get("status") not in {"available", "unavailable", "unverified"}):
+                raise ValueError("Invalid recovery result")
+            after_task, _, after_path, after_sha = observation(contract, value, after_id, outcome["status"],
+                                                               workflow=workflow, journal=journal, runtime=runtime)
+            if (any(after_task.get(key) != task.get(key) for key in
+                    ("contract_path", "contract_sha256", "repo", "state_path", "state_sha256", "phase_id", "check_id",
+                     "failure_path", "argv", "cwd", "locks"))
+                    or outcome["after_path"] != str(after_path) or outcome["after_sha256"] != after_sha):
+                raise ValueError("Recovery result does not bind the same failed condition")
+            after_created = journal.parse_deadline(after_task.get("created_at"))
+            if after_created is None or after_created < requested:
+                raise ValueError("Recovery observation predates its correction request")
+        result.append((request, request_path, request_sha, outcome, result_path, task))
+        predecessor = request_sha
+    return result
+
+
+def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal, runtime, live):
+    """Find a completed correction for one exact failed phase and return its seals."""
+    entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
+    matches = [entry for entry in entries if entry[3] and entry[3]["status"] == "available"
+               and entry[5].get("repo") == repo and entry[5].get("state_sha256") == state_hash
+               and entry[5].get("phase_id") == phase_id]
+    if len(matches) > 1:
+        raise ValueError("Multiple recoveries claim the same failed phase")
+    if not matches:
+        return None
+    request, request_path, request_sha, outcome, result_path, before = matches[0]
+    after_id = probe.identifier(state_hash, phase_id, before["check_id"], "after", request["reason"])
+    after, _, _, _ = observation(contract, value, after_id, "available",
+                                  workflow=workflow, journal=journal, runtime=runtime)
+    seals = [str(request_path), str(result_path)]
+    # Seal the request chain, so a later transition cannot make the run-wide budget disappear.
+    seals.extend(str(entry[1]) for entry in entries if entry[0]["number"] < request["number"])
+    for identifier, task in ((request["blocker"], before), (after_id, after)):
+        if live:
+            probe.preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"], task["deadline"])
+        record_path = Path(contract).parent / "operations" / (identifier + "-observation.json")
+        record = workflow.guarded_load(record_path, value)
+        seals.extend([str(record_path), *record["artifact_hashes"].keys()])
+    return {"request_path": str(request_path), "request_sha256": request_sha,
+            "result_path": str(result_path), "paths": list(dict.fromkeys(seals))}
+
+
+def recover(contract_path, blocker, reason):
+    """Reserve one run-wide attempt and start or rejoin its post-correction observation."""
+    gates = probe.gates_module()
+    workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
+    contract = Path(contract_path)
+    if not contract.is_absolute() or contract.name != "contract.json":
+        raise ValueError("Recovery requires an absolute contract.json path")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000:
+        raise ValueError("Recovery requires a concrete correction reason")
+    if not isinstance(blocker, str) or not re.fullmatch(r"recovery-probe-[0-9a-f]{64}", blocker):
+        raise ValueError("Recovery requires a recorded blocker identifier")
+    value = workflow.contract(str(contract))
+    operations = contract.parent / "operations"
+    lock_path = operations / "same-run-recovery.lock"
+    runtime.guard(contract, [operations, lock_path])
+    with workflow.state.open_directory(operations, create=True) as directory:
+        fd = journal.descriptor_paths.open_shared_file(lock_path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                                        0o600, dir_fd=directory)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
+            limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
+            existing = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
+            if existing and (existing[3] is None or existing[3]["status"] == "available"
+                             or existing[0]["reason"] == reason):
+                request, request_path, request_sha, outcome, result_path, task = existing
+            else:
+                if len(entries) >= limit:
+                    raise ValueError("Recovery budget exhausted")
+                deadline = journal.autonomous_deadline(str(contract))
+                if deadline is not None and journal.parse_deadline(journal.now()) >= deadline:
+                    raise ValueError("Original autonomous deadline reached")
+                task, _, before_path, before_sha = observation(contract, value, blocker, "unavailable",
+                                                               workflow=workflow, journal=journal, runtime=runtime)
+                live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
+                                     task["check_id"], "before")
+                if live.get("status") != "unavailable" or live.get("sha256") != before_sha:
+                    raise ValueError("Recovery blocker is no longer independently verified")
+                after_id = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"], "after", reason)
+                after_task = operations / (after_id + "-recovery-probe-task.json")
+                runtime.guard(contract, [after_task])
+                if workflow.guarded_exists(after_task, value):
+                    raise ValueError("Recovery observation already predates its request")
+                request_path, result_path = paths(contract, len(entries) + 1)
+                request = {"schema_version": 1, "number": len(entries) + 1, "run_id": value["run_id"],
+                           "contract_sha256": workflow.guarded_sha(contract, value), "blocker": blocker,
+                           "reason": reason, "before_path": str(before_path), "before_sha256": before_sha,
+                           "previous_request_sha256": entries[-1][2] if entries else None, "created_at": journal.now()}
+                journal.publish(request_path, request, policy_contract=str(contract))
+                request_sha = workflow.guarded_sha(request_path, value)
+                outcome = None
+            if outcome is None:
+                after = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
+                                      task["check_id"], "after", request["reason"])
+                if after.get("status") in {"available", "unavailable", "unverified"}:
+                    outcome = {"schema_version": 1, "request_sha256": request_sha, "status": after["status"],
+                               "after_path": after["path"], "after_sha256": after["sha256"]}
+                    journal.publish(result_path, outcome, policy_contract=str(contract))
+            else:
+                after = {"status": outcome["status"], "path": outcome["after_path"], "sha256": outcome["after_sha256"]}
+            used = max(len(entries), request["number"])
+            return {"status": ("recorded" if outcome and outcome["status"] == "available" else
+                               "blocked" if outcome else after["status"]),
+                    "reason": request["reason"], "blocker": blocker, "recovery": request["number"],
+                    "recovery_path": str(request_path), "result_path": str(result_path) if outcome else None,
+                    "observation": after, "recovery_retries_used": used, "recovery_retries_limit": limit}
+        finally:
+            os.close(fd)

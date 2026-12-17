@@ -140,6 +140,10 @@ without certifying the run.
 It can run supported declared preflight probes from an initialized state, while several lifecycle stages are
 not yet automated. New autonomous contracts also allow bounded preflight rechecks after an active supervising
 agent records an environment correction; the recheck must actually pass and earlier attempts remain auditable.
+An opted-in contract can also declare a dependency observation for an empirical repository pre-review or gate.
+An unavailable dependency is reported with a blocker ID; after a concrete correction, `ship_run.py recover`
+records and observes it under a separate run-wide allowance before the original check is retried. The retry must
+still pass and its recovery evidence is retained in the run history.
 Unexpected controller exceptions are recorded and retried up to `autonomy.technical_retries` for the same
 observed lifecycle state, including across controller restarts. A new durable state gets its own bounded allowance;
 source drift alone does not reset it. A reported blocker remains a blocker, and only the normal evidence checks

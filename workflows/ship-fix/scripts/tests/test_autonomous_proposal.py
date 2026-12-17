@@ -79,6 +79,7 @@ class AutonomousProposalTests(unittest.TestCase):
         self.assertEqual((8, 5, 3, 3, 86400), tuple(contract["autonomy"][key] for key in
             ("review_fix_limit", "slice_review_fix_limit", "gate_fix_limit", "technical_retries", "deadline_seconds")))
         self.assertEqual(2, contract["autonomy"]["preflight_recovery_retries"])
+        self.assertEqual(2, contract["autonomy"]["recovery_retries"])
         self.assertTrue(all(contract["telemetry_policy"].values()))
         self.assertEqual(hashlib.sha256(candidate["contract_bytes"]).hexdigest(), candidate["contract_sha256"])
         self.assertEqual(contract, json.loads(candidate["contract_bytes"]))

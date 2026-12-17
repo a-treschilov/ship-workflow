@@ -510,6 +510,10 @@ including an in-flight operation and an invalid host executable. The first start
 syncs managed model adapters before the controller starts; resume can first reconcile already-running work.
 `ship_run.py recover-preflight` records a separately budgeted recovery request after an environment correction;
 resume then starts or rejoins the bound recheck under the protocol's ordinary evidence rules.
+For opted-in empirical repository checks, `recovery_probe.py` journals bounded before/after dependency
+observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
+pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.
+Test concurrent requests, exhaustion, unchanged conditions, missing results, deadlines and altered evidence.
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix

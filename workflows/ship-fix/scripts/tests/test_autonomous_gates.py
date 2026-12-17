@@ -2,6 +2,8 @@
 
 import importlib.util
 import copy
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -333,6 +335,25 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("ready", result["status"], result)
         self.assertEqual("x", counter.read_text())
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_available_dependency_does_not_hide_a_failed_gate(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", "pass"], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("failed", failed["phase_status"], failed)
+        self.assertNotIn("blocker", failed)
+        self.assertEqual("failed", failed["gate_results"]["gate.tests"]["status"])
+
+    def test_dependency_observation_is_disabled_for_historical_contracts(self):
+        result = {"status": "blocked", "phase_status": "failed"}
+        for policy in (None, {}, {"technical_retries": 1}, {"recovery_retries": 0}):
+            self.assertIs(result, gates.observe_failed_dependencies(Path(self.contract), {"autonomy": policy},
+                                                                      "api", "gates", result))
 
     def test_failed_preflight_does_not_dispatch_implementation(self):
         self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
@@ -750,6 +771,256 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
         self.assertEqual("blocked", gates.advance(self.project, self.contract, "api")["status"])
         self.assertEqual(1, len(list((self.run / "operations").glob("*-intent.json"))))
+
+    def test_recovery_probe_records_real_failed_gate_and_changed_dependency(self):
+        marker = self.project / "dependency-ready"
+        code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("blocked", failed["status"], failed)
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        state = workflow.history(self.run / "api")[-1][1]
+        probe = gates.load("recovery_probe")
+
+        def finish_observation(boundary, reason=""):
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                result = probe.observe(self.contract, "api", state, failed["phase_id"], "gate.tests", boundary, reason)
+                if result["status"] not in {"running", "uncertain"}:
+                    return result
+                time.sleep(.02)
+            self.fail("Recovery observation did not finish")
+
+        before = finish_observation("before")
+        self.assertEqual("unavailable", before["status"], before)
+        self.assertEqual(before, finish_observation("before"))
+        marker.touch()
+        after = finish_observation("after", "Dependency restored")
+        self.assertEqual("available", after["status"], after)
+        self.assertEqual(after, finish_observation("after", "Dependency restored"))
+        self.assertNotEqual(before["operation"], after["operation"])
+
+        prior_task = self.run / "operations" / (failed["phase_id"] + "-gate-task.json")
+        original = prior_task.read_text()
+        altered = json.loads(original)
+        altered["argv"] = ["false"]
+        prior_task.write_text(json.dumps(altered))
+        with self.assertRaisesRegex(ValueError, "differs from its declared check"):
+            finish_observation("before")
+        prior_task.write_text(original)
+
+    def test_recovery_probe_binds_real_pre_review_failure(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["pre_review_checks"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", "raise SystemExit(7)"], "unavailable_exit_code": 7}
+        self.implemented("raise SystemExit(1)")
+        failed = self.finish_pre_review()
+        self.assertEqual("blocked", failed["status"], failed)
+        state = workflow.history(self.run / "api")[-1][1]
+        probe = gates.load("recovery_probe")
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            result = probe.observe(self.contract, "api", state, failed["phase_id"],
+                                   self.c["pre_review_checks"]["api"][0]["id"], "before")
+            if result["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("unavailable", result["status"], result)
+
+    def test_concurrent_recovery_probe_calls_share_one_operation(self):
+        counter = self.project / "recovery-probe-count"
+        code = ("import pathlib,time; p=pathlib.Path(" + repr(str(counter)) + "); "
+                "p.write_text(p.read_text()+'x' if p.exists() else 'x'); time.sleep(.2); raise SystemExit(7)")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        counter.unlink()
+        state = workflow.history(self.run / "api")[-1][1]
+        probe = gates.load("recovery_probe")
+        def observe():
+            return probe.observe(self.contract, "api", state, failed["phase_id"], "gate.tests", "after", "Dependency corrected")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: observe(), range(8)))
+        self.assertTrue(all(result["status"] == "running" for result in results), results)
+        self.assertEqual(1, len({result["operation"] for result in results}))
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            result = observe()
+            if result["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("unavailable", result["status"], result)
+        self.assertEqual("x", counter.read_text())
+
+        inspect = gates.journal.inspect
+        def lost_result(directory, identifier):
+            if identifier == result["operation"]:
+                return {"status": "uncertain", "process": {"status": "exited"}}
+            return inspect(directory, identifier)
+        with patch.object(probe, "gates_module", return_value=gates), \
+             patch.object(gates.journal, "inspect", side_effect=lost_result):
+            lost = observe()
+        self.assertEqual("blocked", lost["status"], lost)
+        self.assertIn("without a confirmed result", lost["reason"])
+        self.assertEqual("x", counter.read_text())
+
+    def test_concurrent_recovery_requests_share_run_wide_reservation(self):
+        marker, counter = (self.project / name for name in ("dependency-restored", "recovery-attempts"))
+        code = ("import pathlib,time,sys; p=pathlib.Path(" + repr(str(marker)) + "); "
+                "c=pathlib.Path(" + repr(str(counter)) + "); "
+                "c.write_text(c.read_text()+'x' if c.exists() else 'x'); time.sleep(.2); "
+                "sys.exit(0 if p.exists() else 7)")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        marker.touch()
+        ledger = gates.load("recovery_ledger")
+        def recover(reason):
+            return ledger.recover(self.contract, failed["blocker"], reason)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(recover, ["Restored service"] * 8))
+        self.assertTrue(all(result["recovery"] == 1 for result in results), results)
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            result = recover("Restored service")
+            if result["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", result["status"], result)
+        self.assertEqual((1, 2), (result["recovery_retries_used"], result["recovery_retries_limit"]))
+        self.assertEqual("xx", counter.read_text())
+        self.assertEqual(1, recover("Another description")["recovery"])
+        before_path = Path(json.loads(Path(result["recovery_path"]).read_text())["before_path"])
+        before_path.write_text(before_path.read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "does not bind its blocker"):
+            recover("Restored service")
+
+    def test_failed_corrections_consume_recovery_budget_without_repeating_probes(self):
+        counter = self.project / "unavailable-count"
+        code = ("import pathlib; p=pathlib.Path(" + repr(str(counter)) + "); "
+                "p.write_text(p.read_text()+'x' if p.exists() else 'x'); raise SystemExit(7)")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        ledger = gates.load("recovery_ledger")
+        with patch.object(ledger.probe, "gates_module", return_value=gates), \
+             patch.object(gates.journal, "autonomous_deadline", return_value=datetime.now(timezone.utc) - timedelta(seconds=1)):
+            with self.assertRaisesRegex(ValueError, "Original autonomous deadline reached"):
+                ledger.recover(self.contract, failed["blocker"], "Too late")
+        self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
+        def finish(reason):
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                result = ledger.recover(self.contract, failed["blocker"], reason)
+                if result["status"] not in {"running", "uncertain"}:
+                    return result
+                time.sleep(.02)
+            self.fail("Recovery observation did not finish")
+        first = finish("Restarted service")
+        self.assertEqual("blocked", first["status"], first)
+        self.assertEqual("unavailable", first["observation"]["status"])
+        self.assertEqual(1, finish("Restarted service")["recovery"])
+        second = finish("Replaced service credentials")
+        self.assertEqual(("blocked", 2), (second["status"], second["recovery"]))
+        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+            finish("A third correction")
+        self.assertEqual("xxx", counter.read_text())
+
+    def test_corrected_dependency_retries_gate_and_seals_recovery_history(self):
+        marker = self.project / "gate-service-available"
+        code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.reviewed(code)
+        failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        diagnosis = gates.load("status_diagnosis")
+        diagnose = lambda: diagnosis.attach_budget({**failed, "repo": "api"}, self.contract, gates.workflow,
+                                                    gates.journal, gates.runtime)["diagnosis"]
+        self.assertEqual("recover", diagnose()["next_action"])
+        self.assertEqual({"used": 0, "limit": 2, "remaining": 2}, diagnose()["budgets"]["recovery_retries"])
+        marker.touch()
+        ledger = gates.load("recovery_ledger")
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            recovery = ledger.recover(self.contract, failed["blocker"], "Restored gate service")
+            if recovery["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovery["status"], recovery)
+        self.assertEqual("resume", diagnose()["next_action"])
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnose()["budgets"]["recovery_retries"])
+        completed = self.finish()
+        self.assertEqual("gates-passed", completed["status"], completed)
+        state = workflow.history(self.run / "api")[-1][2]
+        self.assertEqual(recovery["recovery_path"], state["gate_retry"]["recovery_requests"][failed["phase_id"]])
+        self.assertIn(recovery["result_path"], state["artifact_hashes"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        path = Path(recovery["result_path"])
+        path.write_text(path.read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
+            workflow.validate_history(self.contract, "api")
+
+    def test_recover_cli_continues_failed_pre_review(self):
+        marker = self.project / "pre-review-service-available"
+        code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["pre_review_checks"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.implemented(code)
+        failed = self.finish_pre_review()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        marker.touch()
+        command = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover",
+                   "--contract", self.contract, "--blocker", failed["blocker"], "--reason", "Restored review service"]
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            output = subprocess.run(command, cwd=self.project, text=True, capture_output=True, check=True)
+            recovery = json.loads(output.stdout)
+            if recovery["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovery["status"], recovery)
+        completed = self.finish_pre_review()
+        self.assertEqual("pre-review-passed", completed["status"], completed)
+        state = workflow.history(self.run / "api")[-1][2]
+        self.assertIn(recovery["result_path"], state["artifact_hashes"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        self.move("reviewed", review_path=self.review())
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_static_gate_remains_blocked_until_independently_inspected(self):
         self.c["required_gates"]["api"] = [{"id": "gate.static", "kind": "static",

@@ -102,6 +102,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/bootstrap_preintent_retry.py` | Bind a failed bootstrap launch to the original configuration, deadline and diagnostic before bounded retry | Restart an uncertain bootstrap worker or create a replacement run |
 | `lib/preflight_preintent_retry.py` | Bind retired preflight, repository and slice pre-review launches to their state, phase and diagnostic before bounded retry | Treat the failed launch as passing check evidence |
 | `lib/preflight_recovery.py` | Bind separately authorized preflight rechecks to the initialized state and earlier failed operations or retired launches | Assert that a reported correction or failed check passed |
+| `lib/recovery_probe.py`, `lib/recovery_ledger.py` | Observe declared dependencies and serialize bounded, source-bound recovery requests | Treat a correction or an uncertain probe as a passing check |
 | `lib/gate_preintent_retry.py` | Bind a retired gate launch to its state, task and diagnostic before bounded retry | Treat the failed launch as passing gate evidence |
 | `lib/autonomous_slice_plan_gap.py`, `lib/slice_plan_gap_*.py` | Route assessed gaps to approved contributors or, for later fix additions, original scoped authors; bind checkpoints, recheck slices and audit the assembled recovery | Certify an unmet criterion or treat an unreviewed slice as accepted |
 | `lib/autonomous_setup.py`, `lib/autonomy_scope.py` | Initialize a prepared contract from a frozen scope descriptor and audit its binding | Extract requirements or scope from an input plan, or create a run and contract |
@@ -128,7 +129,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/autonomous_supervisor.py` | Run the partial scheduler in a detached controller, report its status, and request a graceful stop | Kill in-flight guarded work or claim that unsupported stages completed |
 | `lib/supervisor_guard.py`, `lib/supervisor_anchor.py`, `lib/supervisor_emergency_guard.py`, `lib/supervisor_guard_recovery.py` | Bound and restart the controller process group, retain its identity and guard lock through cleanup, and recover unexpected guard exits | Kill separately guarded operations or fabricate lifecycle progress |
 | `lib/controller_recovery.py`, `lib/bootstrap_recovery.py` | Record unexpected controller or bootstrap exceptions and bound retries to durable state or proposal revision | Retry reported blockers or alter lifecycle evidence |
-| `ship_run.py` | Bootstrap the default autonomous `/ship` and `/fix` flow, control the detached controller and record bounded preflight recovery requests | Certify unsupported phases or bypass lifecycle evidence |
+| `ship_run.py` | Bootstrap the default autonomous `/ship` and `/fix` flow, control the detached controller and record bounded recovery requests | Certify unsupported phases or bypass lifecycle evidence |
 | `ship_checks.py` | Opt-in single declared check execution with an explicit execution spec and digest | Become the default `/ship` executor |
 | `ship_workflow.py`, `ship_store.py` | Versioned lifecycle validation, transition rules and descriptor-based STORE observations | Launch agents or execute project code |
 | `lib/guarded_artifacts.py` | Apply inherited read policies to artifact and path access | Execute project checks or publish state |

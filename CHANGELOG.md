@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Diagnose declared unavailable dependencies in failed repository checks and support bounded same-run recovery
+  after a confirmed correction, retaining the observations and check retry history.
 - Preserve the lifecycle stage and available operation observations in controller status.
 - Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
 - Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.

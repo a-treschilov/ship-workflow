@@ -473,12 +473,30 @@ If the check worker was lost after its process exited, the recorded process boun
 establish the failed check without inventing a worker result; its check records and logs remain sealed.
 Repeating the command before the recorded recheck ends rejoins that recovery and retains its original reason.
 
+For an autonomous contract with a nonzero `autonomy.recovery_retries`, an empirical repository pre-review or
+required gate may declare `recovery_probe: {"argv": ["..."], "unavailable_exit_code": N}`. The direct-argv
+probe must be safe to run as an observation; zero means available and the declared nonzero exit means unavailable.
+Another exit, timeout or launch error does not prove availability. A failed check with such a declaration is
+observed under the repository locks before source repair. A confirmed unavailable dependency is a blocker and
+status identifies its observation and `blocker` ID. After the active supervising host has corrected that condition,
+record and observe the same run with the standalone command
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION`.
+Repeat it to rejoin a pending observation; a concurrent request joins the same reservation and retains its
+original reason. Each distinct completed unsuccessful correction consumes a run-wide recovery allowance; a
+later correction needs a new reason. A confirmed available observation authorizes one new attempt of the exact
+failed check phase, not a passing result. Resume the controller and require the actual checks, review and
+assessment to pass. The original state, failed operation, observations, request and result are sealed in the
+successful transition. The probe runs for at most ten seconds and never beyond the original autonomous deadline.
+An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
+does not authorize a retry. Contracts without this allowance preserve their existing behavior.
+
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,
-`technical_retries`, optional nonnegative `scope_reconciliation_retries` and `preflight_recovery_retries`,
+`technical_retries`, optional nonnegative `scope_reconciliation_retries`, `preflight_recovery_retries` and `recovery_retries`,
 and positive integer `deadline_seconds`.
 New autonomous contracts use two scope-reconciliation retries; contracts without the optional field have zero.
 They also allow two separately recorded preflight recoveries; contracts without that field have zero.
+New autonomous contracts also allow two run-wide dependency recoveries; contracts without that field have zero.
 The limits are authorized before execution and bind to the
 immutable contract. Lifecycle validation applies the three repair limits. The internal autonomous repository
 review step applies `technical_retries` per pre-review state to observed process failures, incomplete responses
