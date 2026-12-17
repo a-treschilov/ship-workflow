@@ -553,6 +553,10 @@ escaped descendant exited, so the current internal reservation cannot consume bu
 or independent evidence.
 `slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
 publish a phase or authorize retry attempts.
+Before enabling that path, thread the caller's effective inherited read policy through the checkpoint,
+reservation, authorization and attribution audits, including recursive history checks, and guard each dynamically
+loaded helper before import. The existing helper chain can reload a contract without the caller's additional policy;
+its current validation must therefore not be used as authorization to run an author operation.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 
 #### Future descendant containment interface
