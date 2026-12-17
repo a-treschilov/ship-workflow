@@ -440,6 +440,9 @@ and next action. Missing data remains null or absent. A running controller's dia
 result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
 if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
 status fields remain available.
+Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
+other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
+status again instead of starting another controller.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
 stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
 reconciled against that controller. A response without a controller remains diagnostic when the process exit code

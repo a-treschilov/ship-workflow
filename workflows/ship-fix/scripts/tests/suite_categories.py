@@ -50,6 +50,7 @@ UNIT = frozenset({
     "test_ship_checks_unit",
     "test_ship_pricing_unit",
     "test_ship_report_unit",
+    "test_ship_run_unit",
     "test_ship_state_unit",
     "test_ship_view_unit",
     "test_slice_dependency_failure",

@@ -1003,6 +1003,39 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
             workflow.validate_history(self.contract, "api")
 
+    def test_concurrent_gate_resume_after_recovery_reuses_one_retry(self):
+        marker, counter = (self.project / name for name in ("gate-dependency", "gate-executions"))
+        probe = "import pathlib,sys; sys.exit(0 if pathlib.Path(%r).exists() else 7)" % str(marker)
+        gate = ("import os,pathlib,sys,time; fd=os.open(%r,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); "
+                "os.write(fd,b'x'); os.close(fd); time.sleep(.2); "
+                "sys.exit(0 if pathlib.Path(%r).exists() else 1)") % (str(counter), str(marker))
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 1, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", probe], "unavailable_exit_code": 7}
+        self.reviewed(gate)
+        failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        self.assertEqual("x", counter.read_text())
+        marker.touch()
+        ledger = gates.load("recovery_ledger")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            recovery = ledger.recover(self.contract, failed["blocker"], "Restored gate dependency")
+            if recovery["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovery["status"], recovery)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: gates.advance(self.project, self.contract, "api"), range(4)))
+        self.assertTrue(all(result["status"] in {"running", "uncertain", "gates-passed"} for result in results), results)
+        completed = self.finish()
+        self.assertEqual("gates-passed", completed["status"], completed)
+        self.assertEqual("xx", counter.read_text())
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
     def test_recover_cli_continues_failed_pre_review(self):
         marker = self.project / "pre-review-service-available"
         code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"

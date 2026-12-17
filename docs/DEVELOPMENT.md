@@ -534,6 +534,31 @@ or independent evidence.
 `slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
 publish a phase or authorize retry attempts.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
+
+#### Future descendant containment interface
+
+This is a design constraint for a future version, not a supported command or an authorization to resume. A
+containment provider must establish its boundary **before** the operation can spawn children, bind a unique
+boundary identity and the operation intent to the run, and provide verifiable start and terminal observations.
+The terminal observation must establish that all contained descendants have exited and cannot re-enter or escape
+the boundary. Keep repository locks until that observation is durable. A restarted controller must rejoin the
+same boundary; a missing provider, lost proof, uncertain membership or live descendant remains blocked.
+
+Any future recovery record must seal the original blocker, state and operation, the containment evidence and the
+independent before/after observation of the specific corrected condition. It must join identical or concurrent
+requests, charge only the existing run-wide recovery allowance, and retain the original deadline, first-touch
+baselines, repair budgets and immutable history. An empty boundary is not evidence that an external service is
+available or that a check passed; the normal check, review and assessment still run. A boundary introduced after
+an operation has started cannot retroactively establish that its earlier descendants have exited.
+
+One possible Linux provider is a properly delegated cgroup v2 subtree. The
+[kernel interface](https://docs.kernel.org/admin-guide/cgroup-v2.html) exposes whether a subtree is populated, but
+an empty `cgroup.events` alone is insufficient: the provider must also prevent migration out of the protected
+subtree, bind the actual operation to it before execution, and protect the evidence from replacement. The current
+macOS process-group guardian provides no equivalent descendant containment. Implementations must explicitly
+report unsupported or unverified platforms rather than infer containment from a PID, process-group exit or a
+caller-supplied assertion.
+
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix

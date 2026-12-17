@@ -1,11 +1,14 @@
 """Exercise scheduler integration with real state, filesystem and process boundaries."""
 
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -17,6 +20,120 @@ from autonomous_schedule_fixtures import (
 
 
 class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.TestCase):
+    def test_start_rechecks_terminal_status_under_request_lock(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        observed = {"status": "stopped", "reason": "stop requested", "at": "after"}
+        supervisor.journal.publish(directory / "supervisor-status.json", observed)
+        supervisor.journal.publish(directory / "supervisor-stop.json", {"requested": True})
+        previous = {"status": "blocked", "reason": "old blocker", "at": "before"}
+        with patch.object(supervisor.subprocess, "Popen") as launch:
+            result = supervisor.start(self.project, self.contract, "codex", str(self.executable), expected_status=previous)
+        self.assertEqual(observed, result)
+        launch.assert_not_called()
+        self.assertTrue((directory / "supervisor-stop.json").exists())
+        lock = os.open(directory / "supervisor.lock", os.O_RDWR)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(lock)
+
+    def test_missing_request_lock_is_not_reported_as_not_started(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        with patch.object(supervisor, "verify_request_lock", side_effect=FileNotFoundError("lock removed")):
+            with self.assertRaisesRegex(FileNotFoundError, "lock removed"):
+                supervisor.status(self.contract)
+
+    def test_status_reports_uncertainty_when_request_lock_is_busy(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        with patch.object(supervisor, "acquire_request_lock", side_effect=TimeoutError("Supervisor request lock is busy")):
+            self.assertEqual("uncertain", supervisor.status(self.contract)["status"])
+
+    def test_status_reports_uncertainty_while_start_holds_control_lock(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        (directory / "supervisor.lock").touch(mode=0o600)
+        control_path = directory / "supervisor-control.lock"
+        control_path.touch(mode=0o600)
+        supervisor.journal.publish(directory / "supervisor-status.json", {"status": "blocked", "reason": "earlier blocker"})
+        descriptor = os.open(control_path, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = supervisor.status(self.contract)
+            self.assertEqual("uncertain", current["status"])
+            self.assertEqual("earlier blocker", current["last_result"]["reason"])
+        finally:
+            os.close(descriptor)
+
+    def test_status_reports_first_start_before_controller_lock_exists(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        control_path = directory / "supervisor-control.lock"
+        control_path.touch(mode=0o600)
+        descriptor = os.open(control_path, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual("uncertain", supervisor.status(self.contract)["status"])
+        finally:
+            os.close(descriptor)
+        self.assertEqual("not-started", supervisor.status(self.contract)["status"])
+
+    def test_status_does_not_take_controller_lock_during_a_start_request(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        (directory / "supervisor.lock").touch(mode=0o600)
+        with supervisor.workflow.state.open_directory(directory) as parent:
+            held = supervisor.acquire_request_lock(parent)
+            original = supervisor.acquire_request_lock
+            entered = threading.Event()
+            def waiting_request(fd):
+                entered.set()
+                return original(fd)
+            controller = os.open(directory / "supervisor.lock", os.O_RDWR)
+            try:
+                with patch.object(supervisor, "acquire_request_lock", side_effect=waiting_request), ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(supervisor.status, self.contract)
+                    self.assertTrue(entered.wait(2), "status did not request the serialization lock")
+                    fcntl.flock(controller, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(controller, fcntl.LOCK_UN)
+                    os.close(held)
+                    held = None
+                    self.assertEqual("not-started", future.result(timeout=3)["status"])
+            finally:
+                if held is not None:
+                    os.close(held)
+                os.close(controller)
+
+    def test_start_waits_for_status_request_before_taking_control_lock(self):
+        directory = Path(self.contract).parent / "operations"
+        directory.mkdir(exist_ok=True)
+        with supervisor.workflow.state.open_directory(directory) as parent:
+            held = supervisor.acquire_request_lock(parent)
+            original_request, original_lock = supervisor.acquire_request_lock, supervisor.lock_file
+            entered = threading.Event()
+            def waiting_request(fd):
+                entered.set()
+                return original_request(fd)
+            def stop_at_control(fd, name):
+                if name == "supervisor-control.lock":
+                    raise ValueError("request acquired before control")
+                return original_lock(fd, name)
+            try:
+                with patch.object(supervisor, "acquire_request_lock", side_effect=waiting_request), \
+                     patch.object(supervisor, "lock_file", side_effect=stop_at_control), ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(supervisor.start, self.project, self.contract, "codex", str(self.executable))
+                    self.assertTrue(entered.wait(2), "start did not request the serialization lock")
+                    self.assertFalse((directory / "supervisor-control.lock").exists())
+                    os.close(held)
+                    held = None
+                    with self.assertRaisesRegex(ValueError, "request acquired before control"):
+                        future.result(timeout=3)
+            finally:
+                if held is not None:
+                    os.close(held)
+
     def test_supervisor_persists_scope_reconciliation_diagnostics(self):
         directory = Path(self.contract).parent / "operations"
         directory.mkdir(exist_ok=True)

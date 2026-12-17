@@ -11,6 +11,8 @@
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
 - Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
 - Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.
+- Report a concurrent controller start as uncertain while its status is being published, instead of failing a
+  simultaneous resume or starting another controller.
 - Classify scenario observation and static-check tests into the reviewed unit and integration selections.
 
 ## v2.1.0 - 2026-12-15

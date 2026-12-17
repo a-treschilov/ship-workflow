@@ -1,6 +1,7 @@
 """Exercise scheduler lifecycle scenarios and detached processes."""
 
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -365,6 +366,10 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
     def test_controller_repairs_failed_pre_review_with_static_check_and_deliverable(self):
         self.exercise_static_gate_repair(static=True)
 
+    def test_auto_recovers_unavailable_gate_and_completes_same_run(self):
+        self.gate_dependency_recovery = True
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal()
+
     def exercise_auto_completes_verified_fix_after_revising_invalid_proposal(self, adopt=False, reconcile=False):
         original = "Fix the original observable behavior"
         run = self.project / "plans/.fix-runs/from-automatic-input"
@@ -383,6 +388,19 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                                "non_goals": "no unrelated changes", "mode": "improvement", "criterion_ids": ["fix.ac-1"]}},
             "scopes": {"api": {"scope": ["source.txt"], "source_scope": ["source.txt"], "excludes": []}}}
         proposal["contract"]["required_gates"]["api"][0]["input_paths"] = [str(shared_input)]
+        if getattr(self, "gate_dependency_recovery", False):
+            gate_marker, gate_counter = self.project / "gate-dependency-restored", self.project / "gate-execution-count"
+            gate_release = self.project / "gate-release"
+            self.addCleanup(gate_release.touch)
+            probe = "import pathlib,sys; sys.exit(0 if pathlib.Path(%r).exists() else 7)" % str(gate_marker)
+            gate_code = ("import os,pathlib,sys,time\nfd=os.open(%r,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\n"
+                         "os.write(fd,b'x'); os.close(fd)\n"
+                         "while not pathlib.Path(%r).exists(): time.sleep(.05)\n"
+                         "sys.exit(0 if pathlib.Path(%r).exists() else 1)") % (
+                             str(gate_counter), str(gate_release), str(gate_marker))
+            gate = proposal["contract"]["required_gates"]["api"][0]
+            gate["argv"] = [sys.executable, "-I", "-B", "-c", gate_code]
+            gate["recovery_probe"] = {"argv": [sys.executable, "-I", "-B", "-c", probe], "unavailable_exit_code": 7}
         if getattr(self, "legacy_shell_gate", False):
             gate = proposal["contract"]["required_gates"]["api"][0]
             del gate["argv"]
@@ -541,6 +559,49 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             time.sleep(.05)
         self.assertTrue((run / "operations/supervisor-config.json").exists(), "controller was not started")
         self.addCleanup(supervisor.stop, contract)
+        if getattr(self, "gate_dependency_recovery", False):
+            limit = time.monotonic() + 180
+            while time.monotonic() < limit and (not gate_counter.exists() or not gate_counter.read_bytes()):
+                time.sleep(.1)
+            self.assertTrue(gate_counter.exists(), "Gate did not start")
+            process_files = list((run / "operations").glob("auto-gates-*-process.json"))
+            self.assertEqual(1, len(process_files))
+            group = json.loads(process_files[0].read_text())["group"]
+            parent = subprocess.run(["ps", "-o", "ppid=", "-p", str(group)], capture_output=True, text=True, check=True)
+            worker_pid = int(parent.stdout.strip())
+            worker = subprocess.run(["ps", "-o", "command=", "-p", str(worker_pid)], capture_output=True, text=True, check=True)
+            self.assertIn("operation_journal.py", worker.stdout)
+            self.assertEqual("stopping", supervisor.stop(contract)["status"])
+            os.kill(worker_pid, signal.SIGKILL)
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit:
+                stopped = supervisor.status(contract)
+                if stopped["status"] == "stopped":
+                    break
+                time.sleep(.05)
+            self.assertEqual("stopped", stopped["status"], stopped)
+            resume = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
+                                     "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, resume.returncode, resume.stderr)
+            gate_phase = process_files[0].name.removesuffix("-process.json")
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit:
+                live = supervisor.status(contract)
+                record = live.get("last_result") or {}
+                if (live.get("status") == "running" and record.get("phase_id") == gate_phase
+                        and record.get("status") in {"running", "uncertain"} and record.get("at")
+                        and workflow.timestamp(record["at"]) > workflow.timestamp(stopped["at"])):
+                    break
+                time.sleep(.05)
+            else:
+                self.fail(f"Resumed controller did not reconcile the live gate: {live}")
+            observed = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "status",
+                                       "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, observed.returncode, observed.stderr)
+            live_diagnosis = json.loads(observed.stdout)["diagnosis"]
+            self.assertEqual((gate_phase, "observe"), (live_diagnosis["operation"], live_diagnosis["next_action"]))
+            self.assertEqual("x", gate_counter.read_text())
+            gate_release.touch()
         if getattr(self, "scenario_interruption", False):
             limit = time.monotonic() + 180
             while time.monotonic() < limit and not started_marker.exists():
@@ -562,6 +623,63 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             if outcome["status"] in {"blocked", "completed"}:
                 break
             time.sleep(.5 if getattr(self, "scenario_probe", False) else .05)
+        if getattr(self, "gate_dependency_recovery", False):
+            self.assertEqual("blocked", outcome["status"], outcome)
+            self.assertEqual("Declared check dependency is unavailable", outcome.get("reason"), outcome)
+            self.assertEqual("x", gate_counter.read_text())
+            status = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "status",
+                                     "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, status.returncode, status.stderr)
+            diagnostic = json.loads(status.stdout)["diagnosis"]
+            self.assertEqual(("gates", "api", "recover"),
+                             (diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]))
+            self.assertEqual(outcome["blocker"], diagnostic["evidence"]["blocker"])
+            self.assertGreater(diagnostic["budgets"]["recovery_retries"]["remaining"], 0)
+            automatic = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                "auto-status", "--bootstrap-dir", json.loads(started.stdout)["bootstrap_dir"],
+                "--repositories", args[args.index("--repositories") + 1],
+                "--read-policy", args[args.index("--read-policy") + 1]],
+                cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, automatic.returncode, automatic.stderr)
+            auto_diagnostic = json.loads(automatic.stdout)["diagnosis"]
+            self.assertEqual((diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]),
+                             (auto_diagnostic["stage"], auto_diagnostic["repo"], auto_diagnostic["next_action"]))
+            self.assertEqual(outcome["blocker"], auto_diagnostic["evidence"]["blocker"])
+            original_config = (run / "operations/supervisor-config.json").read_bytes()
+            original_scheduler = (run / "operations/scheduler-start.json").read_bytes()
+            original_history = workflow.history(run / "api")
+            original_states = {str(path): path.read_bytes() for _, path, _ in original_history}
+            baseline_dir = Path(original_history[-1][2]["baseline_dir"])
+            original_baselines = {str(path): path.read_bytes() for path in baseline_dir.rglob("*") if path.is_file()}
+            self.assertTrue(original_baselines, "Author first-touch baselines are missing")
+            gate_marker.touch()
+            recovery_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover",
+                             "--contract", contract, "--blocker", outcome["blocker"], "--reason", "Restored gate dependency"]
+            limit = time.monotonic() + 120
+            while time.monotonic() < limit:
+                recovered = subprocess.run(recovery_args, cwd=self.project, capture_output=True, text=True, timeout=30)
+                self.assertEqual(0, recovered.returncode, recovered.stderr)
+                recovery = json.loads(recovered.stdout)
+                if recovery["status"] not in {"running", "uncertain"}:
+                    break
+                time.sleep(.05)
+            self.assertEqual("recorded", recovery["status"], recovery)
+            self.assertEqual(original_history, workflow.history(run / "api"))
+            self.assertEqual(original_config, (run / "operations/supervisor-config.json").read_bytes())
+            resume_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
+                           "--contract", contract]
+            def resume_once(_):
+                return subprocess.run(resume_args, cwd=self.project, capture_output=True, text=True, timeout=60)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                resumed = list(pool.map(resume_once, range(3)))
+            self.assertTrue(all(result.returncode == 0 for result in resumed), [result.stderr for result in resumed])
+            limit = time.monotonic() + 480
+            while time.monotonic() < limit:
+                outcome = supervisor.status(contract)
+                if outcome["status"] in {"blocked", "completed"}:
+                    break
+                time.sleep(.1)
+            self.assertEqual("xx", gate_counter.read_text())
         if getattr(self, "overwrite_protected", False):
             self.assertEqual("blocked", outcome["status"], outcome)
             return
@@ -608,6 +726,12 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(expected, failures)
         self.assertEqual("verified", workflow.history(run / "api")[-1][2]["status"])
         self.assertEqual("valid", workflow.validate_history(contract, "api")["status"])
+        if getattr(self, "gate_dependency_recovery", False):
+            self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_states.items()))
+            self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_baselines.items()))
+            self.assertEqual(original_scheduler, (run / "operations/scheduler-start.json").read_bytes())
+            gates_state = next(event for _, _, event in workflow.history(run / "api") if event.get("status") == "gates-passed")
+            self.assertEqual([recovery["recovery_path"]], list(gates_state["gate_retry"]["recovery_requests"].values()))
         if getattr(self, "legacy_shell_gate", False):
             self.assertTrue((run / "completion.json").is_file())
             evidence = list((run / "gates/api").glob("*/gate.tests-record.json"))

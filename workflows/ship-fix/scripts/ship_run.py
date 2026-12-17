@@ -119,21 +119,52 @@ def parser():
     return result
 
 
-def start_or_join(supervisor, project, contract, host, executable):
+def start_or_join(supervisor, project, contract, host, executable, *, previous=None):
+    for attempt in range(2):
+        try:
+            result = supervisor.start(project, str(contract), host, executable, expected_status=previous)
+            if result.get("status") == "completed":
+                value = supervisor.workflow.contract(str(contract))
+                return supervisor.schedule.completion_status(contract, value)
+            return result
+        except TimeoutError as error:
+            if str(error) != "Supervisor request lock is busy":
+                raise
+            return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
+        except ValueError as error:
+            if str(error) != "Supervisor is already running":
+                raise
+            current = controller_status_or_uncertain(supervisor, contract)
+            if current.get("status") == "completed":
+                if previous is None or current == previous:
+                    return {"status": "uncertain", "reason": "Concurrent controller request has no new observable result",
+                            "last_result": current}
+                value = supervisor.workflow.contract(str(contract))
+                return supervisor.schedule.completion_status(contract, value)
+            if current.get("status") in {"running", "stopping", "uncertain"}:
+                return current
+            if current.get("status") != "not-started":
+                if previous is not None and current != previous:
+                    return current
+                return {"status": "uncertain", "reason": "Concurrent controller request has no new observable result",
+                        "last_result": current}
+            if attempt:
+                return {"status": "uncertain", "reason": "Concurrent controller request needs reconciliation",
+                        "last_result": current}
+
+
+def controller_status_or_uncertain(supervisor, contract):
     try:
-        return supervisor.start(project, str(contract), host, executable)
-    except ValueError as error:
-        if str(error) != "Supervisor is already running":
+        return supervisor.status(contract)
+    except TimeoutError as error:
+        if str(error) != "Supervisor request lock is busy":
             raise
-        current = supervisor.status(contract)
-        if current.get("status") not in {"running", "stopping"}:
-            raise
-        return current
+        return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
 
 
 def resume(supervisor, contract):
-    state = supervisor.status(contract)
-    if state.get("status") in {"running", "stopping"}:
+    state = controller_status_or_uncertain(supervisor, contract)
+    if state.get("status") in {"running", "stopping", "uncertain"}:
         return state
     if state.get("status") == "not-started":
         raise ValueError("No saved controller configuration; start this run first")
@@ -144,7 +175,7 @@ def resume(supervisor, contract):
             or not isinstance(config.get("project_root"), str) or not isinstance(config.get("executable"), str)
             or config.get("host") not in {"codex", "claude"}):
         raise ValueError("Saved supervisor configuration is invalid")
-    return start_or_join(supervisor, config["project_root"], contract, config["host"], config["executable"])
+    return start_or_join(supervisor, config["project_root"], contract, config["host"], config["executable"], previous=state)
 
 
 def main(argv=None):
@@ -256,7 +287,7 @@ def main(argv=None):
         supervisor = supervisor_module()
         current = supervisor.status(contract)
         if current.get("status") == "not-started":
-            running = start_or_join(supervisor, project, contract, args.host, str(executable))
+            running = start_or_join(supervisor, project, contract, args.host, str(executable), previous=current)
         else:
             running = resume(supervisor, contract)
         return {**running, "contract_path": str(contract), "preparation_status": prepared["status"]}

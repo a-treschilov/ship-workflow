@@ -154,7 +154,7 @@ def atomic_status(directory, directory_path, contract, value):
             pass
 
 
-def start(project_root, contract_path, host, executable):
+def start(project_root, contract_path, host, executable, *, expected_status=None):
     """Start one detached controller for an already prepared autonomous contract."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or host not in {"codex", "claude"} or not Path(executable).is_absolute():
@@ -171,7 +171,12 @@ def start(project_root, contract_path, host, executable):
     if value.get("autonomy") is not None:
         schedule.require_review_policy(value)
     with workflow.state.open_directory(directory, create=True) as parent:
-        control = lock_file(parent, "supervisor-control.lock")
+        request = acquire_request_lock(parent)
+        try:
+            control = lock_file(parent, "supervisor-control.lock")
+        except BaseException:
+            os.close(request)
+            raise
         try:
             verify_control_lock(parent, control)
             try:
@@ -179,7 +184,6 @@ def start(project_root, contract_path, host, executable):
             except BlockingIOError as error:
                 raise ValueError("Supervisor is already running") from error
             verify_control_lock(parent, control)
-            request = acquire_request_lock(parent)
             try:
                 lock = lock_file(parent, "supervisor.lock")
                 try:
@@ -188,6 +192,17 @@ def start(project_root, contract_path, host, executable):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as error:
                         raise ValueError("Supervisor is already running") from error
+                    if expected_status is not None:
+                        previous = (expected_status.get("last_result") if expected_status.get("status") == "interrupted"
+                                    else None if expected_status.get("status") == "not-started" else expected_status)
+                        current = (journal.read_at(parent, "supervisor-status.json")[0]
+                                   if journal.exists_at(parent, "supervisor-status.json") else None)
+                        if current != previous:
+                            os.close(lock)
+                            if isinstance(current, dict) and current.get("status") in {"blocked", "stopped", "completed"}:
+                                return current
+                            return {"status": "uncertain", "reason": "Controller status changed before start",
+                                    "last_result": current}
                     guard_lock = lock_file(parent, "supervisor-guard.lock")
                     try:
                         try:
@@ -212,6 +227,7 @@ def start(project_root, contract_path, host, executable):
                     raise
             finally:
                 os.close(request)
+                request = None
             try:
                 history = load("supervisor_guard_recovery").inspect(contract, workflow.guarded_sha(contract, value),
                             workflow=workflow, journal=journal, runtime=runtime)
@@ -260,6 +276,8 @@ def start(project_root, contract_path, host, executable):
             finally:
                 os.close(lock)
         finally:
+            if request is not None:
+                os.close(request)
             os.close(control)
 
 
@@ -301,51 +319,88 @@ def stop(contract_path):
             os.close(request)
 
 
+def control_in_progress(parent):
+    """Observe a control request without waiting for it while holding request lock."""
+    if not journal.exists_at(parent, "supervisor-control.lock"):
+        return False
+    control = lock_file(parent, "supervisor-control.lock")
+    try:
+        verify_control_lock(parent, control)
+        try:
+            fcntl.flock(control, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            busy = False
+        except BlockingIOError:
+            busy = True
+        verify_control_lock(parent, control)
+        return busy
+    finally:
+        os.close(control)
+
+
 def status(contract_path):
     """Report actual lock ownership and the last durable controller result."""
     contract = Path(contract_path)
     directory = paths(contract)
+    opened = False
     try:
         parent_context = workflow.state.open_directory(directory)
         with parent_context as parent:
+            opened = True
+            request = acquire_request_lock(parent)
             try:
-                lock = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
-            except FileNotFoundError:
-                if journal.exists_at(parent, "supervisor-config.json"):
-                    raise ValueError("Supervisor lock is missing")
-                return {"status": "not-started"}
-            try:
-                verify_controller_lock(parent, lock)
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    running = False
-                except BlockingIOError:
-                    running = True
-                guard_lock = lock_file(parent, "supervisor-guard.lock")
-                try:
-                    verify_guard_lock(parent, guard_lock)
-                    if not running:
-                        try:
-                            fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            running = True
-                        verify_guard_lock(parent, guard_lock)
-                finally:
-                    os.close(guard_lock)
-                record = None
-                if journal.exists_at(parent, "supervisor-status.json"):
-                    record, _ = journal.read_at(parent, "supervisor-status.json")
-                if running:
-                    return {"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
-                            "last_result": record}
-                if record and record.get("status") in {"blocked", "stopped", "completed"}:
-                    return record
-                if record is None and not journal.exists_at(parent, "supervisor-config.json"):
+                    lock = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
+                except FileNotFoundError:
+                    if journal.exists_at(parent, "supervisor-config.json"):
+                        raise ValueError("Supervisor lock is missing")
+                    if control_in_progress(parent):
+                        return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
                     return {"status": "not-started"}
-                return {"status": "interrupted", "last_result": record}
+                try:
+                    verify_controller_lock(parent, lock)
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        running = False
+                    except BlockingIOError:
+                        running = True
+                    guard_lock = lock_file(parent, "supervisor-guard.lock")
+                    try:
+                        verify_guard_lock(parent, guard_lock)
+                        if not running:
+                            try:
+                                fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                running = True
+                            verify_guard_lock(parent, guard_lock)
+                    finally:
+                        os.close(guard_lock)
+                    record = None
+                    if journal.exists_at(parent, "supervisor-status.json"):
+                        record, _ = journal.read_at(parent, "supervisor-status.json")
+                    control_busy = not running and control_in_progress(parent)
+                    verify_request_lock(parent, request)
+                    if running:
+                        return {"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
+                                "last_result": record}
+                    if control_busy:
+                        return {"status": "uncertain", "reason": "Supervisor control operation is in progress",
+                                "last_result": record}
+                    if record and record.get("status") in {"blocked", "stopped", "completed"}:
+                        return record
+                    if record is None and not journal.exists_at(parent, "supervisor-config.json"):
+                        return {"status": "not-started"}
+                    return {"status": "interrupted", "last_result": record}
+                finally:
+                    os.close(lock)
             finally:
-                os.close(lock)
+                os.close(request)
+    except TimeoutError as error:
+        if str(error) != "Supervisor request lock is busy":
+            raise
+        return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
     except FileNotFoundError:
+        if opened:
+            raise
         return {"status": "not-started"}
 
 
