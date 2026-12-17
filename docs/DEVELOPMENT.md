@@ -517,6 +517,9 @@ Test concurrent requests, exhaustion, unchanged conditions, missing results, dea
 `scenario_recovery_probe.py` applies that journal to the recorded initial or final scenario while holding every
 participant lock. Scenario retry selection and historical selection audit retain both observations and the
 original multi-repository state binding.
+`author_host_diagnostic.py` reports a live executable observation bound to an exhausted, retired initial-author
+launch. It is not an immutable recovery record; its diagnostic does not establish causation or grant another
+attempt. Exercise changed source, excluded paths, a busy worker or lock, and tampered observations.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet

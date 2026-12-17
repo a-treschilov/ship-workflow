@@ -1237,14 +1237,14 @@ def mark_work_started(contract_path, repo=None):
 
 
 @contextmanager
-def prepare_run_artifact(contract_path, repo=None):
+def prepare_run_artifact(contract_path, repo=None, *, nonblocking=False):
     value = state.load(contract_path)
     root = guarded_resolve(contract_path, value).parent
     policies = read_policy(value)
     state.guard_excluded_paths(root, policies, pinned=bool(policies))
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
         current = guarded_load(contract_path, value)
         require(current == value, "Contract changed while acquiring the run lock")
         require_slicer_work(contract_path, value)

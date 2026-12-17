@@ -335,6 +335,15 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
     previous_path, previous = events[-1][1:]
     identifier, retry_number, stopped = select_attempt(project, contract, value, repo, previous_path, previous)
     if stopped is not None:
+        if stopped.get("status") == "blocked" and stopped.get("failure") == "pre-intent":
+            try:
+                diagnostic = load("author_host_diagnostic").observe(contract, value, repo, previous_path, identifier,
+                    workflow=workflow, journal=journal, runtime=runtime, agent=phase.agent_operation,
+                    preintent=load("author_preintent_retry"))
+            except (OSError, ValueError) as error:
+                return {**stopped, "diagnostic": {"status": "unverified", "reason": str(error)}}
+            if diagnostic is not None:
+                return {**stopped, "diagnostic": diagnostic}
         return stopped
     retry_counts = {"technical_retries_used": 0, "scope_reconciliation_retries_used": 0}
     base = "auto-implement-" + workflow.guarded_sha(previous_path, value)

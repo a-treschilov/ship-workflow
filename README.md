@@ -146,6 +146,8 @@ records and observes it under a separate run-wide allowance before the original 
 still pass and its recovery evidence is retained in the run history.
 Concurrent controller starts or resumes join an observed controller; if its control operation is still being
 published, the command reports `uncertain` and preserves the last result for a subsequent status check.
+An exhausted initial-author launch can report the live host-executable condition alongside its retirement evidence;
+this diagnosis does not by itself authorize a retry.
 The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
 demonstrate the expected symptom or success.
 For a failed check after slice integration, an independent observer can identify a uniquely owned source path

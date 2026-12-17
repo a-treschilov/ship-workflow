@@ -443,6 +443,11 @@ status fields remain available.
 Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
 other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
 status again instead of starting another controller.
+For an initial repository author whose confirmed pre-intent failures exhausted the technical limit, the controller
+can also report a live observation of its original host executable, linked to the recorded retirement evidence.
+The observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
+executable caused the launch failure and does not authorize a retry. The initial-author recovery path remains
+unsupported.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
 stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
 reconciled against that controller. A response without a controller remains diagnostic when the process exit code
