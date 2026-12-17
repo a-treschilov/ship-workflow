@@ -80,9 +80,17 @@ def phase_locks(contract_path, contract, phase, role):
     paths = contract.get("repo_paths")
     if not isinstance(paths, dict) or any(repo not in paths for repo in repos):
         raise ValueError("Agent phase has no repository roots")
-    if (role == "implementer" and phase.get("phase") != "matrix-refresh" and phase.get("repo") is not None
-            and contract.get("telemetry_policy", {}).get("agent_handoff_binding_required")
-            and any(item.get("consumer") == phase["repo"] for item in contract.get("repo_handoffs", []))):
+    state_hash = phase.get("previous_state_sha256")
+    identifier = phase.get("phase_id")
+    reviewer_retry = (re.fullmatch(re.escape("auto-review-" + state_hash) + r"-retry-([1-9][0-9]*)", identifier)
+                      if isinstance(state_hash, str) and isinstance(identifier, str) else None)
+    recovered_reviewer = (role == "reviewer" and phase.get("phase") == "review" and phase.get("slice_id") is None
+                          and reviewer_retry and int(reviewer_retry.group(1)) > (contract.get("autonomy") or {}).get("technical_retries", 0))
+    handoff_author = (role == "implementer" and phase.get("phase") != "matrix-refresh" and phase.get("repo") is not None
+                      and contract.get("telemetry_policy", {}).get("agent_handoff_binding_required")
+                      and any(item.get("consumer") == phase["repo"] for item in contract.get("repo_handoffs", [])))
+    if recovered_reviewer or handoff_author:
+        runtime_access.guard(contract_path, [Path(__file__).with_name("repo_handoffs.py")])
         handoffs = load("repo_handoffs")
         adapter = SimpleNamespace(state=runtime_access.state, read_policy=runtime_access.state.read_policy_input)
         runtime_access.guard(contract_path, [Path("/tmp")])
@@ -387,12 +395,16 @@ def verify_repair_source(task, *, inherited_value=None):
         return (runtime_access.state.contract_read_policy(contract_path) if inherited_value is None else
                 inherited_value.get("_read_policy", runtime_access.state.read_policy_input(inherited_value)))
 
+    contract_path = Path(task["contract_path"])
+    policies = read_policies(contract_path)
+    for path in (contract_path, Path(task["phase_start_path"])):
+        runtime_access.state.guard_excluded_paths(path, policies, pinned=bool(policies))
     phase, phase_hash = operation_journal.read(Path(task["phase_start_path"]))
     if phase_hash != task["phase_start_sha256"]:
         raise ValueError("Repair phase start changed before dispatch")
-    if inherited_value is not None and not (task.get("role") == "implementer" and phase.get("phase") == "implement"
-                                            and phase.get("slice_id") is None and isinstance(phase.get("repo"), str)):
-        raise ValueError("Inherited source verification requires an initial repository author")
+    if inherited_value is not None and not (phase.get("slice_id") is None and isinstance(phase.get("repo"), str)
+            and (task.get("role"), phase.get("phase")) in {("implementer", "implement"), ("reviewer", "review")}):
+        raise ValueError("Inherited source verification requires an initial author or repository reviewer")
     if (task.get("role") == "implementer" and phase.get("phase") == "implement" and phase.get("slice_id") is None
             and isinstance(phase.get("repo"), str) and isinstance(task.get("contract_path"), str)):
         contract_path = Path(task["contract_path"])
@@ -621,9 +633,23 @@ def verify_repair_source(task, *, inherited_value=None):
     if not previous_path.is_absolute() or not previous_path.is_relative_to(contract_path.parent):
         raise ValueError("Repair predecessor must be inside the run")
     runtime_access.guard(contract_path, [previous_path])
+    policies = read_policies(contract_path)
+    runtime_access.state.guard_excluded_paths(previous_path, policies, pinned=bool(policies))
     previous, previous_hash = operation_journal.read(previous_path)
     if not isinstance(previous, dict) or previous_hash != phase.get("previous_state_sha256"):
         raise ValueError("Repair predecessor changed before dispatch")
+    reviewer_retry = re.fullmatch(re.escape("auto-review-" + previous_hash) + r"-retry-([1-9][0-9]*)", phase["phase_id"])
+    if (task.get("role") == "reviewer" and phase.get("phase") == "review" and phase.get("slice_id") is None
+            and reviewer_retry and int(reviewer_retry.group(1)) > (contract.get("autonomy") or {}).get("technical_retries", 0)):
+        value = contract if inherited_value is None else inherited_value
+        def guard_recovery(path, _value):
+            runtime_access.guard(contract_path, [path])
+            policies = read_policies(contract_path)
+            runtime_access.state.guard_excluded_paths(Path(path), policies, pinned=bool(policies))
+        guard_recovery(Path(__file__).with_name("reviewer_recovery_proof.py"), value)
+        load("reviewer_recovery_proof").require_chain(contract_path, value, phase["repo"], previous_hash,
+            phase["phase_id"], phase["at"], timestamp=runtime_access.state.timestamp, require=runtime_access.state.require,
+            guard_path=guard_recovery, live=True)
     if review and source.get("state_sha256") != previous_hash:
         raise ValueError("Review source does not bind its predecessor")
     manifest = source.get("manifest")

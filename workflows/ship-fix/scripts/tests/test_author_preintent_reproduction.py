@@ -288,7 +288,7 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         proof = implementation.load("author_recovery_proof")
         value = workflow.contract(self.contract)
         state_hash = identifier.removeprefix("auto-implement-")
-        self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=True))
+        self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=True, guard_path=workflow.guard_path))
         after = json.loads(Path(recovered["result_path"]).read_text())["after_path"]
         after_id = json.loads(Path(after).read_text())["operation"]
         locked = []
@@ -297,13 +297,13 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
                 descriptor = os.open(self.run / "operations" / (operation + ".lock"), os.O_RDWR)
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked.append(descriptor)
-            self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=False))
+            self.assertIsNotNone(proof.successful(self.contract, value, "api", state_hash, identifier, live=False, guard_path=workflow.guard_path))
             output = self.run / "operations" / (after_id + "-stdout")
             original = output.read_bytes()
             try:
                 output.write_bytes(original + b"tampered")
                 with self.assertRaises(ValueError):
-                    proof.successful(self.contract, value, "api", state_hash, identifier, live=False)
+                    proof.successful(self.contract, value, "api", state_hash, identifier, live=False, guard_path=workflow.guard_path)
             finally:
                 output.write_bytes(original)
         finally:
@@ -318,7 +318,7 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
             self.assertEqual("available", rejoined["status"], rejoined)
             self.assertEqual(after_id, rejoined["operation"])
             with self.assertRaises(TimeoutError):
-                proof.successful(self.contract, value, "api", state_hash, identifier, live=True)
+                proof.successful(self.contract, value, "api", state_hash, identifier, live=True, guard_path=workflow.guard_path)
             self.assertLess(time.monotonic() - started, 5)
         finally:
             for descriptor in descriptors:
@@ -327,7 +327,7 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         inherited = workflow.with_read_policy(value, ((str(self.run), ("api/state-1.json",)),))
         with patch("os.open", wraps=os.open) as opened:
             with self.assertRaisesRegex(ValueError, "read_excludes"):
-                proof.successful(self.contract, inherited, "api", state_hash, identifier, live=True)
+                proof.successful(self.contract, inherited, "api", state_hash, identifier, live=True, guard_path=workflow.guard_path)
             self.assertNotIn(excluded.name, [str(call.args[0]) for call in opened.call_args_list])
         finished = self.finish()
         self.assertEqual("implemented", finished["status"], finished)
@@ -343,7 +343,7 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
             with self.subTest(excluded=excluded), patch("os.open", wraps=os.open) as opened:
                 with self.assertRaisesRegex(ValueError, "read_excludes"):
                     proof.successful(self.contract, inherited, "api", identifier.removeprefix("auto-implement-"),
-                                     identifier, live=False)
+                                     identifier, live=False, guard_path=workflow.guard_path)
                 self.assertNotIn(excluded.name, [str(call.args[0]) for call in opened.call_args_list])
         with patch.object(sys, "executable", str(self.project / "different-python")):
             self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])

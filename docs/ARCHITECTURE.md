@@ -121,6 +121,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/slice_failed_check_phase.py` | Validate the proposed first author phase against the current checkpoint and original author | Publish a phase, authorize retries or start an operation |
 | `lib/author_host_diagnostic.py` | Report a live host-executable condition against an exhausted, retired initial-author or repository-reviewer launch | Publish immutable recovery evidence, establish causation or authorize a retry |
 | `lib/author_recovery_probe.py`, `lib/author_recovery_proof.py` | Journal and audit a bounded correction of that executable in the original run | Establish why launch failed or certify implementation |
+| `lib/reviewer_recovery_probe.py`, `lib/reviewer_recovery_proof.py` | Bind an exhausted repository reviewer's host correction and extra retries to the shared recovery ledger | Treat a correction as an independent review |
 | `lib/autonomous_bootstrap.py` | Detach proposal-to-controller setup and rejoin a recorded bootstrap | Automate unsupported lifecycle stages or certify acceptance |
 | `lib/autonomous_proposal.py` | Compile an untrusted setup proposal using caller-owned authorization, repository mapping, read policy and rubrics | Extract a plan, publish a run, or certify semantic completeness |
 | `lib/autonomous_publication.py` | Publish and validate a compiled candidate in its bootstrap-bound initialized run | Create that run, extract a plan or start execution |

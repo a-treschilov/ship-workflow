@@ -113,7 +113,7 @@ def parser():
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--reason", required=True, help="Describe the correction that warrants a recheck")
     recovery = commands.add_parser("recover", help="Record a bounded recovery after correcting a diagnosed blocker",
-                                   description="Recheck a recorded dependency or retired initial-author host executable after a concrete correction.")
+                                   description="Recheck a recorded dependency or retired author or reviewer host executable after a concrete correction.")
     recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
     recovery.add_argument("--blocker", required=True, help="Blocker identifier reported by status")
     recovery.add_argument("--reason", required=True, help="Describe the concrete correction")

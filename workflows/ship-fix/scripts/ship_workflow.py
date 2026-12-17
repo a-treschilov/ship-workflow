@@ -2231,10 +2231,10 @@ def pending_slice_failed_check(contract_path, repo):
     return _load_internal("slice_failed_check_reservation").pending(contract_path, repo)
 
 
-def failed_check_boundary(contract_path):
+def failed_check_boundary(contract_path, *, deadline=None):
     access = SimpleNamespace(contract=contract, guarded_resolve=guarded_resolve, guard_path=guard_path,
                              state=state, _load_internal=_load_internal)
-    return _load_internal("failed_check_lock").hold(contract_path, workflow=access)
+    return _load_internal("failed_check_lock").hold(contract_path, workflow=access, deadline=deadline)
 
 
 def slice_plan_gap_access():
@@ -4092,9 +4092,10 @@ def phase_from_record(contract_path, record, out):
         guarded_names=guarded_names,
         guarded_sha=guarded_sha,
         guarded_exists=guarded_exists)
-    recorder = phase_events.PhaseRecorder(state, _artifact_access, slicer, VERSION, END_REASONS, access)
-    with failed_check_boundary(contract_path):
-        return recorder.phase_from_record(contract_path, record, out)
+    recorder = phase_events.PhaseRecorder(state, _artifact_access, slicer, VERSION, END_REASONS, access,
+                                         agent_implementation_proof_module.agent.operation_journal, repo_handoffs,
+                                         failed_check_boundary)
+    return recorder.phase_from_record(contract_path, record, out)
 
 
 def digest_access():

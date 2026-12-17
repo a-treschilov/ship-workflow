@@ -525,6 +525,9 @@ accounting includes prior technical and scope categories; audit uses the caller'
 recorded interpreter. Exercise changed source, excluded paths, a busy worker or lock, mixed retry categories,
 concurrent recovery, exhausted allowance and tampered observations. An unstarted before-probe must bind the
 current interpreter; an after-probe must bind the sealed before command, never an unverified task's interpreter.
+`reviewer_recovery_probe.py` and `reviewer_recovery_proof.py` apply the same ledger to an exhausted repository
+reviewer launch, bind every extra retry before phase publication and worker execution, and seal the correction into
+the independent review. Historical contracts without a recovery allowance retain their original retry limit.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet

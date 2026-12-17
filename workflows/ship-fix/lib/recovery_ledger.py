@@ -61,8 +61,9 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     kind = "pre_review_checks" if phase.startswith("auto-pre-review-") else "required_gates" if phase.startswith("auto-gates-") else None
     declaration = next((item for item in value.get(kind, {}).get(repo, [])
                         if item.get("id") == task.get("check_id")), None) if kind else None
-    if phase.startswith("auto-implement-"):
-        declared, _, _, _ = probe.author_adapter().declaration(Path(contract), value, repo, Path(task["state_path"]),
+    adapter = probe.host_adapter(phase, contract=contract, runtime=runtime)
+    if adapter is not None:
+        declared, _, _, _ = adapter.declaration(Path(contract), value, repo, Path(task["state_path"]),
                             phase, task.get("check_id"), workflow=workflow, journal=journal, runtime=runtime, live=False,
                             probe_argv=task.get("argv"))
     elif phase.startswith("auto-scenario-"):
@@ -166,7 +167,7 @@ def history(contract, value, *, workflow, journal, runtime):
     return result
 
 
-def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal, runtime, live):
+def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal, runtime, live, locks_held=False):
     """Find a completed correction for one exact failed phase and return its seals."""
     entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
     matches = [entry for entry in entries if entry[3] and entry[3]["status"] == "available"
@@ -195,9 +196,9 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
             record = workflow.guarded_load(record_path, value)
             seals.extend([str(record_path), *record["artifact_hashes"].keys()])
     if live:
-        is_author = phase_id.startswith("auto-implement-")
+        is_host = phase_id.startswith(("auto-implement-", "auto-review-"))
         with ExitStack() as stack:
-            if is_author:
+            if is_host and not locks_held:
                 original_deadline = journal.autonomous_deadline(str(contract))
                 wait_until = datetime.now(timezone.utc) + timedelta(seconds=1)
                 if original_deadline is not None:
@@ -205,7 +206,7 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
                 for descriptor in journal.acquire_repository_locks(before["locks"], deadline=wait_until.isoformat()):
                     stack.callback(os.close, descriptor)
             for identifier, task in ((request["blocker"], before), (after_id, after)):
-                context = (workflow, journal, runtime, value) if is_author else None
+                context = (workflow, journal, runtime, value) if is_host else None
                 probe.preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"], task["deadline"],
                                 context=context)
     return {"request_path": str(request_path), "request_sha256": request_sha,

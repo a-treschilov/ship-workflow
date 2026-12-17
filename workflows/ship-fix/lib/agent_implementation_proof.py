@@ -185,7 +185,9 @@ def prior_retry_paths(contract_path, value, repo, previous_path, previous, ident
             if technical_used < technical_limit:
                 technical_used += 1
             else:
-                recovered = load("author_recovery_proof").successful(contract_path, value, repo, state_hash, prior, live=False)
+                access.guard_path(Path(__file__).with_name("author_recovery_proof.py"), value)
+                recovered = load("author_recovery_proof").successful(contract_path, value, repo, state_hash, prior,
+                                                                      live=False, guard_path=access.guard_path)
                 access.require(recovered is not None and access.timestamp(recovered["finished_at"]) <= access.timestamp(final_start["at"]),
                                "Implementation host recovery is missing or not yet complete")
                 sealed.extend(recovered["paths"])

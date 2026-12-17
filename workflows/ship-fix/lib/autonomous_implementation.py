@@ -176,8 +176,10 @@ def select_attempt(project, contract, value, repo, previous_path, previous):
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if technical_used >= limit:
+                if recovery_limit:
+                    runtime.guard(contract, [Path(__file__).with_name("author_recovery_proof.py")])
                 recovered = load("author_recovery_proof").successful(contract, value, repo, state_hash, identifier,
-                                                                      live=False) if recovery_limit else None
+                    live=False, guard_path=workflow.guard_path) if recovery_limit else None
                 if recovered is None:
                     return identifier, number, {"status": "blocked", "phase_id": identifier,
                         "reason": "Implementation technical retries exhausted", "failure": "pre-intent",
@@ -342,6 +344,7 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
     if stopped is not None:
         if stopped.get("status") == "blocked" and stopped.get("failure") == "pre-intent":
             try:
+                runtime.guard(contract, [Path(__file__).with_name("author_host_diagnostic.py")])
                 diagnostic = load("author_host_diagnostic").observe(contract, value, repo, previous_path, identifier,
                     workflow=workflow, journal=journal, runtime=runtime, agent=phase.agent_operation,
                     preintent=load("author_preintent_retry"))
@@ -349,6 +352,7 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
                 return {**stopped, "diagnostic": {"status": "unverified", "reason": str(error)}}
             if diagnostic is not None:
                 if (value.get("autonomy") or {}).get("recovery_retries", 0) > 0:
+                    runtime.guard(contract, [Path(__file__).with_name("recovery_probe.py")])
                     probe = load("recovery_probe")
                     check_id = probe.author_adapter().CHECK_ID
                     observation_id = probe.identifier(workflow.guarded_sha(previous_path, value), identifier,

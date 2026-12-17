@@ -16,9 +16,15 @@ def load(name, path=None):
     return module
 
 
-def successful(contract, value, repo, state_sha, phase_id, *, live):
+def successful(contract, value, repo, state_sha, phase_id, *, live, guard_path, locks_held=False):
     """Return the sealed correction and completion time, or None when none exists."""
     contract = Path(contract)
+    library = Path(__file__).parent
+    for name in ("agent_operation", "module_loader", "agent_command", "agent_result", "operation_journal",
+                 "runtime_access", "descriptor_paths", "repository_locks", "repo_handoffs", "process_guard", "recovery_ledger",
+                 "recovery_probe"):
+        guard_path(library / (name + ".py"), value)
+    guard_path(library.parent / "scripts" / "ship_state.py", value)
     agent = load("agent_operation")
     state = agent.runtime_access.state
     policies = value.get("_read_policy", state.read_policy_input(value))
@@ -89,7 +95,7 @@ def successful(contract, value, repo, state_sha, phase_id, *, live):
     journal = GuardedJournal()
     ledger = load("recovery_ledger")
     result = ledger.successful(contract, value, repo, state_sha, phase_id, workflow=workflow,
-                               journal=journal, runtime=runtime, live=live)
+                               journal=journal, runtime=runtime, live=live, locks_held=locks_held)
     if result is None:
         return None
     outcome = workflow.guarded_load(result["result_path"], value)

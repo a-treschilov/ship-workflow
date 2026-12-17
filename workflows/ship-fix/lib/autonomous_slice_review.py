@@ -91,7 +91,7 @@ def _advance(project, contract, value, repo, slice_id, schedule, host, executabl
         recorded = phase.finish(project, contract, identifier, status=outcome)
         if recorded.get("status") != "recorded":
             return {"status": "uncertain", "phase_id": identifier}
-        failure = repository_review.technical_failure(recorded["observation"], end)
+        failure = repository_review.technical_failure(recorded["observation"], end, contract=contract)
         if failure is None:
             break
         if attempt == limit:
@@ -192,7 +192,7 @@ def _advance(project, contract, value, repo, slice_id, schedule, host, executabl
         recorded = phase.finish(project, contract, identifier, status=outcome)
         if recorded["status"] != "recorded":
             return {"status": recorded["status"], "phase_id": identifier}
-        if repository_review.technical_failure(recorded["observation"], recorded["phase"]):
+        if repository_review.technical_failure(recorded["observation"], recorded["phase"], contract=contract):
             return _advance(project, contract, value, repo, slice_id, schedule, host, executable, verify_models)
     end, _ = journal.read(end_path)
     if end.get("status") != "passed":

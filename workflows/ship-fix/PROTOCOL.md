@@ -501,15 +501,16 @@ successful transition. The probe's deadline is at most ten seconds and never lat
 deadline; normal guarded-process termination and its grace period apply at that deadline.
 An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
 does not authorize a retry. Contracts without this allowance preserve their existing behavior.
-An exhausted initial-author launch confirmed retired before intent can use the same command when the separately
-journaled host-executable observation reports unavailable. The probe checks the executable from that exact retired
+An exhausted initial-author or repository-reviewer launch confirmed retired before intent can use the same command
+when the separately journaled host-executable observation reports unavailable. The probe checks the executable from that exact retired
 task under the repository locks; its before and after results, retirement and source binding are sealed. The active
 supervising host must first correct the condition and supply the reported blocker and a concrete reason. A confirmed
-available after-observation permits one new author attempt within the shared run-wide recovery allowance; it does not
+available after-observation permits one new attempt of that role within the shared run-wide recovery allowance; it does not
 prove why the earlier launch failed or that implementation succeeded. Previous technical and scope retries remain
 counted by category, and the original source, baselines, deadline and author evidence remain binding. If no unavailable
 before-observation was recorded, no such correction can be inferred from a currently available executable.
-An unstarted initial-author before-probe may launch only with the current helper's interpreter. Its after-probe
+The retried reviewer must still independently review the bound source; its resulting review seals the recovery chain.
+An unstarted host before-probe may launch only with the current helper's interpreter. Its after-probe
 uses the command sealed by that completed before-observation. If an unstarted before-probe names a different
 interpreter after a helper environment change, leave it blocked for diagnosis; historical observations do not
 depend on the interpreter path of the later auditor.

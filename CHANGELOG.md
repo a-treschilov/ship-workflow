@@ -11,6 +11,8 @@
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
 - Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
 - Report the same diagnostic for an exhausted repository reviewer's retired pre-intent launch.
+- Permit a separately observed reviewer host correction to resume the same independent review within the shared
+  recovery allowance and retain its evidence in the resulting review history.
 - Permit a separately observed host-executable correction to resume that initial author within the shared recovery
   allowance, retaining prior retry categories and the original run evidence. Bind each observation's interpreter
   to the current helper or the recorded recovery request before execution.

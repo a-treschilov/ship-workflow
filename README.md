@@ -150,7 +150,8 @@ An exhausted initial-author launch can report the live host-executable condition
 this diagnosis does not by itself authorize a retry. With an opted-in recovery allowance, a separately recorded
 unavailable observation can be followed by `ship_run.py recover` after the active host corrects the executable;
 the available observation permits one author retry in the same run and retains the original budgets and evidence.
-An exhausted repository reviewer can report the same live host diagnostic; that diagnostic alone does not permit a retry.
+An exhausted repository reviewer can use the same observed host correction within the shared recovery allowance;
+its new independent review must still complete and seal the recovery evidence.
 The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
 demonstrate the expected symptom or success.
 For a failed check after slice integration, an independent observer can identify a uniquely owned source path
