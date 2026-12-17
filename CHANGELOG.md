@@ -7,6 +7,7 @@
 - Diagnose declared unavailable dependencies in failed repository checks and fix scenarios and support bounded same-run recovery
   after a confirmed correction, retaining the observations and check retry history.
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
+- Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
 - Require evidence inspection before resuming when status cannot audit recovery budgets, while preserving active

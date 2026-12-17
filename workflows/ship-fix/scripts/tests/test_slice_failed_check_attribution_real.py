@@ -181,6 +181,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             scheduled = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable),
                                        datetime.now(timezone.utc) + timedelta(seconds=90))
         self.assertEqual("blocked", scheduled["status"], scheduled)
+        self.assertIn("descendants", scheduled["reason"])
         self.assertEqual(result["attribution_path"], scheduled["attribution_path"])
         self.assertEqual("slice-check-attribution", scheduled["stage"])
         self.assertEqual(result, self.run_attribution("gates"))

@@ -176,7 +176,8 @@ def attribute_sliced_failure(project, contract, value, repo, host, executable, k
     observed = load("slice_failed_check_attribution").advance(project, contract, repo, host, executable, kind=kind)
     if observed.get("status") == "attributed":
         observed = {**observed, "status": "blocked",
-                    "reason": "Scoped slice check repair is not yet available for the attributed failure"}
+                    "reason": "Scoped slice author dispatch is unavailable; process-group exit does not confirm "
+                              "that all descendants of earlier writers and checks have exited"}
     return {**result, "failed_phase_id": result.get("phase_id"), **observed}
 
 
@@ -198,7 +199,8 @@ def _step(project, contract, value, host, executable, deadline):
                 pending = load("slice_failed_check_reservation").pending(contract, repo)
                 workflow.require(pending is not None, "Failed-check reservation is not auditable")
                 return {"status": "blocked", "repo": repo, "stage": "slice-check-repair",
-                        "reason": "A failed-check repair is reserved; scoped author dispatch is not yet available",
+                        "reason": "A failed-check repair is reserved; scoped author dispatch and descendant "
+                                  "containment verification are unavailable",
                         "reservation_path": pending["path"], "authorization_path": reference["path"],
                         "deadline_at": deadline.isoformat()}
         current = summary.get("current_status")
