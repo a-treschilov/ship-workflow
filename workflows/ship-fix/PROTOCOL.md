@@ -507,6 +507,10 @@ available after-observation permits one new author attempt within the shared run
 prove why the earlier launch failed or that implementation succeeded. Previous technical and scope retries remain
 counted by category, and the original source, baselines, deadline and author evidence remain binding. If no unavailable
 before-observation was recorded, no such correction can be inferred from a currently available executable.
+An unstarted initial-author before-probe may launch only with the current helper's interpreter. Its after-probe
+uses the command sealed by that completed before-observation. If an unstarted before-probe names a different
+interpreter after a helper environment change, leave it blocked for diagnosis; historical observations do not
+depend on the interpreter path of the later auditor.
 An autonomous fix scenario may declare the same `recovery_probe` in its scenario probe. A failed initial or final
 scenario then observes that dependency under all participant locks. A confirmed correction permits a fresh
 scenario operation against the same bound states; the initial selection or final selection seals the failed

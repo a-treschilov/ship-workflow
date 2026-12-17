@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 
 def validate(value):
@@ -60,7 +61,32 @@ def author_adapter():
     return module
 
 
-def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *, context=None):
+def authorize_author_launch(contract, value, task, *, workflow, journal, runtime):
+    """Bind execution to the current interpreter or the reserved before-observation."""
+    if task["boundary"] == "before":
+        if task["argv"][0] != sys.executable:
+            raise ValueError("Unstarted author probe interpreter differs from the current interpreter")
+        return
+    before_id = identifier(task["state_sha256"], task["phase_id"], task["check_id"], "before", "")
+    spec = importlib.util.spec_from_file_location("ship_recovery_before_ledger", Path(__file__).with_name("recovery_ledger.py"))
+    ledger = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ledger)
+    entries = ledger.history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
+    matching = [entry for entry in entries if entry[0]["blocker"] == before_id and entry[0]["reason"] == task["reason"]]
+    if len(matching) != 1 or matching[0][3] is not None:
+        raise ValueError("Author after-probe has no pending recovery request")
+    before = matching[0][5]
+    fields = ("contract_path", "contract_sha256", "repo", "state_path", "state_sha256", "phase_id", "check_id",
+              "failure_path", "argv", "cwd", "locks")
+    if any(task.get(key) != before.get(key) for key in fields):
+        raise ValueError("Author probe interpreter differs from its sealed before observation")
+    requested = journal.parse_deadline(matching[0][0]["created_at"])
+    created = journal.parse_deadline(task.get("created_at"))
+    if requested is None or created is None or created < requested:
+        raise ValueError("Author after-probe predates its recovery request")
+
+
+def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *, context=None, execution=False):
     """Recheck a declared probe and its failed check while repository locks are held."""
     if context is None:
         gates = gates_module()
@@ -105,6 +131,8 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *,
     if operation_id != identifier(state_hash, phase_id, task["check_id"], task["boundary"], task["reason"]):
         raise ValueError("Recovery probe does not bind its failed operation")
     if phase_id.startswith("auto-implement-"):
+        if execution:
+            authorize_author_launch(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
         return author_adapter().preflight(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
     if phase_id.startswith("auto-scenario-"):
         declared, _, _, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
@@ -274,9 +302,11 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         expires = min(created + timedelta(seconds=10), original_deadline) if original_deadline else created + timedelta(seconds=10)
         if expires <= created:
             return {"status": "blocked", "reason": "Autonomous deadline reached"}
+        candidate_task = {**common, "created_at": created.isoformat(), "deadline": expires.isoformat()}
+        if phase_id.startswith("auto-implement-"):
+            authorize_author_launch(contract, value, candidate_task, workflow=workflow, journal=journal, runtime=runtime)
         try:
-            journal.publish(task_path, {**common, "created_at": created.isoformat(), "deadline": expires.isoformat()},
-                            policy_contract=str(contract))
+            journal.publish(task_path, candidate_task, policy_contract=str(contract))
         except FileExistsError:
             pass
     task, _ = journal.read(task_path)
@@ -302,6 +332,8 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         if workflow.guarded_exists(launch, value):
             return {"status": "blocked", "operation": operation_id,
                     "reason": "Recovery probe launch lacks a confirmed operation"}
+        if phase_id.startswith("auto-implement-"):
+            authorize_author_launch(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
         if journal.parse_deadline(task["deadline"]) <= datetime.now(timezone.utc):
             return {"status": "blocked", "operation": operation_id,
                     "reason": "Recovery probe deadline expired before launch"}

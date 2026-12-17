@@ -2,6 +2,7 @@
 
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -370,6 +371,84 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         self.assertEqual("blocked", self.finish()["status"])
         self.assertFalse(list((self.run / "operations").glob(identifier + "-retry-*-task.json")))
 
+    def test_unstarted_author_probe_rejects_replaced_interpreter(self):
+        self.c["autonomy"].update(technical_retries=0, recovery_retries=1)
+        self.save("contract.json", self.c)
+        identifier, _ = self.prepare_failed_launch()
+        self.assertEqual("blocked", self.finish()["status"])
+        marker = self.run / "operations" / (identifier + "-author-retired.json")
+        state_path = json.loads(marker.read_text())["state_path"]
+        probe = implementation.load("recovery_probe")
+        gates = probe.gates_module()
+        check = probe.author_adapter().CHECK_ID
+        with patch.object(probe, "gates_module", return_value=gates), \
+             patch.object(gates.journal, "start_worker", return_value=None):
+            initial = probe.observe(self.contract, "api", state_path, identifier, check, "before")
+        self.assertEqual("running", initial["status"])
+        task_path = self.run / "operations" / (initial["operation"] + "-recovery-probe-task.json")
+        task = json.loads(task_path.read_text())
+        task["argv"][0] = str(self.project / "different-interpreter")
+        task_path.write_text(json.dumps(task))
+        with self.assertRaisesRegex(ValueError, "interpreter differs"):
+            probe.preflight(self.contract, task["id"], task["argv"], task["cwd"], None, task["locks"], task["deadline"],
+                            execution=True)
+        with patch.object(probe, "gates_module", return_value=gates), \
+             patch.object(gates.journal, "start_worker") as start:
+            with self.assertRaisesRegex(ValueError, "interpreter differs"):
+                probe.observe(self.contract, "api", state_path, identifier, check, "before")
+        start.assert_not_called()
+
+    def test_pending_author_recovery_rejects_replaced_after_interpreter(self):
+        self.c["autonomy"].update(technical_retries=0, recovery_retries=1)
+        self.save("contract.json", self.c)
+        identifier, _ = self.prepare_failed_launch()
+        self.assertEqual("blocked", self.finish()["status"])
+        self.executable.chmod(0o644)
+        self.addCleanup(self.executable.chmod, 0o755)
+        blocked = self.wait_for_unavailable_dependency()
+        self.assertEqual("unavailable", blocked.get("dependency_observation", {}).get("status"), blocked)
+        self.executable.chmod(0o755)
+        ledger = implementation.load("recovery_ledger")
+        observe = ledger.probe.observe
+        reason = "Restored author host executable"
+        operations = self.run / "operations"
+        before = json.loads((operations / (blocked["blocker"] + "-recovery-probe-task.json")).read_text())
+        after_id = ledger.probe.identifier(before["state_sha256"], identifier, before["check_id"], "after", reason)
+        with self.assertRaisesRegex(ValueError, "no pending recovery request"):
+            ledger.probe.observe(self.contract, "api", before["state_path"], identifier, before["check_id"], "after", reason)
+        self.assertFalse((operations / (after_id + "-recovery-probe-task.json")).exists())
+        def reserve_without_after(*args):
+            return {"status": "running"} if args[5] == "after" else observe(*args)
+        with patch.object(ledger.probe, "observe", side_effect=reserve_without_after):
+            pending = ledger.recover(self.contract, blocked["blocker"], reason)
+        self.assertEqual("running", pending["status"], pending)
+        after = {**before, "id": after_id, "boundary": "after", "reason": reason,
+                 "argv": [str(self.project / "different-interpreter"), *before["argv"][1:]]}
+        (operations / (after_id + "-recovery-probe-task.json")).write_text(json.dumps(after))
+        with self.assertRaisesRegex(ValueError, "interpreter differs"):
+            ledger.probe.preflight(self.contract, after_id, after["argv"], after["cwd"], None, after["locks"],
+                                   after["deadline"], execution=True)
+        with self.assertRaisesRegex(ValueError, "interpreter differs"):
+            ledger.recover(self.contract, blocked["blocker"], reason)
+        self.assertFalse((operations / (after_id + "-worker-request.json")).exists())
+        after["argv"] = before["argv"]
+        (operations / (after_id + "-recovery-probe-task.json")).write_text(json.dumps(after))
+        with self.assertRaisesRegex(ValueError, "predates its recovery request"):
+            ledger.probe.preflight(self.contract, after_id, after["argv"], after["cwd"], None, after["locks"],
+                                   after["deadline"], execution=True)
+        created = datetime.now(timezone.utc)
+        after["created_at"] = created.isoformat()
+        after["deadline"] = (created + timedelta(seconds=10)).isoformat()
+        (operations / (after_id + "-recovery-probe-task.json")).write_text(json.dumps(after))
+        observation_path = operations / (blocked["blocker"] + "-observation.json")
+        observation = json.loads(observation_path.read_text())
+        observation["unsealed_change"] = True
+        observation_path.write_text(json.dumps(observation))
+        with self.assertRaisesRegex(ValueError, "does not bind its blocker"):
+            ledger.probe.preflight(self.contract, after_id, after["argv"], after["cwd"], None, after["locks"],
+                                   after["deadline"], execution=True)
+        self.assertFalse((operations / (after_id + "-worker-request.json")).exists())
+
     def test_preintent_then_failed_author_preserves_both_attempts(self):
         identifier, _ = self.prepare_failed_launch()
         marker = self.project / "failed-author"
@@ -510,6 +589,8 @@ def load_tests(loader, tests, pattern):
                                AuthorPreintentReproductionTests("test_exhausted_preintent_reports_host_condition_without_resetting_budget"),
                                AuthorPreintentReproductionTests("test_exhausted_author_host_probe_binds_real_correction"),
                                AuthorPreintentReproductionTests("test_failed_author_host_correction_exhausts_recovery_without_restarting"),
+                               AuthorPreintentReproductionTests("test_unstarted_author_probe_rejects_replaced_interpreter"),
+                               AuthorPreintentReproductionTests("test_pending_author_recovery_rejects_replaced_after_interpreter"),
                                AuthorPreintentReproductionTests("test_preintent_then_failed_author_preserves_both_attempts"),
                                AuthorPreintentReproductionTests("test_failed_author_then_preintent_preserves_both_attempts"),
                                AuthorPreintentReproductionTests("test_failed_author_then_host_recovery_preserves_retry_history")])

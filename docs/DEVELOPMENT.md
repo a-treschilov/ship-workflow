@@ -523,7 +523,8 @@ attempt. `author_recovery_probe.py` separately journals the unavailable and corr
 `author_recovery_proof.py` validates the shared recovery ledger and seals it into a later implementation. Retry
 accounting includes prior technical and scope categories; audit uses the caller's inherited read policy and the
 recorded interpreter. Exercise changed source, excluded paths, a busy worker or lock, mixed retry categories,
-concurrent recovery, exhausted allowance and tampered observations.
+concurrent recovery, exhausted allowance and tampered observations. An unstarted before-probe must bind the
+current interpreter; an after-probe must bind the sealed before command, never an unverified task's interpreter.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet
