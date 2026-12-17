@@ -486,7 +486,8 @@ original reason. Each distinct completed unsuccessful correction consumes a run-
 later correction needs a new reason. A confirmed available observation authorizes one new attempt of the exact
 failed check phase, not a passing result. Resume the controller and require the actual checks, review and
 assessment to pass. The original state, failed operation, observations, request and result are sealed in the
-successful transition. The probe runs for at most ten seconds and never beyond the original autonomous deadline.
+successful transition. The probe's deadline is at most ten seconds and never later than the original autonomous
+deadline; normal guarded-process termination and its grace period apply at that deadline.
 An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
 does not authorize a retry. Contracts without this allowance preserve their existing behavior.
 

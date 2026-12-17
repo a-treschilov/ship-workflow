@@ -154,15 +154,23 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
     after_id = probe.identifier(state_hash, phase_id, before["check_id"], "after", request["reason"])
     after, _, _, _ = observation(contract, value, after_id, "available",
                                   workflow=workflow, journal=journal, runtime=runtime)
-    seals = [str(request_path), str(result_path)]
-    # Seal the request chain, so a later transition cannot make the run-wide budget disappear.
-    seals.extend(str(entry[1]) for entry in entries if entry[0]["number"] < request["number"])
+    seals = []
+    # Seal every earlier completed reservation and observation, not just its request.
+    for prior, prior_path, _, prior_result, prior_result_path, prior_task in entries:
+        if prior["number"] > request["number"]:
+            break
+        if prior_result is None:
+            raise ValueError("An earlier recovery is still unresolved")
+        seals.extend([str(prior_path), str(prior_result_path)])
+        prior_after = probe.identifier(prior_task["state_sha256"], prior_task["phase_id"], prior_task["check_id"],
+                                       "after", prior["reason"])
+        for observed_id in (prior["blocker"], prior_after):
+            record_path = Path(contract).parent / "operations" / (observed_id + "-observation.json")
+            record = workflow.guarded_load(record_path, value)
+            seals.extend([str(record_path), *record["artifact_hashes"].keys()])
     for identifier, task in ((request["blocker"], before), (after_id, after)):
         if live:
             probe.preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"], task["deadline"])
-        record_path = Path(contract).parent / "operations" / (identifier + "-observation.json")
-        record = workflow.guarded_load(record_path, value)
-        seals.extend([str(record_path), *record["artifact_hashes"].keys()])
     return {"request_path": str(request_path), "request_sha256": request_sha,
             "result_path": str(result_path), "paths": list(dict.fromkeys(seals))}
 
@@ -194,6 +202,12 @@ def recover(contract_path, blocker, reason):
                              or existing[0]["reason"] == reason):
                 request, request_path, request_sha, outcome, result_path, task = existing
             else:
+                pending = next((entry for entry in entries if entry[3] is None), None)
+                if pending:
+                    return {"status": "blocked", "reason": "Another recovery observation is unresolved",
+                            "blocker": pending[0]["blocker"], "recovery": pending[0]["number"],
+                            "recovery_path": str(pending[1]), "recovery_retries_used": len(entries),
+                            "recovery_retries_limit": limit}
                 if len(entries) >= limit:
                     raise ValueError("Recovery budget exhausted")
                 deadline = journal.autonomous_deadline(str(contract))

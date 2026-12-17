@@ -878,6 +878,10 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("blocked", lost["status"], lost)
         self.assertIn("without a confirmed result", lost["reason"])
         self.assertEqual("x", counter.read_text())
+        ledger = gates.load("recovery_ledger")
+        with self.assertRaisesRegex(ValueError, "predates its request"):
+            ledger.recover(self.contract, failed["blocker"], "Dependency corrected")
+        self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
 
     def test_concurrent_recovery_requests_share_run_wide_reservation(self):
         marker, counter = (self.project / name for name in ("dependency-restored", "recovery-attempts"))
@@ -969,8 +973,15 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                                                     gates.journal, gates.runtime)["diagnosis"]
         self.assertEqual("recover", diagnose()["next_action"])
         self.assertEqual({"used": 0, "limit": 2, "remaining": 2}, diagnose()["budgets"]["recovery_retries"])
-        marker.touch()
         ledger = gates.load("recovery_ledger")
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            unsuccessful = ledger.recover(self.contract, failed["blocker"], "Restarted gate service")
+            if unsuccessful["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("blocked", unsuccessful["status"], unsuccessful)
+        marker.touch()
         until = time.monotonic() + 30
         while time.monotonic() < until:
             recovery = ledger.recover(self.contract, failed["blocker"], "Restored gate service")
@@ -979,14 +990,15 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             time.sleep(.02)
         self.assertEqual("recorded", recovery["status"], recovery)
         self.assertEqual("resume", diagnose()["next_action"])
-        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnose()["budgets"]["recovery_retries"])
+        self.assertEqual({"used": 2, "limit": 2, "remaining": 0}, diagnose()["budgets"]["recovery_retries"])
         completed = self.finish()
         self.assertEqual("gates-passed", completed["status"], completed)
         state = workflow.history(self.run / "api")[-1][2]
         self.assertEqual(recovery["recovery_path"], state["gate_retry"]["recovery_requests"][failed["phase_id"]])
         self.assertIn(recovery["result_path"], state["artifact_hashes"])
+        self.assertIn(unsuccessful["result_path"], state["artifact_hashes"])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
-        path = Path(recovery["result_path"])
+        path = Path(unsuccessful["result_path"])
         path.write_text(path.read_text() + " ")
         with self.assertRaisesRegex(ValueError, "Immutable artifact changed"):
             workflow.validate_history(self.contract, "api")
