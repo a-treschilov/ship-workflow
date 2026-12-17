@@ -564,6 +564,28 @@ The terminal observation must establish that all contained descendants have exit
 the boundary. Keep repository locks until that observation is durable. A restarted controller must rejoin the
 same boundary; a missing provider, lost proof, uncertain membership or live descendant remains blocked.
 
+A future provider interface can expose the following operations; these names describe a proposed internal
+contract, not implemented CLI commands:
+
+- `prepare(run, operation, intent, repositories, deadline)` establishes an empty boundary before execution,
+  binds it to the sealed operation intent and original run deadline, and returns a durable boundary reference.
+  The caller keeps the existing repository locks and must not start the operation if preparation fails.
+- `start(boundary, argv, cwd)` admits the exact operation to that boundary before it can create descendants.
+  Repeating a request must rejoin the recorded boundary or return an indeterminate state; it must not create
+  another worker when the original operation may still be running.
+- `observe(boundary)` independently reports `running`, `exited`, `uncertain` or `unsupported`, with evidence
+  bound to the same boundary and intent. `exited` is valid only when all descendants are known to have terminated
+  and the provider has prevented escape and re-entry. A worker's own result or a
+  process-group exit is not sufficient. The controller retains the locks while termination is unconfirmed.
+- `verify(reference, evidence)` reconstructs both boundary identity and terminal observation from durable
+  evidence during reattachment and historical audit. Missing, changed or unverifiable evidence blocks repair;
+  an observation made after launch cannot establish the boundary retroactively.
+
+Provider availability must be checked for every previous operation that could still write the repository,
+including earlier slice authors and repository checks. An implementation must not infer that a legacy run is
+contained merely because a provider is available for the next operation. A verified boundary establishes
+process termination only; it does not allocate a new repair allowance or authorize a source change by itself.
+
 Any future recovery record must seal the original blocker, state and operation, the containment evidence and the
 independent before/after observation of the specific corrected condition. It must join identical or concurrent
 requests, charge only the existing run-wide recovery allowance, and retain the original deadline, first-touch
