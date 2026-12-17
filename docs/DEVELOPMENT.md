@@ -525,6 +525,8 @@ authorization, owner, narrow path scope and dependent order; `slice_failed_check
 gate-fix budget reservation against that proof. These helpers do not dispatch a writer or complete the repair.
 `slice_failed_check_checkpoint.py` binds the reserved operation to the selected original author, source and
 accepted sibling states, and rejects an out-of-order slice before publishing its checkpoint.
+`slice_failed_check_dispatch.py` derives the task and prompt from that evidence while preserving the original
+first-touch files; operation dispatch and result verification remain to be connected.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.

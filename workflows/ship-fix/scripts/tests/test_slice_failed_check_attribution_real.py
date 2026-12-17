@@ -28,6 +28,7 @@ proof = load("slice_failed_check_proof")
 authorization = load("slice_failed_check_authorization")
 reservation = load("slice_failed_check_reservation")
 checkpoint = load("slice_failed_check_checkpoint")
+dispatch = load("slice_failed_check_dispatch")
 schedule = load("autonomous_schedule")
 
 
@@ -168,6 +169,28 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertEqual(prepared, checkpoint.publish(self.contract, "api", "a", attribution=attribution))
         self.assertEqual(prepared["record"], checkpoint.verify_current(self.contract, "api", "a", prepared["path"],
                                                                        prepared["sha256"], attribution=attribution))
+        identifier = "auto-slice-failed-check-" + prepared["sha256"]
+        task = dispatch.task_for(self.contract, value, "api", "a", identifier, prepared["path"], prepared["sha256"],
+                                 granted["record"], workflow=workflow)
+        original_author = workflow.history(self.run / "api/slices/a")[0][2]
+        original_task = json.loads(Path(original_author["implementation_task_path"]).read_text())
+        self.assertEqual(original_task["baseline_dir"], task["baseline_dir"])
+        self.assertEqual(original_task["touched"], task["touched"])
+        self.assertEqual(["a.txt"], task["write_scope"])
+        altered = {**granted["record"], "write_scopes": {"a": ["b.txt"]}}
+        with self.assertRaises(ValueError):
+            dispatch.task_for(self.contract, value, "api", "a", identifier, prepared["path"], prepared["sha256"],
+                              altered, workflow=workflow)
+        prompt = dispatch.bound_prompt(value, "api", "a", self.run / "tasks" / (identifier + ".json"),
+                                       prepared["path"], prepared["sha256"], prepared["record"], granted["record"],
+                                       record, workflow=workflow)
+        self.assertIn('"write_scope": ["a.txt"]', prompt)
+        self.assertIn('"author_agent_id": "author-a"', prompt)
+        self.assertIn('"failed_phase": "' + failed["phase_id"] + '"', prompt)
+        with self.assertRaises(ValueError):
+            dispatch.bound_prompt(value, "api", "a", self.run / "tasks" / (identifier + ".json"),
+                                  prepared["path"], prepared["sha256"], prepared["record"], altered, record,
+                                  workflow=workflow)
         with self.assertRaises(ValueError):
             checkpoint.publish(self.contract, "api", "b", attribution=attribution)
         self.assertFalse((Path(prepared["path"]).parent / "b-source.json").exists())

@@ -117,6 +117,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/slice_failed_check_attribution.py`, `lib/slice_failed_check_result.py`, `lib/slice_failed_check_routing.py`, `lib/slice_failed_check_proof.py` | Independently observe failed whole-repo checks and audit uniquely owned paths and dependent slices | Authorize a writer or certify a failed check |
 | `lib/slice_failed_check_authorization.py`, `lib/slice_failed_check_reservation.py` | Bind attributed paths to the original authors and reserve one existing gate-fix attempt with historical audit | Dispatch an author, recheck dependencies or complete repair |
 | `lib/slice_failed_check_checkpoint.py` | Bind a selected slice's turn to accepted siblings, original author and captured source | Dispatch an author or accept the repair |
+| `lib/slice_failed_check_dispatch.py` | Derive the original author's task and independently attributed repair prompt | Start an author operation or verify its result |
 | `lib/autonomous_bootstrap.py` | Detach proposal-to-controller setup and rejoin a recorded bootstrap | Automate unsupported lifecycle stages or certify acceptance |
 | `lib/autonomous_proposal.py` | Compile an untrusted setup proposal using caller-owned authorization, repository mapping, read policy and rubrics | Extract a plan, publish a run, or certify semantic completeness |
 | `lib/autonomous_publication.py` | Publish and validate a compiled candidate in its bootstrap-bound initialized run | Create that run, extract a plan or start execution |
