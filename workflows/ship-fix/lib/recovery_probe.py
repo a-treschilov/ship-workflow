@@ -46,6 +46,13 @@ def gates_module():
     return module
 
 
+def scenario_adapter():
+    spec = importlib.util.spec_from_file_location("ship_recovery_scenario_adapter", Path(__file__).with_name("scenario_recovery_probe.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline):
     """Recheck a declared probe and its failed check while repository locks are held."""
     gates = gates_module()
@@ -84,8 +91,16 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline):
     state_hash, phase_id = task["state_sha256"], task["phase_id"]
     if not isinstance(state_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", state_hash) or not isinstance(phase_id, str):
         raise ValueError("Recovery probe has an invalid failed operation")
+    if operation_id != identifier(state_hash, phase_id, task["check_id"], task["boundary"], task["reason"]):
+        raise ValueError("Recovery probe does not bind its failed operation")
+    if phase_id.startswith("auto-scenario-"):
+        declared, _, _, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
+                            task["check_id"], workflow=workflow, journal=journal, runtime=runtime)
+        if validate(declared)["argv"] != argv or cwd != value["repo_paths"][repo]:
+            raise ValueError("Recovery probe differs from its declared scenario")
+        return scenario_adapter().preflight(contract, value, task, workflow=workflow, journal=journal, runtime=runtime)
     match = re.fullmatch(r"auto-(pre-review|gates)-" + re.escape(state_hash) + r"(?:-retry-[1-9][0-9]*)?", phase_id)
-    if match is None or operation_id != identifier(state_hash, phase_id, task["check_id"], task["boundary"], task["reason"]):
+    if match is None:
         raise ValueError("Recovery probe does not bind its failed operation")
     kind = match.group(1)
     group = "pre_review_checks" if kind == "pre-review" else "required_gates"
@@ -199,14 +214,23 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     state_hash = workflow.guarded_sha(state_path, value)
     operation_id = identifier(state_hash, phase_id, check_id, boundary, reason)
     match = re.fullmatch(r"auto-(pre-review|gates)-" + state_hash + r"(?:-retry-[1-9][0-9]*)?", phase_id)
-    if match is None or repo not in value["repos"]:
+    if repo not in value["repos"]:
         raise ValueError("Recovery observation does not name a failed check")
-    kind = match.group(1)
-    group = "pre_review_checks" if kind == "pre-review" else "required_gates"
-    check = next((item for item in value[group][repo] if item.get("id") == check_id), None)
-    if not isinstance(check, dict) or check.get("kind") != "empirical":
-        raise ValueError("Recovery observation needs a declared empirical check")
-    declared = validate(check.get("recovery_probe"))
+    if phase_id.startswith("auto-scenario-"):
+        declared, locks, failure, _ = scenario_adapter().declaration(contract, value, repo, state_path, phase_id,
+                                        check_id, workflow=workflow, journal=journal, runtime=runtime)
+        declared = validate(declared)
+    else:
+        if match is None:
+            raise ValueError("Recovery observation does not name a failed check")
+        kind = match.group(1)
+        group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+        check = next((item for item in value[group][repo] if item.get("id") == check_id), None)
+        if not isinstance(check, dict) or check.get("kind") != "empirical":
+            raise ValueError("Recovery observation needs a declared empirical check")
+        declared = validate(check.get("recovery_probe"))
+        locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
+        failure = workflow.check_paths.artifact(contract.parent / kind / repo / phase_id, check_id, "-record.json")
     operations = contract.parent / "operations"
     task_path = operations / (operation_id + "-recovery-probe-task.json")
     observation_path = operations / (operation_id + "-observation.json")
@@ -214,8 +238,6 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
                             *(operations / (operation_id + suffix) for suffix in
                               (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
                                "-stdout", "-stderr", "-worker-request.json", "-worker-stderr"))])
-    locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
-    failure = workflow.check_paths.artifact(contract.parent / kind / repo / phase_id, check_id, "-record.json")
     common = {"schema_version": 1, "id": operation_id, "contract_path": str(contract),
               "contract_sha256": workflow.guarded_sha(contract, value), "repo": repo, "state_path": str(state_path),
               "state_sha256": state_hash, "phase_id": phase_id, "check_id": check_id, "boundary": boundary,

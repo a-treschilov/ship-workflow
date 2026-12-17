@@ -50,6 +50,13 @@ class ScenarioObservationUnitTests(unittest.TestCase):
         del self.probe["success"]
         self.assertEqual("observed-success", self.classify("after", 0))
 
+    def test_dependency_observation_requires_an_explicit_unavailable_exit(self):
+        self.probe["recovery_probe"] = {"argv": ["health-check"], "unavailable_exit_code": 3}
+        self.assertEqual(self.probe, observation.validate(self.probe))
+        self.probe["recovery_probe"]["unavailable_exit_code"] = 0
+        with self.assertRaisesRegex(ValueError, "unavailable_exit_code"):
+            observation.validate(self.probe)
+
     def test_invalid_or_ambiguous_probe_is_rejected(self):
         mutations = [
             {"argv": []}, {"argv": ["program", "\0"]}, {"command": "echo injected"},

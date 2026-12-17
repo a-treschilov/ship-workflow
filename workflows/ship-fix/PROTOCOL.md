@@ -490,6 +490,11 @@ successful transition. The probe's deadline is at most ten seconds and never lat
 deadline; normal guarded-process termination and its grace period apply at that deadline.
 An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
 does not authorize a retry. Contracts without this allowance preserve their existing behavior.
+An autonomous fix scenario may declare the same `recovery_probe` in its scenario probe. A failed initial or final
+scenario then observes that dependency under all participant locks. A confirmed correction permits a fresh
+scenario operation against the same bound states; the initial selection or final selection seals the failed
+observation, recovery chain and new operation. The initial scenario must still reproduce the original symptom,
+and the final scenario must still observe the declared success before independent assessment.
 
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,

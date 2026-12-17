@@ -514,6 +514,9 @@ For opted-in empirical repository checks, `recovery_probe.py` journals bounded b
 observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
 pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.
 Test concurrent requests, exhaustion, unchanged conditions, missing results, deadlines and altered evidence.
+`scenario_recovery_probe.py` applies that journal to the recorded initial or final scenario while holding every
+participant lock. Scenario retry selection and historical selection audit retain both observations and the
+original multi-repository state binding.
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix

@@ -31,7 +31,8 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         self.run = self.run.resolve()
         self.contract = str(Path(self.contract).resolve())
 
-    def configure(self, command=None, *, inputs=None, excludes=None, external=None, technical_retries=1):
+    def configure(self, command=None, *, inputs=None, excludes=None, external=None, technical_retries=1,
+                  recovery_probe=None, recovery_retries=0):
         self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
                               "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
                               "slice_review_fix_limit": 5, "gate_fix_limit": 3,
@@ -40,6 +41,9 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         self.c["acceptance"]["scenario_probes"] = {"api": {
             "argv": command or [sys.executable, "-c", "import sys; print('actual: wrong'); sys.exit(2)"],
             "failure": {"exit_code": 2, "stream": "stdout", "contains": "actual: wrong"}}}
+        if recovery_probe is not None:
+            self.c["autonomy"]["recovery_retries"] = recovery_retries
+            self.c["acceptance"]["scenario_probes"]["api"]["recovery_probe"] = recovery_probe
         if inputs is not None:
             self.c["acceptance"]["scenario_probes"]["api"]["input_paths"] = inputs
         if external is not None:
@@ -397,7 +401,7 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertFalse((outside / "api/escaped").exists())
 
-    def prepare_cross_repo(self, *, mutate_dependency=False, initialize_other=True):
+    def prepare_cross_repo(self, *, mutate_dependency=False, initialize_other=True, recovery_probe=None, command=None):
         other = self.root / "other-repo"
         other.mkdir()
         other_source = other / "component.txt"
@@ -414,8 +418,11 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
                               "technical_retries": 1, "deadline_seconds": 86400}
         code = (f"from pathlib import Path; Path({str(other_source)!r}).write_text('changed'); "
                 if mutate_dependency else "") + "print('actual: wrong'); raise SystemExit(2)"
-        probe = {"argv": [sys.executable, "-c", code],
+        probe = {"argv": command or [sys.executable, "-c", code],
                  "failure": {"exit_code": 2, "stream": "stdout", "contains": "actual: wrong"}}
+        if recovery_probe is not None:
+            self.c["autonomy"]["recovery_retries"] = 2
+            probe["recovery_probe"] = recovery_probe
         self.c["acceptance"].update(mode="scenario-probe", scenario_probes={"api": probe, "web": copy.deepcopy(probe)})
         self.save("contract.json", self.c)
         self.move("initialized")
@@ -445,6 +452,47 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         result, output = self.invoke("cross-repo-mutating")
         self.assertNotEqual(0, result.returncode)
         self.assertFalse((output / "observation.json").exists())
+
+    def test_scenario_recovery_rechecks_every_participant_source(self):
+        marker = self.root / "shared-scenario-dependency"
+        health = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        code = ("import pathlib,sys; ready=pathlib.Path(" + repr(str(marker)) + ").exists(); "
+                "print('actual: wrong' if ready else 'unavailable'); sys.exit(2 if ready else 7)")
+        other = self.prepare_cross_repo(recovery_probe={"argv": [sys.executable, "-I", "-B", "-c", health],
+                                                        "unavailable_exit_code": 7},
+                                        command=[sys.executable, "-I", "-B", "-c", code])
+        project, contract = self.root, Path(self.contract)
+        (project / ".agents/workflows").mkdir(parents=True)
+        (project / ".agents/workflows/ship-fix").symlink_to(SCRIPT.parent.parent, target_is_directory=True)
+        (self.run / "operations").mkdir(exist_ok=True)
+        value = operation.workflow.contract(self.contract)
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=90)
+        until, result = time.monotonic() + 60, {"status": "running"}
+        while result is not None and result.get("status") in {"running", "uncertain"} and time.monotonic() < until:
+            result = operation.advance_initial(project, contract, value, deadline)
+            time.sleep(.02)
+        self.assertEqual("Declared scenario dependency is unavailable", result["reason"], result)
+        marker.touch()
+        ledger = operation.load("recovery_ledger")
+        other.write_text("unrecorded change")
+        with self.assertRaises(ValueError):
+            ledger.recover(self.contract, result["blocker"], "Restored shared dependency")
+        self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
+        other.write_text("unchanged")
+        while time.monotonic() < until:
+            recovery = ledger.recover(self.contract, result["blocker"], "Restored shared dependency")
+            if recovery["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovery["status"], recovery)
+        result = {"status": "running"}
+        while result is not None and result.get("status") in {"running", "uncertain"} and time.monotonic() < until:
+            result = operation.advance_initial(project, contract, value, deadline)
+            time.sleep(.02)
+        self.assertIsNone(result, result)
+        selection = json.loads((self.run / "scenario-observations/initial-selection.json").read_text())
+        self.assertEqual({"api", "web"}, set(selection["observations"]))
+        self.assertIn(recovery["result_path"], selection["artifact_hashes"])
 
     def test_uninitialized_cross_repo_dependency_blocks_before_probe(self):
         other_source = self.prepare_cross_repo(mutate_dependency=True, initialize_other=False)
@@ -683,6 +731,162 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual(("blocked", "unavailable"), (result["status"], result["observation"]))
         self.assertEqual(result, operation.advance_initial(project, contract, value, deadline))
         self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_scenario_dependency_recovery_rechecks_and_seals_initial_observation(self):
+        marker = self.root / "scenario-dependency-ready"
+        health = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        scenario = ("import pathlib,sys; ready=pathlib.Path(" + repr(str(marker)) + ").exists(); "
+                    "print('actual: wrong' if ready else 'dependency unavailable'); sys.exit(2 if ready else 7)")
+        self.configure([sys.executable, "-I", "-B", "-c", scenario], technical_retries=1,
+                       recovery_probe={"argv": [sys.executable, "-I", "-B", "-c", health],
+                                       "unavailable_exit_code": 7}, recovery_retries=2)
+        project, contract = self.root, Path(self.contract)
+        (project / ".agents/workflows").mkdir(parents=True)
+        (project / ".agents/workflows/ship-fix").symlink_to(SCRIPT.parent.parent, target_is_directory=True)
+        (self.run / "operations").mkdir(exist_ok=True)
+        value = operation.workflow.contract(self.contract)
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=90)
+        first = operation.task(project, contract, value, "api", "before", 0)
+        request = {"schema_version": 1, "id": first["id"], "argv": first["argv"], "cwd": str(project),
+                   "stdin_sha256": None, "locks": first["locks"], "policy_contract": str(contract),
+                   "deadline": deadline.isoformat()}
+        operation.journal.publish(self.run / "operations" / (first["id"] + "-worker-request.json"), request)
+        (self.run / "operations" / (first["id"] + "-worker-stderr")).write_text("failed before intent")
+        until = time.monotonic() + 60
+        result = {"status": "running"}
+        while result is not None and result.get("status") in {"running", "uncertain"} and time.monotonic() < until:
+            result = operation.advance_initial(project, contract, value, deadline)
+            time.sleep(.02)
+        self.assertEqual("Declared scenario dependency is unavailable", result["reason"], result)
+        self.assertTrue(result["phase_id"].endswith("-retry-1"))
+        marker.touch()
+        ledger = operation.load("recovery_ledger")
+        while time.monotonic() < until:
+            recovery = ledger.recover(self.contract, result["blocker"], "Restored scenario dependency")
+            if recovery["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", recovery["status"], recovery)
+        result = {"status": "running"}
+        while result is not None and result.get("status") in {"running", "uncertain"} and time.monotonic() < until:
+            result = operation.advance_initial(project, contract, value, deadline)
+            time.sleep(.02)
+        self.assertIsNone(result, result)
+        selection_path = self.run / "scenario-observations/initial-selection.json"
+        selection = json.loads(selection_path.read_text())
+        self.assertTrue(selection["observations"]["api"]["phase_id"].endswith("-retry-2"))
+        self.assertIn(recovery["result_path"], selection["artifact_hashes"])
+        self.assertIn(str(operation.retirement_paths(contract, first["id"])[0]), selection["artifact_hashes"])
+        operation.validate_initial_selection(project, contract, value, historical=True)
+        proof = self.evidence("env.runtime", "static")
+        report = self.save("manual-preflight.json", self.artifact(status="passed", evidence_paths=[proof]))
+        self.move("ready", preflight_path=report)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        Path(recovery["result_path"]).write_text(Path(recovery["result_path"]).read_text() + " ")
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
+
+    def test_scenario_dependency_recovery_rechecks_final_observation(self):
+        marker = self.root / "final-scenario-dependency"
+        marker.touch()
+        health = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        code = ("import pathlib,sys; ready=pathlib.Path(" + repr(str(marker)) + ").exists(); "
+                "before=pathlib.Path('source.txt').read_text().startswith('before'); "
+                "print(('actual: wrong' if before else 'actual: correct') if ready else 'dependency unavailable'); "
+                "sys.exit((2 if before else 0) if ready else 7)")
+        self.configure([sys.executable, "-I", "-B", "-c", code], technical_retries=0,
+                       recovery_probe={"argv": [sys.executable, "-I", "-B", "-c", health],
+                                       "unavailable_exit_code": 7}, recovery_retries=2)
+        project, contract = self.root, Path(self.contract)
+        (project / ".agents/workflows").mkdir(parents=True)
+        (project / ".agents/workflows/ship-fix").symlink_to(SCRIPT.parent.parent, target_is_directory=True)
+        (self.run / "operations").mkdir(exist_ok=True)
+        value = operation.workflow.contract(self.contract)
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=90)
+        until = time.monotonic() + 60
+        def finish(call):
+            result = {"status": "running"}
+            while result is not None and result.get("status") in {"running", "uncertain"} and time.monotonic() < until:
+                result = call()
+                time.sleep(.02)
+            return result
+        self.assertIsNone(finish(lambda: operation.advance_initial(project, contract, value, deadline)))
+        report = self.save("manual-preflight.json", self.artifact(status="passed", evidence_paths=[self.evidence("env.runtime", "static")]))
+        self.move("ready", preflight_path=report)
+        self.implement()
+        self.move("reviewed", review_path=self.review())
+        self.move("gates-passed", gate_evidence_paths=[self.evidence("gate.tests")])
+        marker.unlink()
+        failed = finish(lambda: operation.advance_final(project, contract, value, "api", deadline))
+        self.assertEqual("Declared scenario dependency is unavailable", failed["reason"], failed)
+        marker.touch()
+        ledger = operation.load("recovery_ledger")
+        recovery = finish(lambda: ledger.recover(self.contract, failed["blocker"], "Restored final scenario dependency"))
+        self.assertEqual("recorded", recovery["status"], recovery)
+        self.assertIsNone(finish(lambda: operation.advance_final(project, contract, value, "api", deadline)))
+        saved = operation.select_attempt(project, contract, value, "api", "after", deadline=deadline)
+        selection_path = self.run / "scenario-observations/api" / saved["id"] / "final-selection.json"
+        selection = json.loads(selection_path.read_text())
+        self.assertIn(recovery["result_path"], selection["artifact_hashes"])
+        self.assertTrue(saved["id"].endswith("-retry-1"))
+        state_path, state_record = workflow.history(self.run / "api")[-1][1:]
+        final = workflow.manifest(value, "api", state_record["source_manifest"])
+        original = self.source.read_text()
+        self.source.write_text("later change")
+        self.assertEqual(selection, operation.validate_final_selection_historical(value, "api", str(selection_path),
+                                                                                    final, state_path)[0])
+        self.source.write_text(original)
+        Path(recovery["result_path"]).write_text(Path(recovery["result_path"]).read_text() + " ")
+        with self.assertRaises(ValueError):
+            operation.validate_final_selection_historical(value, "api", str(selection_path), final, state_path)
+
+    def test_scenario_and_gate_recovery_share_one_run_wide_budget(self):
+        scenario_marker, gate_marker = self.root / "scenario-dependency", self.root / "gate-dependency"
+        health = lambda path: "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(path)) + ").exists() else 7)"
+        scenario = ("import pathlib,sys; ready=pathlib.Path(" + repr(str(scenario_marker)) + ").exists(); "
+                    "print('actual: wrong' if ready else 'unavailable'); sys.exit(2 if ready else 7)")
+        self.c["required_gates"]["api"][0].pop("command")
+        self.c["required_gates"]["api"][0]["argv"] = [sys.executable, "-I", "-B", "-c", health(gate_marker)]
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", health(gate_marker)], "unavailable_exit_code": 7}
+        self.configure([sys.executable, "-I", "-B", "-c", scenario], technical_retries=0,
+                       recovery_probe={"argv": [sys.executable, "-I", "-B", "-c", health(scenario_marker)],
+                                       "unavailable_exit_code": 7}, recovery_retries=2)
+        project, contract = self.root, Path(self.contract)
+        (project / ".agents/workflows").mkdir(parents=True)
+        (project / ".agents/workflows/ship-fix").symlink_to(SCRIPT.parent.parent, target_is_directory=True)
+        (self.run / "operations").mkdir(exist_ok=True)
+        value = operation.workflow.contract(self.contract)
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=90)
+        until = time.monotonic() + 70
+        def finish(call):
+            result = {"status": "running"}
+            while result is not None and result.get("status") in {"running", "uncertain"} and time.monotonic() < until:
+                result = call()
+                time.sleep(.02)
+            return result
+        failed_scenario = finish(lambda: operation.advance_initial(project, contract, value, deadline))
+        self.assertEqual("Declared scenario dependency is unavailable", failed_scenario["reason"], failed_scenario)
+        scenario_marker.touch()
+        ledger = operation.load("recovery_ledger")
+        first = finish(lambda: ledger.recover(self.contract, failed_scenario["blocker"], "Restored scenario dependency"))
+        self.assertEqual(("recorded", 1), (first["status"], first["recovery_retries_used"]))
+        self.assertIsNone(finish(lambda: operation.advance_initial(project, contract, value, deadline)))
+        report = self.save("manual-preflight.json", self.artifact(status="passed", evidence_paths=[self.evidence("env.runtime", "static")]))
+        self.move("ready", preflight_path=report)
+        self.implement()
+        self.move("reviewed", review_path=self.review())
+        failed_gate = finish(lambda: operation.gates.advance(project, contract, "api"))
+        self.assertEqual("Declared check dependency is unavailable", failed_gate["reason"], failed_gate)
+        gate_marker.touch()
+        second = finish(lambda: ledger.recover(self.contract, failed_gate["blocker"], "Restored gate dependency"))
+        self.assertEqual(("recorded", 2), (second["status"], second["recovery_retries_used"]))
+        result = finish(lambda: operation.gates.advance(project, contract, "api"))
+        self.assertEqual("gates-passed", result["status"], result)
+        state = workflow.history(self.run / "api")[-1][2]
+        self.assertIn(first["result_path"], state["artifact_hashes"])
+        self.assertIn(second["result_path"], state["artifact_hashes"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_final_probe_uses_the_same_scenario_on_corrected_source(self):
         code = ("from pathlib import Path; import sys; "

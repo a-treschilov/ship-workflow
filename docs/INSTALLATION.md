@@ -24,6 +24,7 @@ before work continues. Historical contracts without the separate recovery allowa
 [recovery procedure](../workflows/ship-fix/PROTOCOL.md#autonomous-blocker-diagnosis-and-recovery).
 For an opted-in contract with a declared dependency probe, `recover` records a concrete correction and rechecks
 the observed condition within the run-wide recovery budget. Resume the same controller after it reports `recorded`.
+An opted-in fix scenario can declare the same observation for its initial and final runs.
 New autonomous runs in non-Git repositories preserve a full permitted initial inventory in run storage. Ensure
 the project has enough disk space for the original regular files and time to capture and verify them; configured
 read exclusions remain in force.

@@ -8,7 +8,7 @@ selected mandatory requirement, non-goal, prerequisite and cross-repository obli
 never invent permission, evidence, successful checks or a narrower goal. Identify stable work-item IDs and
 the paths that must be captured before edits, including relevant documentation. Declare available checks as
 explicit argv arrays when possible; include the actual scenario, environment and data scope for criteria.
-For an empirical repository pre-review or gate whose external dependency has a documented, safe read-only
+For an empirical repository pre-review, gate or fix scenario whose external dependency has a documented, safe read-only
 availability check, optionally include `recovery_probe` with its exact `argv` and the nonzero
 `unavailable_exit_code`. Declare this only when both the command and its exit meanings are established from the
 input or inspected project; never invent a health check, run it in proposal mode or infer that the dependency works.

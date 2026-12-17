@@ -59,10 +59,16 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     kind = "pre_review_checks" if phase.startswith("auto-pre-review-") else "required_gates" if phase.startswith("auto-gates-") else None
     declaration = next((item for item in value.get(kind, {}).get(repo, [])
                         if item.get("id") == task.get("check_id")), None) if kind else None
-    if (not isinstance(declaration, dict) or declaration.get("kind") != "empirical"
-            or task.get("contract_sha256") != workflow.guarded_sha(contract, value)):
+    if phase.startswith("auto-scenario-"):
+        declared, _, _, _ = probe.scenario_adapter().declaration(Path(contract), value, repo, Path(task["state_path"]),
+                            phase, task.get("check_id"), workflow=workflow, journal=journal, runtime=runtime)
+    elif isinstance(declaration, dict) and declaration.get("kind") == "empirical":
+        declared = declaration.get("recovery_probe")
+    else:
+        declared = None
+    if declared is None or task.get("contract_sha256") != workflow.guarded_sha(contract, value):
         raise ValueError("Recovery observation does not name a declared check")
-    declared = probe.validate(declaration.get("recovery_probe"))
+    declared = probe.validate(declared)
     observed = journal.inspect(operations, identifier)
     if observed.get("status") != "finished":
         raise ValueError("Recovery observation operation is not confirmed complete")
