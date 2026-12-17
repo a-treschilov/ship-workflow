@@ -921,6 +921,11 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("blocked", lost["status"], lost)
         self.assertIn("without a confirmed result", lost["reason"])
         self.assertEqual("x", counter.read_text())
+        for observed, expected in (({"status": "uncertain"}, "uncertain"), ({"status": "absent"}, "blocked")):
+            with self.subTest(observed=observed), patch.object(probe, "gates_module", return_value=gates), \
+                 patch.object(gates.journal, "inspect", return_value=observed):
+                self.assertEqual(expected, observe()["status"])
+            self.assertEqual("x", counter.read_text())
         ledger = gates.load("recovery_ledger")
         with self.assertRaisesRegex(ValueError, "predates its request"):
             ledger.recover(self.contract, failed["blocker"], "Dependency corrected")

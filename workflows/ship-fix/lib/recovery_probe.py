@@ -345,6 +345,16 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     if boundary == "after" and workflow.guarded_exists(observation_path, value):
         # A published after-observation already passed its locked preflight. Reuse
         # its sealed result to finish publication without rerunning that operation.
+        observed = journal.inspect(operations, operation_id)
+        if observed.get("status") == "uncertain" and observed.get("process", {}).get("status") == "exited":
+            return {"status": "blocked", "operation": operation_id,
+                    "reason": "Recovery probe exited without a confirmed result"}
+        if observed.get("status") == "uncertain":
+            return {"status": "uncertain", "operation": operation_id,
+                    "reason": "Recovery probe result is not confirmed"}
+        if observed.get("status") == "absent":
+            return {"status": "blocked", "operation": operation_id,
+                    "reason": "Recorded recovery observation has no operation"}
         record = workflow.guarded_load(observation_path, value)
         status = record.get("status") if isinstance(record, dict) else None
         if status not in {"available", "unavailable", "unverified"}:

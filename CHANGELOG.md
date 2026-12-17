@@ -8,6 +8,7 @@
   after a confirmed correction, retaining the observations and check retry history.
 - Rejoin an unstarted recovery observation after a controller restart while bounding its execution and preserving
   the original autonomous deadline.
+- Report an unconfirmed or missing recovery operation without restarting it, including after an observation was recorded.
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
 - Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
