@@ -631,6 +631,17 @@ to establish a supported ABI and prove that its boundary cannot be repopulated a
 equal task counts by themselves do not establish either property. In particular, launchd job restart policy
 must be controlled independently of the observed counts.
 
+A future isolated-candidate provider could instead run the original author against a private copy and export a
+sealed snapshot for independent checks. A copy or Git worktree alone does not isolate writes: the provider must
+deny access to the live repository and other writable aliases, including delegated services, and must revoke
+candidate writes or prove their termination before capture. The trusted publisher must then verify the exact
+snapshot and destination baseline while the destination is protected from *all* earlier writers. Existing locks
+only coordinate cooperating processes, and replacing paths does not revoke already-open handles. If earlier
+writers cannot be fenced, publication to the existing checkout remains uncertain; migrating to a new authoritative
+environment would require its own controlled switch and evidence. Candidate isolation does not waive inherited
+read exclusions, original-author identity, budgets, deadline, dependent checks, review or assessment. No such
+provider, migration or publication command is currently implemented.
+
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix
