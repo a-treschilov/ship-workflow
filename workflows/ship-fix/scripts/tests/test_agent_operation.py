@@ -20,6 +20,16 @@ spec.loader.exec_module(agent_operation)
 
 
 class AgentOperationTests(unittest.TestCase):
+    def test_changed_task_is_rejected_before_inspecting_its_inputs(self):
+        changed = {"cwd": "/excluded"}
+        with patch.object(agent_operation.runtime_access, "guard") as guard, \
+             patch.object(agent_operation.operation_journal, "operation_paths"), \
+             patch.object(agent_operation.operation_journal, "read", return_value=(changed, "hash")):
+            with self.assertRaisesRegex(ValueError, "changed before its inputs"):
+                agent_operation.load_task(Path("/run/operations"), "checker", check_live_role=False,
+                                          expected_task={"cwd": "/allowed"})
+        self.assertEqual(1, guard.call_count)
+
     def test_missing_executable_only_blocks_a_new_operation(self):
         task = {"argv": ["/missing-host"], "cwd": "/", "prompt": "review", "locks": [],
                 "contract_path": "/run/contract.json", "phase_start_path": "/run/telemetry/review-1-start.json"}

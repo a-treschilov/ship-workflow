@@ -148,6 +148,24 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertIn(str(self.run / "operations" / (retired["phase_id"] + "-worker-stderr")), record["artifact_hashes"])
         self.assertEqual(record, proof.verify(self.contract, "api", result["attribution_path"],
                                               result["attribution_sha256"], attribution=attribution))
+        excluded = self.run / "operations" / (record["attribution_phase"] + "-role.json")
+        inherited = ((str(excluded.parent), (excluded.name,)),)
+        original_open, opened = os.open, []
+        def tracked_open(path, *args, **kwargs):
+            if str(path) == excluded.name:
+                opened.append(str(path))
+            return original_open(path, *args, **kwargs)
+        with patch("os.open", new=tracked_open), self.assertRaisesRegex(ValueError, "read_excludes"):
+            proof.verify(self.contract, "api", result["attribution_path"], result["attribution_sha256"],
+                         attribution=attribution, inherited_policy=inherited)
+        self.assertFalse(opened, "Excluded checker role was opened")
+        excluded_helper = Path(proof.__file__).with_name("slice_failed_check_result.py")
+        inherited = ((str(excluded_helper.parent), (excluded_helper.name,)),)
+        excluded, opened = excluded_helper, []
+        with patch("os.open", new=tracked_open), self.assertRaisesRegex(ValueError, "read_excludes"):
+            proof.verify(self.contract, "api", result["attribution_path"], result["attribution_sha256"],
+                         attribution=attribution, inherited_policy=inherited)
+        self.assertFalse(opened, "Excluded attribution helper was opened")
         def publish_authorization():
             return authorization.publish(self.project, self.contract, "api", result["attribution_path"],
                                          result["attribution_sha256"], attribution=attribution)

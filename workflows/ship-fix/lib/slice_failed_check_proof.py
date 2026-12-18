@@ -1,15 +1,91 @@
 """Audit an independent failed-check attribution after slice source changes."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
+from types import ModuleType
 
 
-def verify(contract_path, repo, path, expected_sha, *, attribution):
+class GuardedRuntime:
+    """Apply the caller's effective policy to nested runtime reads."""
+
+    def __init__(self, base, workflow, contract, value):
+        self.base, self.workflow, self.contract, self.value = base, workflow, contract, value
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def guard(self, contract, paths):
+        if Path(contract) != self.contract:
+            raise ValueError("Failed-check proof uses another contract")
+        for path in (self.contract, *paths):
+            self.workflow.guard_path(path, self.value)
+
+
+class GuardedJournal:
+    """Keep inherited exclusions when a nested validator reads operation evidence."""
+
+    def __init__(self, base, workflow, runtime, value):
+        self.base, self.workflow, self.runtime, self.value = base, workflow, runtime, value
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def read(self, path):
+        self.runtime.guard(self.runtime.contract, [path])
+        with self.base.open_regular(path) as handle:
+            content = handle.read()
+        return json.loads(content), hashlib.sha256(content).hexdigest()
+
+    def file_sha256(self, path):
+        self.runtime.guard(self.runtime.contract, [path])
+        with self.base.open_regular(path) as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    def open_regular(self, path):
+        self.runtime.guard(self.runtime.contract, [path])
+        return self.base.open_regular(path)
+
+    def inspect(self, directory, identifier):
+        self.base.validate_identifier(identifier)
+        self.runtime.guard(self.runtime.contract, [Path(directory), *(Path(directory) / (identifier + suffix) for suffix in
+            (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr"))])
+        return self.base.inspect(directory, identifier)
+
+
+def guarded_module(name, *, journal, injected=None):
+    """Execute exactly the helper bytes opened under the effective policy."""
+    source = Path(__file__).with_name(name + ".py")
+    journal.workflow.guard_path(source, journal.value)
+    source = journal.workflow.guarded_resolve(source.parent, journal.value) / source.name
+    with journal.open_regular(source) as handle:
+        content = handle.read()
+    module = ModuleType("ship_failed_check_guarded_" + name)
+    module.__file__ = str(source)
+    if injected:
+        module.__dict__.update(injected)
+    exec(compile(content, str(source), "exec"), module.__dict__)
+    return module
+
+
+def recovery_ledger(value, *, workflow, journal):
+    # Recovery history may include host or scenario adapters whose transitive
+    # imports are not yet bound to the inherited policy.
+    if workflow.read_policy(value):
+        raise ValueError("Failed-check recovery history cannot yet audit inherited read exclusions")
+    probe = guarded_module("recovery_probe", journal=journal)
+    return guarded_module("recovery_ledger", journal=journal, injected={"_injected_probe": probe})
+
+
+def verify(contract_path, repo, path, expected_sha, *, attribution, inherited_policy=()):
     """Reconstruct the checker response, failed operation and original slice owners."""
-    workflow, journal, runtime, phase = attribution.workflow, attribution.journal, attribution.runtime, attribution.phase
+    workflow, phase = attribution.workflow, attribution.phase
     contract, path = Path(contract_path), Path(path)
-    value = workflow.contract(str(contract))
+    workflow.state.guard_excluded_paths(contract, inherited_policy, pinned=bool(inherited_policy))
+    value = workflow.contract(str(contract), inherited_policy=inherited_policy)
+    runtime = GuardedRuntime(attribution.runtime, workflow, contract, value)
+    journal = GuardedJournal(attribution.journal, workflow, runtime, value)
     if not path.is_absolute() or workflow.guarded_sha(path, value) != expected_sha:
         raise ValueError("Failed-check attribution changed")
     record = workflow.guarded_load(path, value)
@@ -69,6 +145,8 @@ def verify(contract_path, repo, path, expected_sha, *, attribution):
     operations = contract.parent / "operations"
     start_path, end_path = (contract.parent / "telemetry" / (failed_id + suffix) for suffix in ("-start.json", "-end.json"))
     task_path = operations / (failed_id + "-gate-task.json")
+    for candidate in (start_path, end_path, task_path):
+        workflow.guard_path(candidate, value)
     runtime.guard(contract, [start_path, end_path, task_path])
     start, start_sha = journal.read(start_path)
     end, _ = journal.read(end_path)
@@ -110,6 +188,8 @@ def verify(contract_path, repo, path, expected_sha, *, attribution):
                              "contract_sha256": workflow.guarded_sha(contract, value), "state_path": str(state_path),
                              "state_sha256": state_hash, "cwd": project, "argv": expected_argv, "locks": expected_locks}):
         raise ValueError("Attributed check task differs from its declared operation")
+    for suffix in (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr"):
+        workflow.guard_path(operations / (failed_id + suffix), value)
     observed = journal.inspect(operations, failed_id)
     if observed.get("status") == "finished":
         if observed.get("result", {}).get("exit_code") != 1:
@@ -183,7 +263,10 @@ def verify(contract_path, repo, path, expected_sha, *, attribution):
                 or len(recovered) > recovery_limit or ("recovery_requests" in binding and not recovered)):
             raise ValueError("Attributed check retry exceeds its budgets")
         retirement = attribution.gates.preintent_retry if kind == "pre-review" else attribution.gates.gate_preintent_retry
-        ledger = attribution.load("recovery_ledger") if recovered else None
+        if recovered:
+            ledger = recovery_ledger(value, workflow=workflow, journal=journal)
+        else:
+            ledger = None
         for identifier in prior:
             if identifier in recovered:
                 item = ledger.successful(contract, value, repo, state_hash, identifier,
@@ -216,9 +299,17 @@ def verify(contract_path, repo, path, expected_sha, *, attribution):
     for candidate in (checker_start, checker_end, dispatch_path):
         if str(candidate) not in seals:
             raise ValueError("Attribution checker boundary is not sealed")
+        workflow.guard_path(candidate, value)
     begin, begin_sha = journal.read(checker_start)
     end, _ = journal.read(checker_end)
-    task = phase.agent_operation.load_task(operations, identifier, check_live_role=False)
+    for suffix in (".lock", "-task.json", "-role.json", "-dispatch.json", "-intent.json", "-result.json",
+                   "-process.json", "-process-end.json", "-stdout", "-stderr"):
+        workflow.guard_path(operations / (identifier + suffix), value)
+    frozen_task = workflow.guarded_load(operations / (identifier + "-task.json"), value)
+    if not isinstance(frozen_task, dict) or not isinstance(frozen_task.get("cwd"), str):
+        raise ValueError("Attribution checker task is invalid")
+    workflow.guard_path(Path(frozen_task["cwd"]), value)
+    task = phase.agent_operation.load_task(operations, identifier, check_live_role=False, expected_task=frozen_task)
     dispatch, _ = journal.read(dispatch_path)
     phase.agent_operation.validate_dispatch(task, dispatch, begin)
     anchor = {"previous_state_path": str(state_path), "previous_state_sha256": state_hash, "review_source_policy": "bound"}
@@ -248,16 +339,18 @@ def verify(contract_path, repo, path, expected_sha, *, attribution):
     failed_end, _ = journal.read(end_path)
     if not (workflow.timestamp(start["at"]) <= workflow.timestamp(failed_end["at"]) <= workflow.timestamp(begin["at"])):
         raise ValueError("Attribution predates the failed check")
-    checked = phase.agent_operation.inspect(operations, identifier, recorded_end=end)
+    checked = phase.agent_operation.inspect(operations, identifier, recorded_end=end, expected_task=task,
+                                            read_policy=lambda _: workflow.read_policy(value),
+                                            evidence_loader=lambda: guarded_module("agent_operation_evidence", journal=journal))
     agent = checked.get("agent", {})
     if (checked.get("status") not in {"result", "recovered-result"} or agent.get("status") != "completed"
             or agent.get("session_id") != end.get("agent_id") or agent.get("session_id") != record["checker_agent_id"]):
         raise ValueError("Attribution checker identity is not independently observed")
     workflow.require_independent_checker(value, agent["session_id"])
-    response = attribution.load("slice_failed_check_result").decode(agent.get("result"), failure_logs, sites)
+    response = guarded_module("slice_failed_check_result", journal=journal).decode(agent.get("result"), failure_logs, sites)
     if "checks" not in response:
         raise ValueError("Attribution checker did not return observations")
-    routed = attribution.load("slice_failed_check_routing").route(response["checks"], set(failures), items, owners, names,
+    routed = guarded_module("slice_failed_check_routing", journal=journal).route(response["checks"], set(failures), items, owners, names,
                             set(names.keys(previous.get("scope", []))), workflow=workflow, groups=plan["groups"])
     if routed != record["routing"] or plan["schedule_sha256"] != seals.get(schedule_path):
         raise ValueError("Attribution routing differs from the independent observation")

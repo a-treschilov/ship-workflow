@@ -16,7 +16,7 @@ def load(name):
     return module
 
 
-probe = load("recovery_probe")
+probe = globals().get("_injected_probe") or load("recovery_probe")
 
 
 def paths(contract, number):

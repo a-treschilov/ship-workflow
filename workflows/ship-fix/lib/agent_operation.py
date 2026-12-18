@@ -178,13 +178,15 @@ def prepare(directory, identifier, host, executable, project_root, role, prompt,
     return str(path)
 
 
-def load_task(directory, identifier, *, check_live_role=True):
+def load_task(directory, identifier, *, check_live_role=True, expected_task=None):
     """Read a task and verify its frozen inputs and, for dispatch, the live role."""
     operation_journal.validate_identifier(identifier)
     contract_path = Path(directory).parent / "contract.json"
     runtime_access.guard(contract_path, [Path(directory), Path(directory) / (identifier + "-task.json")])
     operation_journal.operation_paths(directory, identifier)
     task, _ = operation_journal.read(Path(directory) / (identifier + "-task.json"))
+    if expected_task is not None and task != expected_task:
+        raise ValueError("Agent task changed before its inputs were inspected")
     if (not isinstance(task, dict) or task.get("schema_version") != 1 or task.get("id") != identifier
             or task.get("host") not in {"codex", "claude"}):
         raise ValueError("Invalid agent task")
@@ -817,7 +819,7 @@ def verify_repair_source(task, *, inherited_value=None):
                 raise ValueError("Repair task does not bind the recorded producer handoff")
 
 
-def inspect(directory, identifier, *, recorded_end=None, read_policy=None):
+def inspect(directory, identifier, *, recorded_end=None, read_policy=None, expected_task=None, evidence_loader=None):
     """Return the identified result; sealed history may be read during observer contention."""
     if read_policy is not None:
         operation_journal.validate_identifier(identifier)
@@ -830,7 +832,7 @@ def inspect(directory, identifier, *, recorded_end=None, read_policy=None):
                     "-process.json", "-process-end.json", "-stdout", "-stderr"))]
         for path in paths:
             runtime_access.state.guard_excluded_paths(path, policies, pinned=bool(policies))
-    task = load_task(directory, identifier, check_live_role=False)
+    task = load_task(directory, identifier, check_live_role=False, expected_task=expected_task)
     runtime_access.guard(task["contract_path"], [*operation_journal.operation_paths(directory, identifier),
                          Path(directory) / (identifier + "-process.json"),
                          Path(directory) / (identifier + "-process-end.json")])
@@ -846,7 +848,7 @@ def inspect(directory, identifier, *, recorded_end=None, read_policy=None):
                 or recorded_end.get("start_sha256") != task["phase_start_sha256"]):
             raise ValueError("Recorded agent phase end does not bind its task")
         contract_data, _ = operation_journal.read(contract_path)
-        evidence = load("agent_operation_evidence")
+        evidence = evidence_loader() if evidence_loader is not None else load("agent_operation_evidence")
         sealed = evidence.sealed_paths(contract_path, contract_data, recorded_end, state=runtime_access.state,
                                        read_policy=read_policy or runtime_access.state.read_policy_input,
                                        require=runtime_access.state.require)
