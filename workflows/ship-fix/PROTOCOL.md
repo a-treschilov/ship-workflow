@@ -128,7 +128,10 @@ the original bootstrap. It reports an interrupted preparation distinctly from an
 If a detached bootstrap worker fails before recording an operation, a repeated identical `auto` request may
 retire that attempt under its operation lock and retry within the existing four-attempt and deadline limits.
 The retirement binds the frozen configuration, actual launch request and diagnostic; it cannot restart an
-uncertain or still-running worker. `auto-status` remains read-only and reports this interruption without retrying.
+uncertain or still-running worker. `auto-status` checks those prerequisites read-only under the operation lock;
+when they are confirmed it reports an interruption that can be reconciled by repeating `auto`. Otherwise it
+reports uncertainty. A missing operation lock cannot be recreated as proof of the earlier worker's termination.
+Status does not itself retire or retry the worker.
 A completed fix is revalidated against its certificate, current source and sealed history before reporting it.
 An observed process failure or
 an exited process without a result can consume a bounded technical retry. The bootstrap does not yet cover every lifecycle stage.
@@ -441,6 +444,16 @@ result and recommends observation. A live or unconfirmed operation takes precede
 if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
 status fields remain available. An unavailable budget audit also requires evidence inspection before resuming;
 running operations still require observation and that error alone does not change a completed result's `none` action.
+An expired or invalid recorded deadline requires evidence inspection instead of starting, resuming or requesting a
+new recovery. A live or unconfirmed operation remains an observation, and a completed result remains complete.
+The diagnosis identifies a deadline recovered from the original scheduler binding or, before binding, the run
+metadata. It retains recorded deadline observations and reports the earliest and any disagreement separately.
+When a bootstrap binding or retry history is inconsistent, status checks recorded attempts for live work and
+reports unresolved operation evidence. It may rejoin a controller only from a response bound to its original
+request; an unresolved attempt prevents reporting a recovered controller as complete. Evidence-only reconciliation
+requires inspection; a live or unconfirmed operation continues to require observation.
+If another blocker already has an unresolved recovery request, the diagnosis identifies that request for inspection
+instead of suggesting a new recovery for the current blocker.
 Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
 other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
 status again instead of starting another controller.

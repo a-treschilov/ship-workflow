@@ -843,6 +843,19 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         with self.assertRaisesRegex(ValueError, "deadline binding changed"):
             schedule.journal.autonomous_deadline(self.contract)
 
+    def test_stopped_status_uses_expired_original_deadline(self):
+        self.meta["started_at"] = (self.now - timedelta(days=2)).isoformat()
+        self.save("run.json", self.meta)
+        (self.run / "operations").mkdir(exist_ok=True)
+        bound = schedule.binding(Path(self.contract), self.c, self.now)
+        result = {"status": "stopped", "contract_path": self.contract}
+        diagnostic = supervisor.load("status_diagnosis").attach_budget(
+            result, self.contract, workflow, schedule.journal, schedule.runtime)["diagnosis"]
+        self.assertEqual(bound.isoformat(), diagnostic["deadline_at"])
+        self.assertEqual("scheduler-binding", diagnostic["deadline_source"])
+        self.assertTrue(diagnostic["deadline_expired"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+
     def test_scheduler_uses_earlier_bootstrap_deadline_without_resetting_it(self):
         absolute = (self.now + timedelta(hours=3)).isoformat()
         self.c["autonomy_deadline_at"] = absolute

@@ -469,7 +469,8 @@ malformed and interrupted observations as well as real blocked reviewer and auth
 `status_diagnosis.py` projects the recorded status and counters for the CLI without modifying run state. If budget
 auditing fails it reports the error and requires evidence inspection, retaining observation for active operations;
 the budget error alone does not change a completed run's action. Guard recovery adapters against read exclusions
-before importing them. The
+before importing them. Status must not suggest new work after an expired or invalid recorded deadline, even when
+an available recovery budget would otherwise suggest recovery. Active operations still require observation. The
 bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
 New scheduler-bound recovery probe tasks keep the original run deadline across a controller restart; the operation
 guardian applies the separate ten-second execution limit after locked preflight. An existing worker request or
@@ -564,6 +565,11 @@ The attribution proof refuses inherited exclusions before contract validation. D
 require a policy-safe preliminary contract read, and nested lock derivation, agent task validation and transitive
 recovery adapters need policy-bound filesystem access. Other callers must not treat this partial proof layer as
 sufficient authorization for a failed-check writer.
+That preliminary read must bind the exact validated contract bytes to every later contract hash and retain the
+identity of the run directory throughout validation. Reopening the contract for its hash can bind a different
+snapshot, and resolving a parent symlink only once does not prevent subsequent reads from entering another run.
+Exercise replacement of the contract and retargeting of its parent while validation is in progress before removing
+the refusal.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 
 #### Future descendant containment interface

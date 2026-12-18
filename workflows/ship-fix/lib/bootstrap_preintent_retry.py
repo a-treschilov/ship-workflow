@@ -53,8 +53,7 @@ def record(directory, identifier, argv, cwd, payload, locks, deadline, *, polici
     state.guard_excluded_paths(Path(directory), policies, scope=True, pinned=bool(policies))
     state.guard_excluded_paths(Path(directory) / (identifier + ".lock"), policies, pinned=bool(policies))
     with journal.open_directory(directory) as parent:
-        fd = journal.descriptor_paths.open_shared_file(identifier + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-                                                       0o600, dir_fd=parent)
+        fd = os.open(identifier + ".lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

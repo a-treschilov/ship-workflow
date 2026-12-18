@@ -27,6 +27,7 @@ Do not combine a helper with `cd`, assignments, command substitution, heredoc, p
    For a reported initial-author or repository-reviewer host-executable blocker, use the protocol's `recover` command only after correcting the observed condition; rejoin pending work and retain the original run and budgets.
 
 Use the status response's `diagnosis` to find the last observed stage, operation, available evidence, budget and next action. Inspect the referenced evidence before applying a correction.
+When the recorded deadline is expired or invalid, inspect the evidence rather than requesting new work; continue observing any live operation.
 For a declared unavailable check dependency, use the protocol's `recover` command with the reported blocker after making the concrete correction; rejoin its observation and resume only after it is recorded.
 For an integrated-slice check failure, inspect the independent `attribution_path` and its routing before taking any action; preserve the block when the scoped author repair is unavailable.
 

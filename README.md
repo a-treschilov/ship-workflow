@@ -229,6 +229,9 @@ on resume. These commands operate on an existing contract; the default `/ship` a
 budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
 If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require
 observation, and a budget audit error alone does not change a completed run's `none` action.
+An expired or invalid recorded deadline requires evidence inspection instead of another start, resume or recovery;
+an active operation still requires observation. When available, `deadline_source` identifies the original
+scheduler binding or run metadata; `earliest_deadline_at` and `deadline_disagreement` expose conflicting observations.
 `ship_run.py launch` accepts the same proposal inputs as `prepare` plus `--host` and `--executable`, then starts
 or rejoins the detached controller. See [Development](docs/DEVELOPMENT.md) for the proposal inputs.
 It also permits the executor to select a validated slice schedule using that prior authorization.
