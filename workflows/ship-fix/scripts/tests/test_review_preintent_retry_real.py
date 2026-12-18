@@ -61,8 +61,14 @@ class ReviewPreintentRetryTests(AgentReviewTests):
                               "technical_retries": 0, "recovery_retries": 1, "deadline_seconds": 86400}
         self.c["telemetry_policy"] = {"repair_phase_required": True, "agent_review_required": True}
         self.save("contract.json", self.c)
+        self.save("run.json", {"schema_version": 2, "run_id": self.c["run_id"], "workflow": self.c["workflow"],
+                               "repos": self.c["repos"], "description": "Reviewer recovery fixture",
+                               "started_at": datetime.now(timezone.utc).isoformat()})
         self.ready()
         self.implement()
+        (self.run / "operations").mkdir(exist_ok=True)
+        original_deadline = autonomous_review.load("autonomous_schedule").binding(
+            Path(self.contract), self.c, datetime.now(timezone.utc))
         body = json.loads(Path(self.review()).read_text())
         self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
         args = (self.project, self.contract, "api", "codex", str(self.executable))
@@ -109,6 +115,8 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         status = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
                                          autonomous_review.journal, autonomous_review.phase.agent_operation.runtime_access)
         self.assertEqual("recover", status["diagnosis"]["next_action"], status)
+        self.assertEqual("scheduler-binding", status["diagnosis"]["deadline_source"])
+        self.assertEqual(original_deadline.isoformat(), status["diagnosis"]["original_deadline_at"])
         self.assertEqual({"used": 0, "limit": 1, "remaining": 1}, status["diagnosis"]["budgets"]["recovery_retries"])
         self.executable.chmod(0o755)
         ledger = autonomous_review.load("recovery_ledger")
@@ -135,6 +143,7 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         status = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
                                          autonomous_review.journal, autonomous_review.phase.agent_operation.runtime_access)
         self.assertEqual("resume", status["diagnosis"]["next_action"], status)
+        self.assertEqual(original_deadline.isoformat(), status["diagnosis"]["original_deadline_at"])
         state_hash = identifier.removeprefix("auto-review-")
         reviewer_proof = autonomous_review.load("reviewer_recovery_proof")
         for name in ("agent_operation.py", "recovery_ledger.py", "repo_handoffs.py"):

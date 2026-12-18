@@ -1135,13 +1135,21 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                               "recovery_retries": 2, "deadline_seconds": 86400}
         self.c["required_gates"]["api"][0]["recovery_probe"] = {
             "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.save("run.json", {"schema_version": 2, "run_id": self.c["run_id"], "workflow": self.c["workflow"],
+                               "repos": self.c["repos"], "description": "Gate recovery fixture",
+                               "started_at": datetime.now(timezone.utc).isoformat()})
         self.reviewed(code)
+        (self.run / "operations").mkdir(exist_ok=True)
+        deadline = gates.load("autonomous_schedule").binding(Path(self.contract), self.c, datetime.now(timezone.utc))
         failed = self.finish()
         self.assertEqual("Declared check dependency is unavailable", failed["reason"])
         diagnosis = gates.load("status_diagnosis")
         diagnose = lambda: diagnosis.attach_budget({**failed, "repo": "api"}, self.contract, gates.workflow,
                                                     gates.journal, gates.runtime)["diagnosis"]
-        self.assertEqual("recover", diagnose()["next_action"])
+        diagnostic = diagnose()
+        self.assertEqual("recover", diagnostic["next_action"], diagnostic)
+        self.assertEqual("scheduler-binding", diagnostic["deadline_source"])
+        self.assertEqual(deadline.isoformat(), diagnostic["original_deadline_at"])
         self.assertEqual({"used": 0, "limit": 2, "remaining": 2}, diagnose()["budgets"]["recovery_retries"])
         ledger = gates.load("recovery_ledger")
         until = time.monotonic() + 30
@@ -1159,7 +1167,9 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                 break
             time.sleep(.02)
         self.assertEqual("recorded", recovery["status"], recovery)
-        self.assertEqual("resume", diagnose()["next_action"])
+        diagnostic = diagnose()
+        self.assertEqual("resume", diagnostic["next_action"])
+        self.assertEqual(deadline.isoformat(), diagnostic["original_deadline_at"])
         self.assertEqual({"used": 2, "limit": 2, "remaining": 0}, diagnose()["budgets"]["recovery_retries"])
         completed = self.finish()
         self.assertEqual("gates-passed", completed["status"], completed)
