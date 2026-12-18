@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from lifecycle_context import workflow
+
 
 spec = importlib.util.spec_from_file_location("ship_test_failed_check_history",
     Path(__file__).resolve().parents[2] / "lib" / "repo_history.py")
@@ -15,6 +17,10 @@ spec = importlib.util.spec_from_file_location("ship_test_failed_check_reservatio
     Path(__file__).resolve().parents[2] / "lib" / "slice_failed_check_reservation.py")
 reservation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reservation)
+spec = importlib.util.spec_from_file_location("ship_test_failed_check_authorization",
+    Path(__file__).resolve().parents[2] / "lib" / "slice_failed_check_authorization.py")
+authorization = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(authorization)
 
 
 def require(condition, message):
@@ -23,6 +29,26 @@ def require(condition, message):
 
 
 class FailedCheckHistoryTests(unittest.TestCase):
+    def test_history_refuses_effective_exclusions_before_loading_authorization(self):
+        value = {"autonomy": {}, "telemetry_policy": {"agent_slice_implementation_required": True},
+                 "_read_policy": (("/repo", ("private",)),)}
+        previous = {"status": "implemented"}
+        event = {**previous, "slice_failed_check_reservation": {"path": "/auth", "sha256": "hash"}}
+        events = [(1, Path("/run/state-1.json"), previous), (2, Path("/run/state-2.json"), event)]
+        with patch.object(workflow, "guarded_resolve", side_effect=lambda path, _: Path(path)), \
+             patch.object(workflow, "_load_internal") as loader:
+            with self.assertRaisesRegex(ValueError, "cannot yet audit inherited read exclusions"):
+                workflow.check_gate_budget_event(events, 1, ("/run/contract.json", "hash"),
+                                                 SimpleNamespace(value=value, repo="repo"), None)
+            loader.assert_not_called()
+
+    def test_inherited_policy_refuses_authorization_before_loading_helpers(self):
+        with patch.object(authorization, "load") as loader:
+            with self.assertRaisesRegex(ValueError, "cannot yet audit inherited read exclusions"):
+                authorization.verify_historical("/run/contract.json", "repo", "/evidence", "hash",
+                                                inherited_policy=(("/repo", ("private",)),))
+            loader.assert_not_called()
+
     def test_group_exit_alone_cannot_authorize_new_reservation(self):
         with self.assertRaisesRegex(ValueError, "descendant process containment"):
             reservation.require_descendant_containment()

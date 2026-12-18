@@ -557,6 +557,9 @@ Before enabling that path, thread the caller's effective inherited read policy t
 reservation, authorization and attribution audits, including recursive history checks, and guard each dynamically
 loaded helper before import. The existing helper chain can reload a contract without the caller's additional policy;
 its current validation must therefore not be used as authorization to run an author operation.
+Repository history audit currently refuses a failed-check reservation when its effective read policy has
+exclusions, before importing the authorization helper. This conservative refusal is not policy propagation
+through the remaining helper chain and must be replaced only after that chain is guarded and tested end to end.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 
 #### Future descendant containment interface

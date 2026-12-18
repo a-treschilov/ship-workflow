@@ -60,7 +60,11 @@ def derive(contract, value, repo, path, digest, record, *, workflow):
             "recertify_slices": route["dependent_slices"], "execution_order": route["execution_order"]}
 
 
-def verify_historical(contract_path, repo, path, expected_sha, *, attribution=None):
+def verify_historical(contract_path, repo, path, expected_sha, *, attribution=None, inherited_policy=()):
+    # This audit loads transitive helpers whose reads do not yet all accept an
+    # inherited policy. Refuse before loading them rather than drop exclusions.
+    if inherited_policy:
+        raise ValueError("Failed-check authorization cannot yet audit inherited read exclusions")
     attribution = attribution or load("slice_failed_check_attribution")
     workflow = attribution.workflow
     contract, path = Path(contract_path), Path(path)

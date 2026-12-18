@@ -2954,8 +2954,12 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         require({key: value for key, value in event.items() if key not in allowed}
                 == {key: value for key, value in previous.items() if key not in allowed},
                 "Failed-check reservation changed repository state")
+        effective_policy = read_policy(lineage.value)
+        require(not effective_policy, "Failed-check authorization cannot yet audit inherited read exclusions")
+        guard_path(Path(__file__).resolve().parent.parent / "lib" / "slice_failed_check_authorization.py", lineage.value)
         auth = _load_internal("slice_failed_check_authorization").verify_historical(
-            contract_seal[0], lineage.repo, reference["path"], reference["sha256"])
+            contract_seal[0], lineage.repo, reference["path"], reference["sha256"],
+            inherited_policy=effective_policy)
         previous_path = events[index - 1][1]
         require(auth["previous_state_path"] == str(previous_path)
                 and auth["previous_state_sha256"] == guarded_sha(previous_path, lineage.value),
@@ -2981,6 +2985,7 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
                     and guarded_sha(prior_rows[-1][1], lineage.value) == original["state_sha256"],
                     "Failed-check reservation does not bind the current slice state")
             audited = audit_slice_history(contract_seal[0], lineage.repo, slice_id, strict=True,
+                                          inherited_policy=read_policy(lineage.value),
                                           upto_state=original["state_path"])
             require(audited["state_sha256"] == original["state_sha256"],
                     "Failed-check reservation does not bind audited slice history")
