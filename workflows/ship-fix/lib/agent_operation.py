@@ -638,9 +638,10 @@ def verify_repair_source(task, *, inherited_value=None):
     previous, previous_hash = operation_journal.read(previous_path)
     if not isinstance(previous, dict) or previous_hash != phase.get("previous_state_sha256"):
         raise ValueError("Repair predecessor changed before dispatch")
-    reviewer_retry = re.fullmatch(re.escape("auto-review-" + previous_hash) + r"-retry-([1-9][0-9]*)", phase["phase_id"])
-    if (task.get("role") == "reviewer" and phase.get("phase") == "review" and phase.get("slice_id") is None
-            and reviewer_retry and int(reviewer_retry.group(1)) > (contract.get("autonomy") or {}).get("technical_retries", 0)):
+    reviewer_retry = (re.fullmatch(re.escape("auto-review-" + previous_hash) + r"-retry-([1-9][0-9]*)", phase.get("phase_id", ""))
+                      if task.get("role") == "reviewer" and phase.get("phase") == "review" and phase.get("slice_id") is None
+                      else None)
+    if reviewer_retry and int(reviewer_retry.group(1)) > (contract.get("autonomy") or {}).get("technical_retries", 0):
         value = contract if inherited_value is None else inherited_value
         def guard_recovery(path, _value):
             runtime_access.guard(contract_path, [path])
