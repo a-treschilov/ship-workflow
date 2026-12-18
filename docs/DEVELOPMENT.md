@@ -286,8 +286,10 @@ caller to repeat the step while planning; it is not itself a detached bootstrap 
 `ship_run.py auto` starts a detached journaled bootstrap that repeats `auto-step` until it starts the controller
 or encounters a real blocker. Repeating the same authorized input observes or rejoins the original bootstrap,
 preserving its first authorization and run identity. A changed plan for the same request is rejected rather
-than creating another bootstrap; earlier bootstrap directory layouts are still discovered. A failed process or a confirmed exited process with no result may be retried
-up to three times without replacing its recorded operation. The bootstrap result supplies the controller
+than creating another bootstrap; earlier bootstrap directory layouts are still discovered. A failed process after
+operation intent remains uncertain because it may already have launched a controller; inspect its effects before
+any further action. A confirmed pre-intent launch failure can be retired and retried within the original attempt
+limit. The bootstrap result supplies the controller
 contract path; subsequent `auto` calls refresh controller status and revalidate a completed fix against its
 certificate and source. Not all lifecycle stages are automated.
 `ship_run.py auto-status` takes the returned `--bootstrap-dir` and original `--repositories` / `--read-policy`
@@ -472,6 +474,15 @@ the budget error alone does not change a completed run's action. Guard recovery 
 before importing them. Status must not suggest new work after an expired or invalid recorded deadline, even when
 an available recovery budget would otherwise suggest recovery. Active operations still require observation. The
 bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
+An incomplete bootstrap response cannot identify a controller, which may nevertheless have started. A future
+request-bound target receipt could close this gap: declare the receipt capability in the original operation
+binding, then durably publish the selected contract after preparation or adoption and before any controller
+start or resume. Recovery must authenticate the receipt against that exact request and the selected run's
+contract, authorization, scope and history; the selected run can differ from the requested path. The receipt is
+only a locator, not evidence that the controller started or completed. Preserve inherited exclusions, revalidate
+through pinned descriptors, serialize publication with controller control, and report conflicts, missing evidence
+or old workers without the capability as uncertain. Reconcile a nonzero bootstrap exit before retrying: the worker
+may already have started a controller. This receipt protocol is not implemented.
 New scheduler-bound recovery probe tasks keep the original run deadline across a controller restart; the operation
 guardian applies the separate ten-second execution limit after locked preflight. An existing worker request or
 uncertain operation must never be treated as an unstarted task. Previously recorded tasks with a shorter deadline

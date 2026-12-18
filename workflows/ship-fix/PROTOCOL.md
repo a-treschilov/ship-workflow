@@ -133,8 +133,10 @@ when they are confirmed it reports an interruption that can be reconciled by rep
 reports uncertainty. A missing operation lock cannot be recreated as proof of the earlier worker's termination.
 Status does not itself retire or retry the worker.
 A completed fix is revalidated against its certificate, current source and sealed history before reporting it.
-An observed process failure or
-an exited process without a result can consume a bounded technical retry. The bootstrap does not yet cover every lifecycle stage.
+A bootstrap process that exits unsuccessfully after its operation started may already have launched a controller.
+It remains uncertain until its effects are reconciled; do not start another bootstrap attempt solely from that exit.
+Confirmed pre-intent launch failures remain eligible for the bounded retry described above. The bootstrap does not
+yet cover every lifecycle stage.
 When a detached controller step raises an unexpected exception, it records a chained, immutable diagnostic under
 `operations/controller-recovery/`, keyed by the observed repository and slice lifecycle state, and re-enters the
 normal scheduler up to `autonomy.technical_retries` times for that state. It preserves the budget across controller

@@ -164,7 +164,8 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
              patch.object(bootstrap, "controller_result", return_value={"status": "completed"}):
             result = bootstrap.status(self.project, directory, args[6], args[7])
         self.assertEqual("uncertain", result["status"])
-        self.assertEqual("bootstrap-3", result["unresolved_operations"][0]["operation"])
+        self.assertEqual({"bootstrap-1", "bootstrap-3"},
+                         {item["operation"] for item in result["unresolved_operations"]})
         self.assertEqual("observe", supervisor.load("status_diagnosis").attach(result)["diagnosis"]["next_action"])
 
     def test_invalid_binding_audits_real_retry_artifacts(self):
@@ -222,6 +223,13 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         diagnostic = supervisor.load("status_diagnosis").attach(result)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertEqual(2, len(diagnostic["evidence"]["controller_observations"]))
+        with patch.object(bootstrap, "controller_result", side_effect=lambda _, __, recorded, ___:
+                          {"status": "running" if "/other/" in recorded["contract_path"] else "completed",
+                           "contract_path": recorded["contract_path"]}):
+            active = bootstrap.status(self.project, directory, args[6], args[7])
+        self.assertEqual("running", active["status"])
+        self.assertIn("Conflicting", active["reason"])
+        self.assertEqual(2, len(active["controller_observations"]))
         third_intent = directory / "bootstrap-3-intent.json"
         bootstrap.journal.publish(third_intent, {"schema_version": 1, "id": "bootstrap-3", "argv": argv,
             "cwd": str(self.project), "stdin_sha256": hashlib.sha256(payload.encode()).hexdigest(),
@@ -239,20 +247,25 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         first_result.write_bytes(saved_result)
         config_path.write_text(json.dumps({**config, "bootstrap_deadline_at": "invalid"}))
         with patch.object(bootstrap, "controller_result", return_value={"status": "completed"}):
-            self.assertEqual("completed", bootstrap.status(self.project, directory, args[6], args[7])["status"])
+            recovered = bootstrap.status(self.project, directory, args[6], args[7])
+            self.assertEqual("uncertain", recovered["status"])
+            self.assertEqual("completed", recovered["controller_observations"][0]["controller"]["status"])
             (directory / "bootstrap-3-worker-request.json").write_text("{}")
             result = bootstrap.status(self.project, directory, args[6], args[7])
         self.assertEqual("uncertain", result["status"])
-        self.assertEqual("bootstrap-3", result["unresolved_operations"][0]["operation"])
+        self.assertEqual({"bootstrap-1", "bootstrap-3"},
+                         {item["operation"] for item in result["unresolved_operations"]})
         with patch.object(bootstrap, "controller_result", return_value={"status": "running"}):
             result = bootstrap.status(self.project, directory, args[6], args[7])
         self.assertEqual("running", result["status"])
-        self.assertEqual("bootstrap-3", result["unresolved_operations"][0]["operation"])
+        self.assertEqual({"bootstrap-1", "bootstrap-3"},
+                         {item["operation"] for item in result["unresolved_operations"]})
         with patch.object(bootstrap, "controller_result", return_value={"status": "uncertain"}):
             result = bootstrap.status(self.project, directory, args[6], args[7])
         self.assertEqual("uncertain", result["status"])
         self.assertEqual("observe", supervisor.load("status_diagnosis").attach(result)["diagnosis"]["next_action"])
-        self.assertEqual("bootstrap-3", result["unresolved_operations"][0]["operation"])
+        self.assertEqual({"bootstrap-1", "bootstrap-3"},
+                         {item["operation"] for item in result["unresolved_operations"]})
         (directory / "bootstrap-3-worker-request.json").unlink()
         for suffix in ("-intent.json", "-result.json", "-stdout", "-stderr"):
             (directory / ("bootstrap-1" + suffix)).unlink()
@@ -503,7 +516,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             self.assertEqual(1, starts.call_count)
         self.assertFalse(args[2].exists())
 
-    def test_finished_retry_uses_recorded_interpreter(self):
+    def test_failed_bootstrap_is_not_retried_when_controller_may_have_started(self):
         args = self.args()
         with patch.object(bootstrap.journal, "start_worker", return_value=None):
             first = bootstrap.advance(*args)
@@ -518,8 +531,149 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         with patch.object(bootstrap.journal, "inspect", side_effect=lambda _, identifier: observed if identifier == "bootstrap-1" else {"status": "absent"}), \
              patch.object(bootstrap.journal, "start_worker", return_value=None) as start:
             result = bootstrap.advance(*args)
+        self.assertEqual("uncertain", result["status"])
+        self.assertIn("may have started a controller", result["reason"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual("bootstrap-1", result["phase_id"])
+        self.assertEqual("inspect-evidence", supervisor.load("status_diagnosis").attach(result)["diagnosis"]["next_action"])
+        start.assert_not_called()
+        response = json.dumps({"status": "running", "contract_path": str(args[2] / "contract.json")}).encode()
+        (directory / "bootstrap-1-stdout").write_bytes(response)
+        observed["result"]["stdout_sha256"] = hashlib.sha256(response).hexdigest()
+        with patch.object(bootstrap.journal, "inspect", side_effect=lambda _, identifier: observed if identifier == "bootstrap-1" else {"status": "absent"}), \
+             patch.object(bootstrap, "controller_result", return_value={"status": "running", "contract_path": str(args[2] / "contract.json")}), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            recovered = bootstrap.status(self.project, directory, args[6], args[7])
+            joined = bootstrap.advance(*args)
+        self.assertEqual("running", recovered["status"])
+        self.assertEqual("bootstrap-1", recovered["unresolved_operations"][0]["operation"])
+        self.assertEqual("observe", supervisor.load("status_diagnosis").attach(recovered)["diagnosis"]["next_action"])
+        self.assertEqual(recovered, joined)
+
+    def test_failed_bootstrap_history_observes_all_later_live_attempts(self):
+        args = self.args()
+        with patch.object(bootstrap.journal, "start_worker", return_value=None):
+            first = bootstrap.advance(*args)
+        directory = Path(first["bootstrap_dir"])
+        config = json.loads((directory / "bootstrap-config.json").read_text())
+        payload = json.dumps(config, sort_keys=True, ensure_ascii=True)
+        failed = {"status": "finished", "intent": {
+            "argv": [sys.executable, "-I", "-B", str(Path(bootstrap.__file__).resolve()), "--worker"],
+            "cwd": str(self.project), "stdin_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+            "locks": bootstrap.journal.repository_locks.paths([str(self.project)], write=False),
+            "policy_contract": None, "deadline": config["bootstrap_deadline_at"]}, "result": {"exit_code": 1}}
+        def inspect(_, name):
+            return failed if name == "bootstrap-1" else {"status": "running"} if name in {"bootstrap-2", "bootstrap-3"} else {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            result = bootstrap.status(self.project, directory, args[6], args[7])
+            resumed = bootstrap.advance(*args)
         self.assertEqual("running", result["status"])
-        self.assertEqual("bootstrap-2", start.call_args.args[1])
+        self.assertEqual({"bootstrap-1", "bootstrap-2", "bootstrap-3"},
+                         {item["operation"] for item in result["unresolved_operations"]})
+        self.assertNotIn("deadline_audit_error", result)
+        self.assertEqual(result, resumed)
+        def all_running(_, name):
+            return {"status": "running"} if name in {"bootstrap-1", "bootstrap-2", "bootstrap-3"} else {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=all_running), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            live = bootstrap.status(self.project, directory, args[6], args[7])
+            joined = bootstrap.advance(*args)
+        self.assertEqual("running", live["status"])
+        self.assertEqual({"bootstrap-1", "bootstrap-2", "bootstrap-3"},
+                         {item["operation"] for item in live["unresolved_operations"]})
+        self.assertNotIn("deadline_audit_error", live)
+        self.assertEqual(live, joined)
+        altered = {**failed, "intent": {**failed["intent"], "stdin_sha256": "0" * 64}}
+        def mismatched(_, name):
+            return failed if name == "bootstrap-1" else altered if name == "bootstrap-2" else {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=mismatched):
+            bad = bootstrap.status(self.project, directory, args[6], args[7])
+        self.assertEqual("uncertain", bad["status"])
+        self.assertIn("deadline_audit_error", bad)
+        def corrupt_later(_, name):
+            if name == "bootstrap-1":
+                return {"status": "running"}
+            if name == "bootstrap-2":
+                raise ValueError("corrupt later operation")
+            return {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=corrupt_later), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            live = bootstrap.advance(*args)
+        self.assertEqual("running", live["status"])
+        self.assertTrue(any("corrupt later operation" in item.get("error", "") for item in live["unresolved_operations"]))
+        def failed_then_corrupt(_, name):
+            if name == "bootstrap-1":
+                return failed
+            if name == "bootstrap-2":
+                raise ValueError("corrupt later operation")
+            return {"status": "running"} if name == "bootstrap-3" else {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=failed_then_corrupt):
+            result = bootstrap.status(self.project, directory, args[6], args[7])
+        self.assertEqual("running", result["status"])
+        self.assertNotIn("deadline_audit_error", result)
+        self.assertTrue(any("corrupt later operation" in item.get("error", "") for item in result["unresolved_operations"]))
+
+    def test_exited_attempt_remains_visible_past_retirements_and_corruption(self):
+        args = self.args()
+        with patch.object(bootstrap.journal, "start_worker", return_value=None):
+            first = bootstrap.advance(*args)
+        directory = Path(first["bootstrap_dir"])
+        config = json.loads((directory / "bootstrap-config.json").read_text())
+        payload = json.dumps(config, sort_keys=True, ensure_ascii=True)
+        exited = {"status": "uncertain", "process": {"status": "exited"}, "intent": {
+            "argv": [sys.executable, "-I", "-B", str(Path(bootstrap.__file__).resolve()), "--worker"],
+            "cwd": str(self.project), "stdin_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+            "locks": bootstrap.journal.repository_locks.paths([str(self.project)], write=False),
+            "policy_contract": None, "deadline": config["bootstrap_deadline_at"]}}
+        for number in range(2, 5):
+            marker, *_ = bootstrap.preintent_retry.paths(directory, "bootstrap-" + str(number))
+            marker.touch()
+        def inspect(_, name):
+            return exited if name == "bootstrap-1" else {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.preintent_retry, "validate", return_value=None), \
+             patch.object(bootstrap, "controller_from_invalid_binding", return_value=None), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            result = bootstrap.status(self.project, directory, args[6], args[7])
+            resumed = bootstrap.advance(*args)
+        self.assertEqual("uncertain", result["status"])
+        self.assertEqual("bootstrap-1", result["unresolved_operations"][0]["operation"])
+        self.assertEqual(result, resumed)
+        for number in (3, 4):
+            bootstrap.preintent_retry.paths(directory, "bootstrap-" + str(number))[0].unlink()
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.preintent_retry, "validate", return_value=None), \
+             patch.object(bootstrap, "controller_from_invalid_binding", return_value={"status": "running", "contract_path": "/run/contract.json"}):
+            result = bootstrap.status(self.project, directory, args[6], args[7])
+            resumed = bootstrap.advance(*args)
+        self.assertEqual("running", result["status"])
+        self.assertEqual("/run/contract.json", result["contract_path"])
+        self.assertEqual(result, resumed)
+        for number in (3, 4):
+            bootstrap.preintent_retry.paths(directory, "bootstrap-" + str(number))[0].touch()
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.preintent_retry, "validate", side_effect=BlockingIOError), \
+             patch.object(bootstrap, "controller_from_invalid_binding", return_value=None):
+            result = bootstrap.status(self.project, directory, args[6], args[7])
+        self.assertEqual("running", result["status"])
+        self.assertEqual("bootstrap-2", result["phase_id"])
+        self.assertTrue(any(item["operation"] == "bootstrap-1" for item in result["unresolved_operations"]))
+        def corrupted(_, name):
+            if name == "bootstrap-1":
+                return exited
+            if name == "bootstrap-2":
+                raise ValueError("corrupt later operation")
+            return {"status": "running"} if name == "bootstrap-3" else {"status": "absent"}
+        for number in range(2, 5):
+            bootstrap.preintent_retry.paths(directory, "bootstrap-" + str(number))[0].unlink()
+        with patch.object(bootstrap.journal, "inspect", side_effect=corrupted), \
+             patch.object(bootstrap, "controller_from_invalid_binding", return_value=None):
+            result = bootstrap.status(self.project, directory, args[6], args[7])
+            resumed = bootstrap.advance(*args)
+        self.assertEqual("running", result["status"])
+        self.assertEqual("bootstrap-3", result["phase_id"])
+        self.assertEqual(result, resumed)
 
     def test_second_attempt_runs_real_bootstrap_worker(self):
         args = self.args()
@@ -646,7 +800,9 @@ def load_tests(loader, tests, pattern):
                                BootstrapPreintentRetryTests("test_missing_launch_evidence_is_not_assumed_safe_to_retry"),
                                BootstrapPreintentRetryTests("test_worker_launch_without_terminal_evidence_is_not_repeated"),
                                BootstrapPreintentRetryTests("test_rejoining_running_worker_uses_its_recorded_interpreter"),
-                               BootstrapPreintentRetryTests("test_finished_retry_uses_recorded_interpreter"),
+                               BootstrapPreintentRetryTests("test_failed_bootstrap_is_not_retried_when_controller_may_have_started"),
+                               BootstrapPreintentRetryTests("test_failed_bootstrap_history_observes_all_later_live_attempts"),
+                               BootstrapPreintentRetryTests("test_exited_attempt_remains_visible_past_retirements_and_corruption"),
                                BootstrapPreintentRetryTests("test_second_attempt_runs_real_bootstrap_worker"),
                                BootstrapPreintentRetryTests("test_completed_bootstrap_response_is_recovered_after_worker_result_loss"),
                                BootstrapPreintentRetryTests("test_existing_later_attempt_is_observed_after_an_incomplete_exited_attempt")])

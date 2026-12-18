@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -492,20 +493,27 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         self.assertFalse((self.project / "plans/.proposal-operations").exists())
         self.assertFalse(run.exists())
 
-    def test_auto_retries_observed_bootstrap_process_failure_without_resetting_identity(self):
+    def test_auto_does_not_retry_failed_bootstrap_with_unknown_controller(self):
         run = self.project / "plans/.fix-runs/automatic"
         args = (self.project, "fix", run, "Fix original scenario", "Run autonomously",
                 (self.now - timedelta(minutes=1)).isoformat(), [{"id": "api", "path": str(self.repo)}],
                 {"read_excludes": {}, "inherited_read_policy": None}, "codex", str(self.executable))
-        observations = [{"status": "finished", "intent": {}, "result": {"exit_code": -9}},
-                        {"status": "absent"}, {"status": "running"}]
-        with patch.object(bootstrap.journal, "inspect", side_effect=observations), \
-             patch.object(bootstrap.journal, "require_same_request") as check, \
-             patch.object(bootstrap.journal, "start_worker", return_value=None) as launch:
+        with patch.object(bootstrap.journal, "start_worker", return_value=None):
+            initial = bootstrap.advance(*args)
+        directory = Path(initial["bootstrap_dir"])
+        config = json.loads((directory / "bootstrap-config.json").read_text())
+        payload = json.dumps(config, sort_keys=True, ensure_ascii=True)
+        observed = {"status": "finished", "intent": {
+            "argv": [sys.executable, "-I", "-B", str(Path(bootstrap.__file__).resolve()), "--worker"],
+            "cwd": str(self.project), "stdin_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+            "locks": bootstrap.journal.repository_locks.paths([str(self.project)], write=False),
+            "policy_contract": None, "deadline": config["bootstrap_deadline_at"]}, "result": {"exit_code": -9}}
+        with patch.object(bootstrap.journal, "inspect", side_effect=lambda _, name: observed if name == "bootstrap-1" else {"status": "absent"}), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
             result = bootstrap.advance(*args)
-        self.assertEqual("running", result["status"])
-        self.assertEqual("bootstrap-2", launch.call_args.args[1])
-        self.assertEqual(1, check.call_count)
+        self.assertEqual("uncertain", result["status"], result)
+        self.assertEqual("bootstrap-1", result["unresolved_operations"][0]["operation"])
+        self.assertTrue(result["reconciliation_required"])
 
     def test_auto_bootstrap_deadline_does_not_reset_on_reentry(self):
         run = self.project / "plans/.fix-runs/automatic"

@@ -54,7 +54,7 @@ File: `test_autonomous_schedule_integration.py`.
 - `test_planner_retries_technical_failure_but_not_explicit_blocker`
 - `test_planner_retries_malformed_agent_output_and_keeps_original_attempt`
 - `test_auto_step_rejects_missing_authorization_before_planner_dispatch`
-- `test_auto_retries_observed_bootstrap_process_failure_without_resetting_identity`
+- `test_auto_does_not_retry_failed_bootstrap_with_unknown_controller`
 - `test_auto_bootstrap_deadline_does_not_reset_on_reentry`
 - `test_auto_changed_plan_does_not_create_new_bootstrap`
 - `test_auto_rejoins_legacy_bootstrap_identity`

@@ -158,7 +158,7 @@ def controller_from_invalid_binding(project, directory, config, identifier, obse
     try:
         if observed.get("status") == "finished":
             result = observed.get("result")
-            if not isinstance(result, dict) or result.get("exit_code") != 0:
+            if not isinstance(result, dict) or type(result.get("exit_code")) is not int:
                 return None
             with journal.open_regular(directory / (identifier + "-stdout")) as handle:
                 raw = handle.read()
@@ -226,14 +226,15 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
         state.guard_excluded_paths(Path(lock["path"]), policies, pinned=bool(policies))
     deadline = config.get("bootstrap_deadline_at")
     deadline_field = {"bootstrap_deadline_at": deadline} if deadline is not None else {}
-    def reconcile_invalid_binding(evidence_error=None):
+    def reconcile_invalid_binding(evidence_error=None, *, binding_invalid=True):
         # Unverifiable bindings cannot authorize a retry, but existing work
         # must still be observed rather than repeated.
         recovered_controller, conflicting = None, False
-        controller_observations = []
+        controller_observations, live = [], []
         unresolved = [evidence_error] if evidence_error else []
         missing_attempts = []
         audit_error = "Bootstrap deadline or operation binding cannot be verified"
+        audit_fields = {"deadline_audit_error": audit_error} if binding_invalid else {}
         for number in range(1, 5):
             identifier = "bootstrap-" + str(number)
             for suffix in (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr"):
@@ -260,11 +261,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
             if observed.get("status") != "absent" and state.guarded_exists(marker, policies):
                 unresolved.append({"operation": identifier, "error": "Retired bootstrap has an operation record"})
             if observed.get("status") == "running":
-                return {"status": observed["status"], "stage": "bootstrap", "bootstrap_dir": str(directory),
-                        "phase_id": identifier, "reason": audit_error, "deadline_audit_error": audit_error,
-                        "observation": observed, **({"unresolved_operations": unresolved} if unresolved else {}),
-                        **deadline_field}
-            if observed.get("status") == "uncertain" and observed.get("process", {}).get("status") != "exited":
+                live.append((identifier, observed))
                 unresolved.append({"operation": identifier, "observation": observed})
                 continue
             if observed.get("status") == "absent":
@@ -274,47 +271,87 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                     try:
                         preintent_retry.validate(directory, identifier, None, project, payload, locks, deadline,
                                                   policies=policies, state=state, journal=journal)
+                    except BlockingIOError:
+                        current = {"status": "running"}
+                        live.append((identifier, current))
+                        unresolved.append({"operation": identifier, "observation": current})
                     except (OSError, ValueError, TypeError) as error:
                         item = {"operation": identifier, "error": str(error)}
                         if state.guarded_exists(launch, policies):
                             item["observation"] = {"status": "uncertain", "process": {"status": "unconfirmed"}}
                         unresolved.append(item)
                 continue
-            if (observed.get("status") == "finished" and isinstance(observed.get("result"), dict)
-                    and type(observed["result"].get("exit_code")) is int
-                    and observed["result"]["exit_code"] != 0
-                    and original_request_matches(project, config, observed, locks)):
+            if not binding_invalid:
+                try:
+                    intent = observed.get("intent")
+                    argv = intent.get("argv") if isinstance(intent, dict) else None
+                    if (not isinstance(argv, list) or len(argv) != 5 or not isinstance(argv[0], str)
+                            or not Path(argv[0]).is_absolute()
+                            or argv[1:] != ["-I", "-B", str(Path(__file__).resolve()), "--worker"]):
+                        raise ValueError("Invalid bootstrap operation command")
+                    journal.require_same_request(intent, argv, project, payload, locks, None, deadline)
+                except (ValueError, KeyError, TypeError) as error:
+                    audit_fields = {"deadline_audit_error": audit_error}
+                    unresolved.append({"operation": identifier, "error": str(error)})
+            if observed.get("status") == "uncertain" and observed.get("process", {}).get("status") != "exited":
+                unresolved.append({"operation": identifier, "observation": observed})
                 continue
+            failed = (observed.get("status") == "finished" and isinstance(observed.get("result"), dict)
+                      and type(observed["result"].get("exit_code")) is int
+                      and observed["result"]["exit_code"] != 0
+                      and original_request_matches(project, config, observed, locks))
+            if failed:
+                unresolved.append({"operation": identifier, "observation": observed,
+                                   "error": "Failed bootstrap may have started a controller"})
             current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies)
             if current is not None:
                 controller_observations.append({"operation": identifier, "controller": current})
                 if recovered_controller is not None and current != recovered_controller:
                     conflicting = True
                 recovered_controller = current
-            elif observed.get("status") != "absent":
+            elif observed.get("status") != "absent" and not failed:
                 unresolved.append({"operation": identifier, "observation": observed})
+        if live:
+            identifier, observed = live[0]
+            return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                    "phase_id": identifier,
+                    "reason": audit_error if binding_invalid else "Bootstrap operation history requires reconciliation",
+                    "observation": observed, "unresolved_operations": unresolved,
+                    **({"controller_observations": controller_observations} if controller_observations else {}),
+                    **audit_fields, **deadline_field}
+        active_controller = next((item["controller"] for item in controller_observations
+                                  if item["controller"].get("status") in {"running", "stopping"}), None)
+        if active_controller is None:
+            active_controller = next((item["controller"] for item in controller_observations
+                                      if item["controller"].get("status") == "uncertain"), None)
         if conflicting:
-            return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
+            return {"status": "running" if active_controller and active_controller.get("status") in {"running", "stopping"} else "uncertain",
+                    "stage": "bootstrap", "bootstrap_dir": str(directory),
                     "reason": "Conflicting bootstrap controller observations",
                     "controller_observations": controller_observations,
                     "unresolved_operations": unresolved,
-                    "reconciliation_required": not any(item["controller"].get("status") in {"running", "uncertain"}
-                                                       for item in controller_observations),
-                    "deadline_audit_error": audit_error, **deadline_field}
-        if unresolved and recovered_controller is not None and recovered_controller.get("status") in {"running", "uncertain"}:
-            return {**recovered_controller, "bootstrap_dir": str(directory), "unresolved_operations": unresolved,
-                    "deadline_audit_error": audit_error, **deadline_field}
+                    "reconciliation_required": active_controller is None,
+                    **audit_fields, **deadline_field}
+        if unresolved and active_controller is not None:
+            return {**active_controller, "bootstrap_dir": str(directory), "unresolved_operations": unresolved,
+                    "controller_observations": controller_observations,
+                    **audit_fields, **deadline_field}
         if unresolved:
+            reason = (unresolved[0].get("error") if len(unresolved) == 1 and
+                      unresolved[0].get("error") == "Failed bootstrap may have started a controller"
+                      else "Bootstrap operations require reconciliation")
             return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
-                    "reason": "Bootstrap operations require reconciliation", "unresolved_operations": unresolved,
+                    "reason": reason, "unresolved_operations": unresolved,
+                    **({"phase_id": unresolved[0]["operation"]} if len(unresolved) == 1 and "operation" in unresolved[0] else {}),
                     "reconciliation_required": True,
-                    "deadline_audit_error": audit_error, **deadline_field}
+                    **({"controller_observations": controller_observations} if controller_observations else {}),
+                    **audit_fields, **deadline_field}
         if recovered_controller is not None:
             return {**recovered_controller, "bootstrap_dir": str(directory),
-                    "deadline_audit_error": audit_error, **deadline_field}
+                    **audit_fields, **deadline_field}
         return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
                 "reason": "Bootstrap binding or controller state requires reconciliation",
-                "deadline_audit_error": audit_error, "reconciliation_required": True, **deadline_field}
+                **audit_fields, "reconciliation_required": True, **deadline_field}
 
     try:
         deadline_time = journal.parse_deadline(deadline)
@@ -344,6 +381,16 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                 raise ValueError("Unverified legacy bootstrap deadline binding")
     except (ValueError, TypeError, AttributeError, OverflowError):
         return reconcile_invalid_binding()
+
+    def running_or_reconcile(identifier, number, **extra):
+        try:
+            if later_attempt_exists(directory, number, policies):
+                return reconcile_invalid_binding(binding_invalid=False)
+        except (OSError, ValueError, TypeError) as error:
+            return reconcile_invalid_binding({"operation": identifier, "error": str(error)}, binding_invalid=False)
+        return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                "phase_id": identifier, **extra, **deadline_field}
+
     earlier_exited = None
     for number in range(1, 5):
         identifier = "bootstrap-" + str(number)
@@ -356,7 +403,9 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                 preintent_retry.validate(directory, identifier, None, project, payload, locks, deadline,
                                           policies=policies, state=state, journal=journal)
             except BlockingIOError:
-                return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory), **deadline_field}
+                if earlier_exited is not None:
+                    return reconcile_invalid_binding(binding_invalid=False)
+                return running_or_reconcile(identifier, number)
             except (ValueError, OSError, TypeError) as error:
                 return reconcile_invalid_binding({"operation": identifier, "error": str(error)})
             continue
@@ -365,17 +414,15 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
         except (OSError, ValueError, TypeError):
             return reconcile_invalid_binding()
         if earlier_exited is not None and observed.get("status") != "absent":
-            return reconcile_invalid_binding()
+            return reconcile_invalid_binding(binding_invalid=False)
         if observed["status"] == "absent":
             try:
                 if operation_remnants(directory, identifier, policies) or later_attempt_exists(directory, number, policies):
-                    return reconcile_invalid_binding()
+                    return reconcile_invalid_binding(binding_invalid=False)
             except (OSError, ValueError, TypeError):
                 return reconcile_invalid_binding()
             if earlier_exited is not None:
-                return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
-                        "reason": "An earlier exited bootstrap requires reconciliation before another attempt",
-                        "observation": earlier_exited, **deadline_field}
+                return reconcile_invalid_binding(binding_invalid=False)
             if state.guarded_exists(diagnostic, policies):
                 with journal.open_regular(diagnostic) as handle:
                     error = handle.read().decode("utf-8", errors="replace")
@@ -396,8 +443,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                         try:
                             current = journal.inspect(directory, identifier)
                             if current.get("status") == "running":
-                                return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory),
-                                        "phase_id": identifier, "diagnostic_path": str(diagnostic), **deadline_field}
+                                return running_or_reconcile(identifier, number, diagnostic_path=str(diagnostic))
                             if not state.guarded_exists(lock, policies) or current.get("status") != "absent":
                                 missing_launch = False
                         except (OSError, ValueError, TypeError):
@@ -416,7 +462,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                         "reason": "Autonomous bootstrap deadline reached", **deadline_field}
             return {"status": "interrupted", "stage": "bootstrap", "bootstrap_dir": str(directory), **deadline_field}
         if observed["status"] == "running":
-            return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory), **deadline_field}
+            return running_or_reconcile(identifier, number)
         intent = observed.get("intent")
         argv = intent.get("argv") if isinstance(intent, dict) else None
         if (not isinstance(argv, list) or len(argv) != 5 or not isinstance(argv[0], str)
@@ -428,9 +474,12 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
             return reconcile_invalid_binding()
         if observed["status"] == "uncertain":
             if observed.get("process", {}).get("status") == "exited":
-                if later_attempt_exists(directory, number, policies):
-                    earlier_exited = observed
-                    continue
+                try:
+                    if later_attempt_exists(directory, number, policies):
+                        earlier_exited = observed
+                        continue
+                except (OSError, ValueError, TypeError) as error:
+                    return reconcile_invalid_binding({"operation": identifier, "error": str(error)}, binding_invalid=False)
                 result = recovered_result(directory, identifier, observed)
                 if result is None:
                     return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
@@ -444,16 +493,16 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                 return {**result, "bootstrap_dir": str(directory)}
             try:
                 if later_attempt_exists(directory, number, policies):
-                    return reconcile_invalid_binding()
+                    return reconcile_invalid_binding(binding_invalid=False)
             except (OSError, ValueError, TypeError):
                 return reconcile_invalid_binding()
             return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
                     "observation": observed, **deadline_field}
         if observed["result"].get("exit_code") != 0:
-            continue
+            return reconcile_invalid_binding(binding_invalid=False)
         try:
             if later_attempt_exists(directory, number, policies):
-                return reconcile_invalid_binding()
+                return reconcile_invalid_binding(binding_invalid=False)
         except (OSError, ValueError, TypeError):
             return reconcile_invalid_binding()
         with journal.open_regular(directory / (identifier + "-stdout")) as handle:
@@ -466,6 +515,8 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
         if result.get("contract_path") is not None:
             result = controller_result(project, config["workflow"], result, policies)
         return {**result, "bootstrap_dir": str(directory), **(deadline_field if not result.get("contract_path") else {})}
+    if earlier_exited is not None:
+        return reconcile_invalid_binding(binding_invalid=False)
     return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Bootstrap technical retry limit reached", **deadline_field}
 
 
@@ -646,7 +697,7 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
                 preintent_retry.validate(directory, identifier, None, project, payload, locks, deadline,
                                           policies=policies, state=state, journal=journal)
             except BlockingIOError:
-                return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+                return status(project, directory, config["repositories"], config["read_policy"])
             except (OSError, ValueError, TypeError):
                 return status(project, directory, config["repositories"], config["read_policy"])
             continue
@@ -676,12 +727,14 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
             except (ValueError, KeyError, TypeError):
                 return status(project, directory, config["repositories"], config["read_policy"])
         if observed["status"] == "absent":
-            if operation_remnants(directory, identifier, policies) or later_attempt_exists(directory, attempt, policies):
+            try:
+                later = operation_remnants(directory, identifier, policies) or later_attempt_exists(directory, attempt, policies)
+            except (OSError, ValueError, TypeError):
+                return status(project, directory, config["repositories"], config["read_policy"])
+            if later:
                 return status(project, directory, config["repositories"], config["read_policy"])
             if earlier_exited is not None:
-                return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
-                        "reason": "An earlier exited bootstrap requires reconciliation before another attempt",
-                        "observation": earlier_exited}
+                return status(project, directory, config["repositories"], config["read_policy"])
             if deadline is not None and datetime.now(timezone.utc) >= end_time:
                 if state.guarded_exists(launch, policies) or state.guarded_exists(diagnostic, policies):
                     return status(project, directory, config["repositories"], config["read_policy"])
@@ -698,25 +751,34 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
                         return status(project, directory, config["repositories"], config["read_policy"])
                     if retired:
                         continue
-                    return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+                    return status(project, directory, config["repositories"], config["read_policy"])
             if state.guarded_exists(launch, policies):
                 return status(project, directory, config["repositories"], config["read_policy"])
             try:
                 worker = journal.start_worker(directory, identifier, argv, str(project), payload, locks=locks, deadline=deadline)
             except ValueError:
                 if state.guarded_exists(marker, policies):
-                    return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
+                    return status(project, directory, config["repositories"], config["read_policy"])
                 raise
             if worker is not None:
                 threading.Thread(target=worker.wait, daemon=True).start()
             observed = journal.inspect(directory, identifier)
         if observed["status"] in {"absent", "running"}:
+            try:
+                later = later_attempt_exists(directory, attempt, policies)
+            except (OSError, ValueError, TypeError):
+                return status(project, directory, config["repositories"], config["read_policy"])
+            if later:
+                return status(project, directory, config["repositories"], config["read_policy"])
             return {"status": "running", "stage": "bootstrap", "bootstrap_dir": str(directory)}
         if observed["status"] == "uncertain":
             if observed.get("process", {}).get("status") == "exited":
-                if later_attempt_exists(directory, attempt, policies):
-                    earlier_exited = observed
-                    continue
+                try:
+                    if later_attempt_exists(directory, attempt, policies):
+                        earlier_exited = observed
+                        continue
+                except (OSError, ValueError, TypeError):
+                    return status(project, directory, config["repositories"], config["read_policy"])
                 result = recovered_result(directory, identifier, observed)
                 if result is None:
                     return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
@@ -732,7 +794,7 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
                 return status(project, directory, config["repositories"], config["read_policy"])
             return {"status": "uncertain", "bootstrap_dir": str(directory), "observation": observed}
         if observed["result"].get("exit_code") != 0:
-            continue
+            return status(project, directory, config["repositories"], config["read_policy"])
         if later_attempt_exists(directory, attempt, policies):
             return status(project, directory, config["repositories"], config["read_policy"])
         with journal.open_regular(directory / (identifier + "-stdout")) as handle:
@@ -746,6 +808,8 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
             result = controller_result(project, workflow, result, policies)
         return {**result, "bootstrap_dir": str(directory),
                 **({"bootstrap_deadline_at": deadline} if deadline is not None and not result.get("contract_path") else {})}
+    if earlier_exited is not None:
+        return status(project, directory, config["repositories"], config["read_policy"])
     return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Bootstrap technical retry limit reached"}
 
 
