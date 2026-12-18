@@ -247,6 +247,9 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             return enforce_deadline(result)
         budget = workflow.review_budget_status(str(contract), repo)
         if budget.get("status") != "valid":
+            diagnostic["budget_error"] = "Repository repair budget audit is unavailable"
+            if diagnostic["next_action"] not in {"observe", "none"}:
+                diagnostic["next_action"] = "inspect-evidence"
             return enforce_deadline(result)
         used, limit, remaining = (budget.get("used_passes"), budget.get("limit"),
                                   budget.get("remaining_passes"))
@@ -265,10 +268,14 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
         slice_id = diagnostic.get("slice_id")
         if slice_id:
             slice_budget = workflow.review_budget_status(str(contract), repo, slice_id=slice_id)
+            if slice_budget.get("status") != "valid":
+                diagnostic["budget_error"] = "Slice repair budget audit is unavailable"
+                if diagnostic["next_action"] not in {"observe", "none"}:
+                    diagnostic["next_action"] = "inspect-evidence"
+                return enforce_deadline(result)
             used, limit, remaining = (slice_budget.get("used_passes"), slice_budget.get("limit"),
                                       slice_budget.get("remaining_passes"))
-            if (slice_budget.get("status") == "valid"
-                    and all(type(item) is int and item >= 0 for item in (used, limit, remaining))):
+            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
                 diagnostic["budgets"]["slice_review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
                                                                "historical_used": slice_budget.get("historical_used_passes", 0)}
     except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError) as error:

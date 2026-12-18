@@ -197,6 +197,28 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual(4, result["budgets"]["slice_review_fix"]["remaining"])
         workflow.review_budget_status.assert_any_call("/run/contract.json", "api", slice_id="part")
 
+    def test_unavailable_budget_does_not_offer_new_work(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 1}}
+        ledger, spec = Mock(), Mock()
+        ledger.history.return_value = []
+        valid = {"status": "valid", "used_passes": 1, "limit": 2, "remaining_passes": 1}
+        for unavailable_slice in (False, True):
+            for status, action in (("blocked", "inspect-evidence"), ("stopped", "inspect-evidence"),
+                                   ("running", "observe"), ("completed", "none")):
+                workflow.review_budget_status.side_effect = ([valid, {"status": "unavailable"}] if unavailable_slice
+                                                              else [{"status": "unavailable"}])
+                result = {"status": status, "repo": "api", "slice_id": "part", "blocker": "probe"}
+                with self.subTest(unavailable_slice=unavailable_slice, status=status), \
+                     patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                     patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                    diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+                    self.assertEqual(action, diagnostic["next_action"])
+                    self.assertIn("budget audit is unavailable", diagnostic["budget_error"])
+                    self.assertEqual(1, diagnostic["budgets"]["recovery_retries"]["remaining"])
+                    if unavailable_slice:
+                        self.assertEqual(1, diagnostic["budgets"]["review_fix"]["remaining"])
+
     def test_current_operation_inspection_keeps_prior_observation(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()
         journal.inspect.return_value = {"status": "running"}
@@ -228,7 +250,8 @@ class StatusDiagnosisTests(unittest.TestCase):
     def test_pending_recovery_for_other_blocker_prevents_new_recovery_hint(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()
         workflow.contract.return_value = {"autonomy": {"recovery_retries": 3}}
-        workflow.review_budget_status.return_value = {"status": "unavailable"}
+        workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0, "limit": 2,
+                                                       "remaining_passes": 2}
         ledger, spec = Mock(), Mock()
         task = {"state_sha256": "sha", "phase_id": "phase", "check_id": "check"}
         ledger.history.return_value = [({"blocker": "earlier", "reason": "fixed"}, Path("/run/pending.json"),

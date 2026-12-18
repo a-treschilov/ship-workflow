@@ -13,8 +13,8 @@
 - Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
-- Require evidence inspection before resuming when status cannot audit recovery budgets, while preserving active
-  observation and completed-run guidance.
+- Require evidence inspection before resuming or recovering when status cannot audit recovery, repository or
+  slice repair budgets, while preserving active observation and completed-run guidance.
 - Require evidence inspection instead of suggesting new work after an expired or invalid recorded deadline.
 - Reconcile bootstrap attempt history before reporting completion or restarting, and expose unresolved recovery
   requests and unconfirmed workers in status guidance.
