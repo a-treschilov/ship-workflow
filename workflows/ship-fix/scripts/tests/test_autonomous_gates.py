@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 import unittest
@@ -939,6 +940,61 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             ledger.recover(self.contract, failed["blocker"], "Dependency corrected")
         self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
 
+    def race_recovery_requests(self, ledger, requests):
+        """Hold the winner until the other caller has actually contended for its lock."""
+        barrier = threading.Barrier(2)
+        contender = threading.Event()
+        owner_acquired = threading.Event()
+        counter_lock = threading.Lock()
+        attempts = 0
+        owner_thread = None
+        original_flock, original_observe, original_history = fcntl.flock, ledger.probe.observe, ledger.history
+        lock_path = self.run / "operations/same-run-recovery.lock"
+        def lock_with_contention(fd, flags):
+            nonlocal attempts, owner_thread
+            if flags == fcntl.LOCK_EX:
+                try:
+                    same = os.path.samestat(os.fstat(fd), os.stat(lock_path))
+                except FileNotFoundError:
+                    same = False
+                if same:
+                    with counter_lock:
+                        attempts += 1
+                        position = attempts
+                    if position == 1:
+                        result = original_flock(fd, flags)
+                        owner_thread = threading.get_ident()
+                        owner_acquired.set()
+                        return result
+                    if position == 2:
+                        self.assertTrue(owner_acquired.wait(60), "First recovery did not acquire the run lock")
+                        try:
+                            original_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            contender.set()
+                        else:
+                            original_flock(fd, fcntl.LOCK_UN)
+                            raise AssertionError("Second recovery did not encounter the held run lock")
+                    result = original_flock(fd, flags)
+                    owner_thread = threading.get_ident()
+                    return result
+            return original_flock(fd, flags)
+        def history_under_lock(*args, **kwargs):
+            self.assertEqual(owner_thread, threading.get_ident(), "Recovery history was read without the run lock")
+            return original_history(*args, **kwargs)
+        def observe_after_contender(*args, **kwargs):
+            if len(args) > 5 and args[5] == "after":
+                self.assertTrue(contender.wait(60), "Second recovery did not contend for the run lock")
+            return original_observe(*args, **kwargs)
+        def recover(pair):
+            barrier.wait(timeout=60)
+            return ledger.recover(self.contract, pair[0], pair[1])
+        with patch.object(ledger.fcntl, "flock", side_effect=lock_with_contention), \
+             patch.object(ledger.probe, "observe", side_effect=observe_after_contender), \
+             patch.object(ledger, "history", side_effect=history_under_lock), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(recover, requests))
+
     def test_concurrent_recovery_requests_share_run_wide_reservation(self):
         marker, counter = (self.project / name for name in ("dependency-restored", "recovery-attempts"))
         code = ("import pathlib,time,sys; p=pathlib.Path(" + repr(str(marker)) + "); "
@@ -958,6 +1014,9 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         ledger = gates.load("recovery_ledger")
         def recover(reason):
             return ledger.recover(self.contract, failed["blocker"], reason)
+        joined = self.race_recovery_requests(ledger, [(failed["blocker"], "Restored service")] * 2)
+        self.assertEqual({1}, {result["recovery"] for result in joined})
+        self.assertEqual(1, len({result["recovery_path"] for result in joined}))
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(recover, ["Restored service"] * 8))
         self.assertTrue(all(result["recovery"] == 1 for result in results), results)
@@ -975,6 +1034,61 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         before_path.write_text(before_path.read_text() + " ")
         with self.assertRaisesRegex(ValueError, "does not bind its blocker"):
             recover("Restored service")
+
+    def test_concurrent_distinct_blockers_share_run_wide_reservation(self):
+        marker = self.project / "dependency-restored"
+        code = "import pathlib,sys; sys.exit(0 if pathlib.Path(%r).exists() else 7)" % str(marker)
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        first = self.c["required_gates"]["api"][0]
+        first["recovery_probe"] = {"argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        second = copy.deepcopy(first)
+        second.update(id="gate.second", argv=[sys.executable, "-I", "-B", "-c", "raise SystemExit(1)"])
+        second.pop("command", None)
+        self.c["required_gates"]["api"].append(second)
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"], failed)
+        state = workflow.history(self.run / "api")[-1][1]
+        probe = gates.load("recovery_probe")
+        other_check = "gate.tests" if failed["check_id"] == "gate.second" else "gate.second"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            other = probe.observe(self.contract, "api", state, failed["phase_id"], other_check, "before")
+            if other["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("unavailable", other["status"], other)
+        self.assertNotEqual(failed["blocker"], other["operation"])
+        marker.touch()
+        ledger = gates.load("recovery_ledger")
+        requests = [(failed["blocker"], "Restored first dependency"),
+                    (other["operation"], "Restored second dependency")]
+        results = self.race_recovery_requests(ledger, requests)
+        winners = [(request, result) for request, result in zip(requests, results)
+                   if result.get("status") in {"running", "uncertain"}]
+        blocked = [result for result in results if result.get("status") == "blocked"]
+        self.assertEqual(1, len(winners), results)
+        self.assertEqual(1, len(blocked), results)
+        winner, pending = winners[0]
+        denied = blocked[0]
+        self.assertIn(pending["status"], {"running", "uncertain"}, pending)
+        self.assertEqual("Another recovery observation is unresolved", denied["reason"])
+        self.assertEqual(pending["recovery_path"], denied["recovery_path"])
+        self.assertEqual([pending["recovery_path"]], [str(path) for path in
+            (self.run / "operations").glob("same-run-recovery-*-request.json")])
+        self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-result.json")),
+                         "A worker observation alone must not publish the recovery decision")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            pending = ledger.recover(self.contract, winner[0], winner[1])
+            if pending["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual("recorded", pending["status"], pending)
+        self.assertEqual((1, 2), (pending["recovery_retries_used"], pending["recovery_retries_limit"]))
 
     def test_failed_corrections_consume_recovery_budget_without_repeating_probes(self):
         counter = self.project / "unavailable-count"

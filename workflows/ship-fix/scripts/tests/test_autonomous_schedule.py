@@ -391,8 +391,13 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         if getattr(self, "gate_dependency_recovery", False):
             gate_marker, gate_counter = self.project / "gate-dependency-restored", self.project / "gate-execution-count"
             gate_release = self.project / "gate-release"
+            recovery_counter = self.project / "recovery-probe-count"
             self.addCleanup(gate_release.touch)
-            probe = "import pathlib,sys; sys.exit(0 if pathlib.Path(%r).exists() else 7)" % str(gate_marker)
+            probe = ("import os,pathlib,sys\n"
+                     "if not pathlib.Path(%r).exists(): sys.exit(7)\n"
+                     "fd=os.open(%r,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\n"
+                     "os.write(fd,b'x'); os.close(fd)\n"
+                     "sys.exit(0)") % (str(gate_marker), str(recovery_counter))
             gate_code = ("import os,pathlib,sys,time\nfd=os.open(%r,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\n"
                          "os.write(fd,b'x'); os.close(fd)\n"
                          "while not pathlib.Path(%r).exists(): time.sleep(.05)\n"
@@ -655,6 +660,54 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             gate_marker.touch()
             recovery_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover",
                              "--contract", contract, "--blocker", outcome["blocker"], "--reason", "Restored gate dependency"]
+            contention = self.project / "recovery-lock-contended"
+            reserved = self.project / "recovery-request-published"
+            lock_path = run / "operations/same-run-recovery.lock"
+            operations_path = run / "operations"
+            wrapper = ("import fcntl,os,pathlib,runpy,sys,time\n"
+                       "lock,operations,contended,reserved,script=sys.argv[1:6]\n"
+                       "real_flock,real_link=fcntl.flock,os.link\n"
+                       "def flock(fd,flags):\n"
+                       " if flags == fcntl.LOCK_EX:\n"
+                       "  try: same=os.path.samestat(os.fstat(fd),os.stat(lock))\n"
+                       "  except FileNotFoundError: same=False\n"
+                       "  if same:\n"
+                       "   try: return real_flock(fd,flags|fcntl.LOCK_NB)\n"
+                       "   except BlockingIOError:\n"
+                       "    pathlib.Path(contended).touch()\n"
+                       "    return real_flock(fd,flags)\n"
+                       " return real_flock(fd,flags)\n"
+                       "def link(src,dst,*args,**kwargs):\n"
+                       " result=real_link(src,dst,*args,**kwargs)\n"
+                       " if dst == 'same-run-recovery-1-request.json' and os.path.samestat(os.fstat(kwargs['dst_dir_fd']),os.stat(operations)):\n"
+                       "  pathlib.Path(reserved).touch()\n"
+                       "  end=time.monotonic()+45\n"
+                       "  while not pathlib.Path(contended).exists():\n"
+                       "   if time.monotonic() >= end: raise TimeoutError('No recovery contender')\n"
+                       "   time.sleep(.01)\n"
+                       " return result\n"
+                       "fcntl.flock,os.link=flock,link\n"
+                       "sys.argv=[script,*sys.argv[6:]]\n"
+                       "runpy.run_path(script,run_name='__main__')\n")
+            start_recovery = threading.Barrier(3)
+            def recover_once(_):
+                start_recovery.wait(timeout=30)
+                return subprocess.run([sys.executable, "-I", "-B", "-c", wrapper, str(lock_path),
+                                       str(operations_path), str(contention), str(reserved), *recovery_args[3:]],
+                                      cwd=self.project, capture_output=True, text=True, timeout=90)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                concurrent_recovery = list(pool.map(recover_once, range(3)))
+            self.assertTrue(all(result.returncode == 0 for result in concurrent_recovery),
+                            [result.stderr for result in concurrent_recovery])
+            self.assertTrue(reserved.exists(), "Recovery request was not published")
+            self.assertTrue(contention.exists(), "A second recovery process did not encounter the held lock")
+            observations = [json.loads(result.stdout) for result in concurrent_recovery]
+            self.assertEqual({1}, {item["recovery"] for item in observations})
+            self.assertEqual(1, len({item["recovery_path"] for item in observations}))
+            self.assertTrue(all(item["status"] in {"running", "uncertain", "recorded"} for item in observations), observations)
+            self.assertEqual({1}, {item["recovery_retries_used"] for item in observations})
+            requests = list((run / "operations").glob("same-run-recovery-*-request.json"))
+            self.assertEqual([observations[0]["recovery_path"]], [str(path) for path in requests])
             limit = time.monotonic() + 120
             while time.monotonic() < limit:
                 recovered = subprocess.run(recovery_args, cwd=self.project, capture_output=True, text=True, timeout=30)
@@ -664,6 +717,10 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertEqual("recorded", recovery["status"], recovery)
+            self.assertEqual("x", recovery_counter.read_text())
+            after_tasks = list((run / "operations").glob("recovery-probe-*-recovery-probe-task.json"))
+            after_tasks = [path for path in after_tasks if json.loads(path.read_text()).get("boundary") == "after"]
+            self.assertEqual(1, len(after_tasks))
             self.assertEqual(original_history, workflow.history(run / "api"))
             self.assertEqual(original_config, (run / "operations/supervisor-config.json").read_bytes())
             resume_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
@@ -730,6 +787,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_states.items()))
             self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_baselines.items()))
             self.assertEqual(original_scheduler, (run / "operations/scheduler-start.json").read_bytes())
+            self.assertEqual("x", recovery_counter.read_text())
             gates_state = next(event for _, _, event in workflow.history(run / "api") if event.get("status") == "gates-passed")
             self.assertEqual([recovery["recovery_path"]], list(gates_state["gate_retry"]["recovery_requests"].values()))
         if getattr(self, "legacy_shell_gate", False):
