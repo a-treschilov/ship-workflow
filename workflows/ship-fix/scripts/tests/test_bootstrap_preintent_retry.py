@@ -582,8 +582,14 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         end_path.write_text(json.dumps(end))
         with patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
             incomplete = bootstrap.advance(*args)
-        self.assertEqual("blocked", incomplete["status"])
-        self.assertEqual("Exited bootstrap has no complete response", incomplete["reason"])
+            inspected = bootstrap.status(self.project, directory, args[6], args[7])
+        self.assertEqual("uncertain", incomplete["status"])
+        self.assertTrue(incomplete["reconciliation_required"])
+        self.assertEqual("Exited bootstrap has no complete response; controller may have started", incomplete["reason"])
+        diagnostic = supervisor.load("status_diagnosis").attach(incomplete)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual("uncertain", inspected["status"])
+        self.assertTrue(inspected["reconciliation_required"])
         (directory / "bootstrap-1-stdout").write_text("tampered")
         with self.assertRaisesRegex(ValueError, "output changed"):
             bootstrap.status(self.project, directory, args[6], args[7])

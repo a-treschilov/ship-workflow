@@ -467,7 +467,8 @@ executable caused the launch failure and does not authorize a retry.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
 stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
 reconciled against that controller. A response without a controller remains diagnostic when the process exit code
-is unavailable. An incomplete response remains blocked for diagnosis and cannot authorize another bootstrap operation.
+is unavailable. An incomplete response is uncertain because the bootstrap may already have started a controller;
+inspect the evidence to reconcile it. This uncertainty cannot authorize another bootstrap operation.
 An existing controller may resume while its saved host executable is unavailable so that it can reconcile an
 already-dispatched operation. A new agent dispatch checks that executable before publishing its phase; if it is
 unavailable, the controller reports a blocker without consuming an exception retry.

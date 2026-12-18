@@ -18,6 +18,7 @@
 - Require evidence inspection instead of suggesting new work after an expired or invalid recorded deadline.
 - Reconcile bootstrap attempt history before reporting completion or restarting, and expose unresolved recovery
   requests and unconfirmed workers in status guidance.
+- Report an incomplete response from an exited bootstrap as uncertain, since its controller may already have started.
 - Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
 - Report the same diagnostic for an exhausted repository reviewer's retired pre-intent launch.
 - Permit a separately observed reviewer host correction to resume the same independent review within the shared

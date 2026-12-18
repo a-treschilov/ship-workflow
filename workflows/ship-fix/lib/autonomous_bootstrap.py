@@ -433,8 +433,9 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                     continue
                 result = recovered_result(directory, identifier, observed)
                 if result is None:
-                    return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
-                            "reason": "Exited bootstrap has no complete response", "observation": observed, **deadline_field}
+                    return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Exited bootstrap has no complete response; controller may have started",
+                            "reconciliation_required": True, "observation": observed, **deadline_field}
                 if result.get("contract_path") is None:
                     return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
                             "reason": "Bootstrap exit status is unavailable", "observation": observed,
@@ -718,8 +719,9 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
                     continue
                 result = recovered_result(directory, identifier, observed)
                 if result is None:
-                    return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
-                            "reason": "Exited bootstrap has no complete response", "observation": observed}
+                    return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "reason": "Exited bootstrap has no complete response; controller may have started",
+                            "reconciliation_required": True, "observation": observed}
                 if result.get("contract_path") is None:
                     return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
                             "reason": "Bootstrap exit status is unavailable", "observation": observed,
