@@ -183,6 +183,10 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
             if status.get("status") in {"blocked", "stopped", "interrupted"}:
                 break
             time.sleep(.05)
+        else:
+            # The terminal result can be published during the final sleep or
+            # while this test process is descheduled after its last poll.
+            status = controller.status(self.contract)
         expected = {"deadline": "blocked", "deadline-kill": "blocked", "stop": "stopped",
                     "crash": "blocked", "crash-kill": "blocked", "guard-failure": "blocked",
                     "guard-crash": "blocked", "guard-cap": "blocked", "guard-cap-resume": "blocked", "guard-cap-race": "blocked",
