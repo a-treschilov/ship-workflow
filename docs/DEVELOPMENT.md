@@ -560,9 +560,10 @@ its current validation must therefore not be used as authorization to run an aut
 Repository history audit currently refuses a failed-check reservation when its effective read policy has
 exclusions, before importing the authorization helper. This conservative refusal is not policy propagation
 through the remaining helper chain and must be replaced only after that chain is guarded and tested end to end.
-The attribution proof also refuses to audit recovered retry history under an effective read policy until all
-transitive recovery adapters use policy-bound module loading. Other callers must not treat this partial proof
-layer as sufficient authorization for a failed-check writer.
+The attribution proof refuses inherited exclusions before contract validation. Declared-only exclusions still
+require a policy-safe preliminary contract read, and nested lock derivation, agent task validation and transitive
+recovery adapters need policy-bound filesystem access. Other callers must not treat this partial proof layer as
+sufficient authorization for a failed-check writer.
 Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
 
 #### Future descendant containment interface

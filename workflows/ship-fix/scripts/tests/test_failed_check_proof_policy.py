@@ -88,6 +88,14 @@ class FailedCheckProofPolicyTests(unittest.TestCase):
                 proof.recovery_ledger(value, workflow=workflow, journal=object())
             loader.assert_not_called()
 
+    def test_proof_refuses_inherited_exclusions_before_contract_validation(self):
+        attribution = SimpleNamespace(workflow=workflow, phase=object())
+        with patch.object(workflow, "contract") as validate:
+            with self.assertRaisesRegex(ValueError, "cannot yet audit read_excludes safely"):
+                proof.verify("/run/contract.json", "repo", "/evidence", "hash", attribution=attribution,
+                             inherited_policy=(("/repo", ("private",)),))
+            validate.assert_not_called()
+
     def test_guarded_module_does_not_follow_a_helper_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

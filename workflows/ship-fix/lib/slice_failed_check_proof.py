@@ -82,8 +82,15 @@ def verify(contract_path, repo, path, expected_sha, *, attribution, inherited_po
     """Reconstruct the checker response, failed operation and original slice owners."""
     workflow, phase = attribution.workflow, attribution.phase
     contract, path = Path(contract_path), Path(path)
-    workflow.state.guard_excluded_paths(contract, inherited_policy, pinned=bool(inherited_policy))
+    # Refuse before contract validation: some of its nested historical reads
+    # do not yet bind their file opens to an inherited exclusion policy.
+    if inherited_policy:
+        raise ValueError("Failed-check proof cannot yet audit read_excludes safely")
     value = workflow.contract(str(contract), inherited_policy=inherited_policy)
+    # Nested lock derivation and agent task validation still have filesystem
+    # reads that cannot be bound to this policy across concurrent replacement.
+    if workflow.read_policy(value):
+        raise ValueError("Failed-check proof cannot yet audit read_excludes safely")
     runtime = GuardedRuntime(attribution.runtime, workflow, contract, value)
     journal = GuardedJournal(attribution.journal, workflow, runtime, value)
     if not path.is_absolute() or workflow.guarded_sha(path, value) != expected_sha:
