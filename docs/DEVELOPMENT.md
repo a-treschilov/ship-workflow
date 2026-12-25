@@ -523,6 +523,12 @@ files, exclusions and symlink refusal.
 Autonomous contracts require local check-input bindings. Both check runners seal the input registry, snapshots
 and execution reference; current proof and completion reject changed inputs while historical audit checks the
 original sealed snapshots. Older contracts without this policy retain their original validation behavior.
+The experimental controller binding handoff identifies the check runner by its command path; that does not pin
+the runner or its imported helpers against replacement. Do not rely on this handoff as an integrity boundary or
+merge the experimental implementation until the runner and its transitive dependencies are bound to independently
+verified bytes and replacement races are covered by tests. A missing historical worker binding also cannot by itself
+distinguish an old operation from a stripped new binding; such an operation remains blocked pending trustworthy
+provenance and reconciliation.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,
