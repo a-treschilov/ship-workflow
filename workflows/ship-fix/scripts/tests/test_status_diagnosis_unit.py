@@ -155,6 +155,10 @@ class StatusDiagnosisTests(unittest.TestCase):
         diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertIn("record is absent", diagnostic["operation_binding_error"])
+        result["status"] = "uncertain"
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        result["status"] = "interrupted"
         result["last_result"]["observation"] = {"status": "finished"}
         journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
         runtime.state.controller_binding.current.return_value = None

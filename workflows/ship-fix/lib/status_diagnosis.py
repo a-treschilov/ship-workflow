@@ -411,7 +411,9 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                         require_activity_inspection(result, diagnostic, matched, str(error))
                     else:
                         diagnostic["operation_binding_error"] = str(error)
-                        if diagnostic["next_action"] not in {"observe", "none"}:
+                        if (diagnostic["next_action"] not in {"observe", "none"} or
+                                (diagnostic["next_action"] == "observe" and not diagnostic.get("active_operations")
+                                 and result.get("status") not in {"running", "stopping"})):
                             diagnostic["next_action"] = "inspect-evidence"
             if (observation.get("status") == "running"
                     or (observation.get("status") == "uncertain"
