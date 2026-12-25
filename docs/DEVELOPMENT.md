@@ -539,7 +539,9 @@ The experimental `auto-status` binding still imports the bootstrap, supervisor a
 dependencies before checking every module path against both inherited and contract-declared exclusions. An
 exclusion covering those files can therefore be violated, including on an observation error. Do not merge this
 experiment until all transitive imports are guarded before they occur and tests cover both policy sources and
-the failure path. Hash checks before and after diagnosis also do not exclude an uncooperative transient
+the failure path. Two `expectedFailure` bootstrap tests reproduce the declared and inherited supervisor-module
+cases; remove those markers only when the imports are actually guarded. Hash checks before and after diagnosis
+also do not exclude an uncooperative transient
 replacement; the stronger replacement-excluding boundary described below is still required.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,

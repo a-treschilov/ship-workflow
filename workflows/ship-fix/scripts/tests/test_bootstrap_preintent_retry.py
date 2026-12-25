@@ -16,6 +16,30 @@ from autonomous_schedule_fixtures import AutonomousScheduleFixture, bootstrap, s
 
 
 class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase):
+    @unittest.expectedFailure
+    def test_controller_observation_must_not_import_excluded_supervisor(self):
+        # Known WIP blocker: module loading must be guarded before any import.
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text(json.dumps({"repo_paths": {"helpers": str(Path(bootstrap.__file__).parent)},
+                                        "read_excludes": {"helpers": ["autonomous_supervisor.py"]}}))
+        recorded = {"contract_path": str(contract)}
+        with patch.object(bootstrap, "supervisor_module") as supervisor_loader:
+            result = bootstrap.controller_result(self.project, "fix", recorded, ())
+        self.assertEqual("uncertain", result["status"])
+        supervisor_loader.assert_not_called()
+
+    @unittest.expectedFailure
+    def test_controller_observation_must_not_import_inherited_excluded_supervisor(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        policy = ((str(Path(bootstrap.__file__).parent), ("autonomous_supervisor.py",)),)
+        with patch.object(bootstrap, "supervisor_module") as supervisor_loader:
+            result = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, policy)
+        self.assertEqual("uncertain", result["status"])
+        supervisor_loader.assert_not_called()
+
     def test_auto_status_never_rebinds_after_observation_or_diagnosis_failure(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
         contract.parent.mkdir(parents=True)
