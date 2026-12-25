@@ -543,7 +543,10 @@ dependency graph.
 However, it still imports bootstrap and its dependencies before reading the caller's policy. An exclusion covering
 one of those files can therefore be violated. Do not merge this experiment until all transitive imports are guarded
 before they occur and tests cover both policy sources and the failure path. Two expected-failure tests expose the
-early bootstrap import for caller and inherited exclusions. Hash checks before and after diagnosis
+early bootstrap import for caller and inherited exclusions. A future entry point needs a policy guard available
+before it opens any bundled module, with guarded resolution of aliases and symlink targets; if it cannot establish
+that the initial import and all transitive reads are allowed, it must stop without loading them. Merely checking
+the policy after importing the guard does not satisfy this requirement. Hash checks before and after diagnosis
 also do not exclude an uncooperative transient
 replacement; the stronger replacement-excluding boundary described below is still required.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
