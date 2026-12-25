@@ -199,6 +199,15 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("uncertain", observed["status"])
         self.assertIn("cannot enumerate", observed["reason"])
         supervisor_loader.assert_not_called()
+        result = {"status": "running", "bootstrap_dir": str(contract.parent)}
+        with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+             patch.object(bootstrap, "status", return_value=result), \
+             patch.object(bootstrap, "guard_helper_imports", side_effect=PermissionError("cannot enumerate")), \
+             patch.object(runner, "supervisor_module") as supervisor_loader:
+            observed = runner.main(args)
+        self.assertEqual(("running", "bootstrap", "observe"),
+                         (observed["status"], observed["diagnosis"]["stage"], observed["diagnosis"]["next_action"]))
+        supervisor_loader.assert_not_called()
 
     def test_import_failures_require_reconciliation(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"

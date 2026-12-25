@@ -271,7 +271,10 @@ def main(argv=None, *, prepared_callback=None):
                 dependency = detail.get("dependency_observation")
                 if isinstance(dependency, dict) and dependency.get("status") in {"running", "uncertain"}:
                     operation, operation_status = dependency.get("operation"), dependency["status"]
-                current["diagnosis"] = {"schema_version": 1, "stage": detail.get("stage"), "repo": detail.get("repo"),
+                stage = detail.get("stage")
+                if stage is None and result.get("bootstrap_dir") and not result.get("contract_path"):
+                    stage = "bootstrap"
+                current["diagnosis"] = {"schema_version": 1, "stage": stage, "repo": detail.get("repo"),
                                         "slice_id": detail.get("slice_id"), "lifecycle_status": detail.get("lifecycle_status"),
                                         "operation": operation, "operation_reason": detail.get("reason"),
                                         "operation_status": operation_status, "observation": observation,
