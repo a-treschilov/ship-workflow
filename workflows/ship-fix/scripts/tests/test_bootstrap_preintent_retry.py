@@ -117,7 +117,9 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                                   "technical_retries_limit": 2, "phase_status": "failed", "failure": "timeout",
                                   "deadline_at": "2030-01-01T00:00:00+00:00",
                                   "deadline_audit_error": "deadline unavailable",
-                                  "precheck": {"used_passes": 1, "limit": 3, "remaining_passes": 2,
+                                  "precheck": {"used_passes": 1, "limit": 3, "remaining_passes": 1,
+                                               "reserved_passes": 1, "historical_used_passes": 2,
+                                               "cumulative_used_passes": 3,
                                                "gate_fix_budget": {"cumulative_used_attempts": 2, "limit": 3,
                                                                    "remaining_attempts": 1}}}}
         result, calls = observe(nested, AssertionError("must not inspect budget"))
@@ -131,8 +133,16 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("2030-01-01T00:00:00+00:00", result["diagnosis"]["deadline_at"])
         self.assertEqual("Invalid recorded deadline", result["diagnosis"]["deadline_error"])
         self.assertEqual("deadline unavailable", result["diagnosis"]["deadline_audit_error"])
-        self.assertEqual({"used": 1, "limit": 3, "remaining": 2}, result["diagnosis"]["budgets"]["review_fix"])
+        self.assertEqual({"used": 1, "limit": 3, "remaining": 1, "reserved": 1,
+                          "historical_used": 2, "cumulative_used": 3}, result["diagnosis"]["budgets"]["review_fix"])
         self.assertEqual({"used": 2, "limit": 3, "remaining": 1}, result["diagnosis"]["budgets"]["gate_fix"])
+        previous = nested["last_result"]["precheck"]
+        nested["last_result"]["precheck"] = {"status": "blocked", "budget": previous}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual({"used": 1, "limit": 3, "remaining": 1, "reserved": 1,
+                          "historical_used": 2, "cumulative_used": 3}, result["diagnosis"]["budgets"]["review_fix"])
+        self.assertEqual({"used": 2, "limit": 3, "remaining": 1}, result["diagnosis"]["budgets"]["gate_fix"])
+        nested["last_result"]["precheck"] = previous
         nested["unresolved_operations"] = [{"observation": {"status": "uncertain", "process": {"status": "running"}}}]
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", "observe", 0), (result["status"], result["diagnosis"]["next_action"], calls))

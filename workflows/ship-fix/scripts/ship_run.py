@@ -255,10 +255,18 @@ def main(argv=None, *, prepared_callback=None):
                             budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
                     precheck = layer.get("precheck")
                     if isinstance(precheck, dict):
+                        if "used_passes" not in precheck and isinstance(precheck.get("budget"), dict):
+                            precheck = precheck["budget"]
                         used, limit, remaining = (precheck.get("used_passes"), precheck.get("limit"),
                                                   precheck.get("remaining_passes"))
                         if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
                             budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+                            for source, target in (("reserved_passes", "reserved"),
+                                                   ("historical_used_passes", "historical_used"),
+                                                   ("cumulative_used_passes", "cumulative_used")):
+                                value = precheck.get(source)
+                                if type(value) is int and value >= 0:
+                                    budgets["review_fix"][target] = value
                         gate = precheck.get("gate_fix_budget")
                         if isinstance(gate, dict):
                             used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),

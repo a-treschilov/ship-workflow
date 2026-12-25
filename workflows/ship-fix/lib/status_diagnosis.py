@@ -35,9 +35,16 @@ def recorded_budgets(detail):
             budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
     precheck = detail.get("precheck")
     if isinstance(precheck, dict):
+        if "used_passes" not in precheck and isinstance(precheck.get("budget"), dict):
+            precheck = precheck["budget"]
         used, limit, remaining = precheck.get("used_passes"), precheck.get("limit"), precheck.get("remaining_passes")
         if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
             budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+            for source, target in (("reserved_passes", "reserved"), ("historical_used_passes", "historical_used"),
+                                   ("cumulative_used_passes", "cumulative_used")):
+                value = precheck.get(source)
+                if type(value) is int and value >= 0:
+                    budgets["review_fix"][target] = value
         gate = precheck.get("gate_fix_budget")
         if isinstance(gate, dict):
             used, limit, remaining = gate.get("cumulative_used_attempts"), gate.get("limit"), gate.get("remaining_attempts")
@@ -490,6 +497,9 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             diagnostic["budgets"]["review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
                                                      "reserved": budget.get("reserved_passes", 0),
                                                      "historical_used": budget.get("historical_used_passes", 0)}
+            cumulative = budget.get("cumulative_used_passes")
+            if type(cumulative) is int and cumulative >= 0:
+                diagnostic["budgets"]["review_fix"]["cumulative_used"] = cumulative
         gate = budget.get("gate_fix_budget")
         if isinstance(gate, dict):
             used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),
@@ -511,6 +521,9 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
                 diagnostic["budgets"]["slice_review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
                                                                "historical_used": slice_budget.get("historical_used_passes", 0)}
+                cumulative = slice_budget.get("cumulative_used_passes")
+                if type(cumulative) is int and cumulative >= 0:
+                    diagnostic["budgets"]["slice_review_fix"]["cumulative_used"] = cumulative
     except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError) as error:
         diagnostic["budget_error"] = str(error)
         if diagnostic["next_action"] not in {"observe", "none"}:

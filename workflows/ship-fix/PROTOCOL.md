@@ -485,7 +485,9 @@ from the most complete single record (ties favor the deeper record); `recorded_c
 records, their counters and phase evidence, with layer zero identifying the outer result. `operation_source`
 distinguishes bootstrap and controller operations; a bootstrap ID is not inspected in the controller's operations
 directory. These counters are observations, not
-an independent budget audit. An active direct or dependency observation is also shown in `active_operations`
+an independent budget audit. A recorded or audited review budget includes its reservation, historical use and
+cumulative use when those counters are available; a valid remaining count already accounts for a reservation.
+An active direct or dependency observation is also shown in `active_operations`
 with its originating layer and scope. Active unresolved bootstrap attempts and their observed controllers retain
 the originating bootstrap operation. A stopped or interrupted controller still requires observation while an
 operation is unconfirmed. A stale operation observation may be replaced by a current finished result only after

@@ -493,6 +493,20 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual(record["last_result"]["evidence_paths"], result["diagnosis"]["evidence"]["evidence_paths"])
         self.assertEqual(record["last_result"], result["last_result"])
 
+    def test_recorded_budget_preserves_reservation_and_historical_usage(self):
+        record = {"status": "blocked", "stage": "pre-review", "repo": "api", "precheck": {
+            "used_passes": 1, "limit": 3, "remaining_passes": 1, "reserved_passes": 1,
+            "historical_used_passes": 2, "cumulative_used_passes": 3}}
+        budget = diagnosis.attach(record)["diagnosis"]["budgets"]["review_fix"]
+        self.assertEqual({"used": 1, "limit": 3, "remaining": 1, "reserved": 1,
+                          "historical_used": 2, "cumulative_used": 3}, budget)
+        record["precheck"] = {"status": "blocked", "budget": record["precheck"]}
+        self.assertEqual(budget, diagnosis.attach(record)["diagnosis"]["budgets"]["review_fix"])
+        record["precheck"] = record["precheck"]["budget"]
+        record["precheck"].update(reserved_passes=True, historical_used_passes=-1, cumulative_used_passes="3")
+        self.assertEqual({"used": 1, "limit": 3, "remaining": 1},
+                         diagnosis.attach(record)["diagnosis"]["budgets"]["review_fix"])
+
     def test_blocker_requires_inspection_and_bootstrap_interruption_repeats_auto(self):
         self.assertEqual("inspect-evidence", diagnosis.describe({"status": "blocked"})["next_action"])
         self.assertEqual("repeat-auto", diagnosis.describe({"status": "interrupted", "bootstrap_dir": "/run"})["next_action"])
@@ -500,18 +514,22 @@ class StatusDiagnosisTests(unittest.TestCase):
 
     def test_audited_repo_and_slice_budgets_are_reported_with_reservations(self):
         repo_budget = {"status": "valid", "used_passes": 2, "limit": 4, "remaining_passes": 1,
-                       "reserved_passes": 1, "historical_used_passes": 3, "state_path": "/run/api/state.json",
+                       "reserved_passes": 1, "historical_used_passes": 3, "cumulative_used_passes": 5,
+                       "state_path": "/run/api/state.json",
                        "source_matches_state": True, "gate_fix_budget": {"cumulative_used_attempts": 2,
                        "limit": 3, "remaining_attempts": 1}}
-        slice_budget = {"status": "valid", "used_passes": 1, "limit": 5, "remaining_passes": 4}
+        slice_budget = {"status": "valid", "used_passes": 1, "limit": 5, "remaining_passes": 4,
+                        "historical_used_passes": 2, "cumulative_used_passes": 3}
         workflow = Mock()
         workflow.review_budget_status.side_effect = [repo_budget, slice_budget]
         result = diagnosis.attach_budget({"status": "blocked", "repo": "api", "slice_id": "part"},
                                          "/run/contract.json", workflow)["diagnosis"]
-        self.assertEqual({"used": 2, "limit": 4, "remaining": 1, "reserved": 1, "historical_used": 3},
+        self.assertEqual({"used": 2, "limit": 4, "remaining": 1, "reserved": 1, "historical_used": 3,
+                          "cumulative_used": 5},
                          result["budgets"]["review_fix"])
         self.assertEqual({"used": 2, "limit": 3, "remaining": 1}, result["budgets"]["gate_fix"])
         self.assertEqual(4, result["budgets"]["slice_review_fix"]["remaining"])
+        self.assertEqual(3, result["budgets"]["slice_review_fix"]["cumulative_used"])
         workflow.review_budget_status.assert_any_call("/run/contract.json", "api", slice_id="part")
 
     def test_unavailable_budget_does_not_offer_new_work(self):
