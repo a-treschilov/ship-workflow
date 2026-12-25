@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -35,6 +36,20 @@ state, journal = planner.state, planner.journal
 def supervisor_module(loader):
     """Reuse code within this process; every status call still reads live state."""
     return loader("autonomous_supervisor")
+
+
+def guard_helper_imports(policies):
+    """Guard helper trees and every immediate module target before loading."""
+    for directory in (Path(__file__).parent, Path(__file__).parent.parent / "scripts"):
+        state.guard_excluded_paths(directory, policies, scope=True, pinned=bool(policies))
+        if policies:
+            with os.scandir(directory) as entries:
+                names = [entry.name for entry in entries if entry.name.endswith(".py")]
+            for name in names:
+                path = directory / name
+                state.guard_excluded_paths(path, policies, pinned=True)
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    raise ValueError("Symlinked helper modules require reconciliation")
 
 
 def _controller_result(project, workflow, recorded, policies):
@@ -66,9 +81,15 @@ def _controller_result_bound(project, workflow, recorded, policies, contract, re
              "supervisor-config.json", "supervisor-stderr", "scheduler-start.json")
     for path in (contract, operations, *(operations / name for name in names)):
         state.guard_excluded_paths(path, policies, pinned=bool(policies))
+    # Supervisor loading transitively imports helpers from both directories.
+    # Reject any excluded subtree before invoking its loader.
+    guard_helper_imports(policies)
     if journal.file_sha256(contract) != selected_sha:
         raise ValueError("Bootstrap target contract changed")
-    supervisor = supervisor_module(load)
+    try:
+        supervisor = supervisor_module(load)
+    except (ImportError, SyntaxError) as error:
+        raise ValueError("Cannot load controller observation helpers: " + str(error)) from error
     current = supervisor.status(contract, inherited_policy=policies) if policies else supervisor.status(contract)
     if current.get("status") == "completed":
         binding = {"inherited_policy": policies, "expected_sha256": selected_sha}

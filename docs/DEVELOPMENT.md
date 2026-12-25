@@ -535,12 +535,15 @@ merge the experimental implementation until the runner and its transitive depend
 verified bytes and replacement races are covered by tests. A missing historical worker binding also cannot by itself
 distinguish an old operation from a stripped new binding; such an operation remains blocked pending trustworthy
 provenance and reconciliation.
-The experimental `auto-status` binding still imports the bootstrap, supervisor and diagnosis modules and their
-dependencies before checking every module path against both inherited and contract-declared exclusions. An
-exclusion covering those files can therefore be violated, including on an observation error. Do not merge this
-experiment until all transitive imports are guarded before they occur and tests cover both policy sources and
-the failure path. Two `expectedFailure` bootstrap tests reproduce the declared and inherited supervisor-module
-cases; remove those markers only when the imports are actually guarded. Hash checks before and after diagnosis
+The experimental `auto-status` binding guards the helper directories against the inherited and selected contract
+policies, rejects immediate Python module symlinks and reports enumeration failures before loading the supervisor
+or diagnosis, and avoids that load after a controller observation error. The directory-wide guard conservatively
+blocks even an unrelated excluded helper; refine it only with a complete and independently verified import
+dependency graph.
+However, it still imports bootstrap and its dependencies before reading the caller's policy. An exclusion covering
+one of those files can therefore be violated. Do not merge this experiment until all transitive imports are guarded
+before they occur and tests cover both policy sources and the failure path. Two expected-failure tests expose the
+early bootstrap import for caller and inherited exclusions. Hash checks before and after diagnosis
 also do not exclude an uncooperative transient
 replacement; the stronger replacement-excluding boundary described below is still required.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an

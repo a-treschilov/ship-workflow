@@ -16,9 +16,7 @@ from autonomous_schedule_fixtures import AutonomousScheduleFixture, bootstrap, s
 
 
 class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase):
-    @unittest.expectedFailure
     def test_controller_observation_must_not_import_excluded_supervisor(self):
-        # Known WIP blocker: module loading must be guarded before any import.
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
         contract.parent.mkdir(parents=True)
         contract.write_text(json.dumps({"repo_paths": {"helpers": str(Path(bootstrap.__file__).parent)},
@@ -29,7 +27,6 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("uncertain", result["status"])
         supervisor_loader.assert_not_called()
 
-    @unittest.expectedFailure
     def test_controller_observation_must_not_import_inherited_excluded_supervisor(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
         contract.parent.mkdir(parents=True)
@@ -39,6 +36,59 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             result = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, policy)
         self.assertEqual("uncertain", result["status"])
         supervisor_loader.assert_not_called()
+
+    def test_helper_import_guard_rejects_symlink_to_excluded_target(self):
+        installation = self.project / "fixture-install"
+        library, scripts = installation / "lib", installation / "scripts"
+        library.mkdir(parents=True)
+        scripts.mkdir()
+        secret = self.project / "excluded.py"
+        secret.write_text("raise AssertionError('must not import')")
+        (library / "helper.py").symlink_to(secret)
+        policies = ((str(self.project), ("excluded.py",)),)
+        with patch.object(bootstrap, "__file__", str(library / "autonomous_bootstrap.py")):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                bootstrap.guard_helper_imports(policies)
+
+    def test_helper_import_guard_rejects_permitted_symlink_and_scan_failure(self):
+        installation = self.project / "fixture-install"
+        library, scripts = installation / "lib", installation / "scripts"
+        library.mkdir(parents=True)
+        scripts.mkdir()
+        external = self.project / "external"
+        external.mkdir()
+        (external / "module.py").write_text("pass")
+        (library / "helper.py").symlink_to(external / "module.py")
+        policies = ((str(external), ("excluded-dependency.py",)),)
+        with patch.object(bootstrap, "__file__", str(library / "autonomous_bootstrap.py")):
+            with self.assertRaisesRegex(ValueError, "Symlinked helper"):
+                bootstrap.guard_helper_imports(policies)
+            with patch.object(bootstrap.os, "scandir", side_effect=PermissionError("cannot enumerate")):
+                with self.assertRaisesRegex(PermissionError, "cannot enumerate"):
+                    bootstrap.guard_helper_imports(policies)
+
+    @unittest.expectedFailure
+    def test_auto_status_must_guard_bootstrap_import_against_caller_exclusion(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        repositories = [{"id": "helpers", "path": str(Path(bootstrap.__file__).parent)}]
+        policy = {"read_excludes": {"helpers": ["autonomous_bootstrap.py"]}, "inherited_read_policy": None}
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps(repositories),
+                "--read-policy", json.dumps(policy)]
+        with patch.object(runner, "bootstrap_module", side_effect=AssertionError("bootstrap was imported")):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.main(args)
+
+    @unittest.expectedFailure
+    def test_auto_status_must_guard_bootstrap_import_against_inherited_exclusion(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        inherited = {"repo_paths": {"helpers": str(Path(bootstrap.__file__).parent)},
+                     "read_excludes": {"helpers": ["autonomous_bootstrap.py"]}}
+        policy = {"read_excludes": {}, "inherited_read_policy": inherited}
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", "[]",
+                "--read-policy", json.dumps(policy)]
+        with patch.object(runner, "bootstrap_module", side_effect=AssertionError("bootstrap was imported")):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.main(args)
 
     def test_auto_status_never_rebinds_after_observation_or_diagnosis_failure(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
@@ -59,10 +109,19 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                 return runner.main(args), budget.call_count
 
         nested = {"status": "uncertain", "contract_path": str(contract), "controller_observation_error": "receipt mismatch",
-                  "bootstrap_observation": {"bootstrap_target_receipt": {"contract_sha256": expected}}}
+                  "bootstrap_observation": {"bootstrap_target_receipt": {"contract_sha256": expected}},
+                  "last_result": {"stage": "gates", "repo": "api", "phase_id": "gate-1",
+                                  "diagnostic_path": "/observed/diagnostic", "technical_retries_used": 1,
+                                  "technical_retries_limit": 2}}
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", True, 0), (result["status"], result["reconciliation_required"], calls))
         self.assertEqual("inspect-evidence", result["diagnosis"]["next_action"])
+        self.assertEqual(("gates", "api", "gate-1"), tuple(result["diagnosis"][key] for key in ("stage", "repo", "operation")))
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, result["diagnosis"]["budgets"]["technical_retries"])
+        self.assertEqual("/observed/diagnostic", result["diagnosis"]["evidence"]["diagnostic_path"])
+        nested["unresolved_operations"] = [{"observation": {"status": "uncertain", "process": {"status": "running"}}}]
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("uncertain", "observe", 0), (result["status"], result["diagnosis"]["next_action"], calls))
 
         completed = {"status": "completed", "contract_path": str(contract), "controller_contract_sha256": expected}
         contract.write_text('{"replacement":true}')
@@ -79,6 +138,70 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         contract.write_text("{}")
         result, _ = observe(completed, lambda result, *_: {**result, "diagnosis": {"budget_error": "unreadable"}})
         self.assertEqual(("uncertain", True), (result["status"], result["reconciliation_required"]))
+
+    def test_auto_status_guards_diagnosis_import_before_loading_it(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        restriction = {"repo_paths": {"helpers": str(Path(bootstrap.__file__).parent)},
+                       "read_excludes": {"helpers": ["status_diagnosis.py"]}}
+        for origin in ("declared", "inherited", "observation-error"):
+            with self.subTest(origin=origin):
+                contract.write_text(json.dumps(restriction if origin == "declared" else {}))
+                result = {"status": "completed", "contract_path": str(contract),
+                          "controller_contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()}
+                if origin == "observation-error":
+                    result["controller_observation_error"] = "unverified contract"
+                policy = {"read_excludes": {}, "inherited_read_policy": restriction if origin == "inherited" else None}
+                args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+                        "--read-policy", json.dumps(policy)]
+                with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+                     patch.object(bootstrap, "status", return_value=result), \
+                     patch.object(runner, "supervisor_module") as supervisor_loader:
+                    observed = runner.main(args)
+                self.assertEqual("uncertain", observed["status"])
+                self.assertEqual("inspect-evidence", observed["diagnosis"]["next_action"])
+                supervisor_loader.assert_not_called()
+
+        contract.write_text("{}")
+        result = {"status": "completed", "contract_path": str(contract),
+                  "controller_contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()}
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+                "--read-policy", json.dumps(policy)]
+        with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+             patch.object(bootstrap, "status", return_value=result), \
+             patch.object(bootstrap, "guard_helper_imports", side_effect=PermissionError("cannot enumerate")), \
+             patch.object(runner, "supervisor_module") as supervisor_loader:
+            observed = runner.main(args)
+        self.assertEqual("uncertain", observed["status"])
+        self.assertIn("cannot enumerate", observed["reason"])
+        supervisor_loader.assert_not_called()
+
+    def test_import_failures_require_reconciliation(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        recorded = {"contract_path": str(contract)}
+        result = {"status": "completed", "contract_path": str(contract),
+                  "controller_contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()}
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+                "--read-policy", json.dumps(policy)]
+        for error in (ImportError("missing"), SyntaxError("invalid")):
+            with self.subTest(error=type(error).__name__, phase="observation"), \
+                 patch.object(bootstrap, "supervisor_module", side_effect=error):
+                observed = bootstrap.controller_result(self.project, "fix", recorded, ())
+                self.assertEqual("uncertain", observed["status"])
+                self.assertTrue(observed["reconciliation_required"])
+            with self.subTest(error=type(error).__name__, phase="diagnosis"), \
+                 patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+                 patch.object(bootstrap, "status", return_value=result), \
+                 patch.object(runner, "supervisor_module", return_value=SimpleNamespace(load=lambda _: (_ for _ in ()).throw(error))):
+                observed = runner.main(args)
+                self.assertEqual("uncertain", observed["status"])
+                self.assertTrue(observed["reconciliation_required"])
 
     def test_legacy_contract_change_during_observation_requires_reconciliation(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"

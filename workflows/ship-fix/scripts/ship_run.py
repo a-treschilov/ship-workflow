@@ -210,16 +210,41 @@ def main(argv=None, *, prepared_callback=None):
         repositories, read_policy = json.loads(args.repositories), json.loads(args.read_policy)
         bootstrap = bootstrap_module()
         result = bootstrap.status(Path.cwd().resolve(), args.bootstrap_dir, repositories, read_policy)
-        supervisor = supervisor_module()
-        diagnosis = supervisor.load("status_diagnosis")
+        diagnosis = None
         contract = result.get("contract_path")
-        if contract is None:
-            return diagnosis.attach_budget(result, None, supervisor.workflow, supervisor.journal, supervisor.runtime)
         def unverified(error):
             current = {**result, "status": result.get("status") if result.get("status") in {"running", "stopping"} else "uncertain",
                        "reconciliation_required": True,
                        "reason": "Controller diagnosis requires reconciliation: " + str(error)}
-            diagnosed = diagnosis.attach(current)
+            if diagnosis is None:
+                detail = result
+                while isinstance(detail.get("last_result"), dict):
+                    detail = detail["last_result"]
+                budgets = {}
+                for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries",
+                             "recovery_retries", "controller_retries"):
+                    used, limit = detail.get(name + "_used"), detail.get(name + "_limit")
+                    if type(used) is int and type(limit) is int and 0 <= used <= limit:
+                        budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
+                unresolved = result.get("unresolved_operations", [])
+                if not isinstance(unresolved, list):
+                    unresolved = []
+                unconfirmed = any(isinstance(item, dict) and isinstance(item.get("observation"), dict)
+                                  and item["observation"].get("status") in {"running", "uncertain"}
+                                  and (not isinstance(item["observation"].get("process"), dict)
+                                       or item["observation"]["process"].get("status") != "exited")
+                                  for item in unresolved)
+                evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "diagnostic_path",
+                                 "bootstrap_observation", "controller_observation", "unresolved_operations")
+                current["diagnosis"] = {"schema_version": 1, "stage": detail.get("stage"), "repo": detail.get("repo"),
+                                        "slice_id": detail.get("slice_id"), "operation": detail.get("phase_id"),
+                                        "reason": current["reason"],
+                                        "evidence": {key: detail[key] if key in detail else result[key]
+                                                     for key in evidence_keys if key in detail or key in result}, "budgets": budgets,
+                                        "next_action": "observe" if current["status"] in {"running", "stopping"} or unconfirmed else "inspect-evidence"}
+                diagnosed = current
+            else:
+                diagnosed = diagnosis.attach(current)
             diagnosed["diagnosis"]["budget_error"] = current["reason"]
             if diagnosed["diagnosis"]["next_action"] not in {"observe", "none"}:
                 diagnosed["diagnosis"]["next_action"] = "inspect-evidence"
@@ -227,28 +252,39 @@ def main(argv=None, *, prepared_callback=None):
         try:
             if result.get("controller_observation_error"):
                 return unverified(result["controller_observation_error"])
-            selected = Path(contract)
-            if not selected.is_absolute() or ".." in selected.parts or selected.name != "contract.json":
-                raise ValueError("Invalid controller contract in bootstrap status")
-            expected_sha = result.get("controller_contract_sha256")
-            if (not isinstance(expected_sha, str) or len(expected_sha) != 64
-                    or any(char not in "0123456789abcdef" for char in expected_sha)):
-                raise ValueError("Controller observation has no bound contract hash")
             policy_input = {"repo_paths": {item["id"]: item["path"] for item in repositories},
                             "read_excludes": read_policy["read_excludes"]}
             if read_policy["inherited_read_policy"] is not None:
                 policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
             policies = bootstrap.state.read_policy_input(policy_input)
-            guarded = bootstrap.state.guard_excluded_paths(selected, policies, pinned=bool(policies))
-            if not policies:
-                guarded = guarded.resolve()
-            with bootstrap.state.capture_open(guarded) as handle:
-                selected_sha = hashlib.file_digest(handle, "sha256").hexdigest()
-            if selected_sha != expected_sha:
-                raise ValueError("Controller contract changed before diagnosis")
-            receipt = result.get("bootstrap_target_receipt")
-            if receipt is not None and (not isinstance(receipt, dict) or receipt.get("contract_sha256") != selected_sha):
-                raise ValueError("Bootstrap target contract changed before diagnosis")
+            if contract is not None:
+                selected = Path(contract)
+                if not selected.is_absolute() or ".." in selected.parts or selected.name != "contract.json":
+                    raise ValueError("Invalid controller contract in bootstrap status")
+                expected_sha = result.get("controller_contract_sha256")
+                if (not isinstance(expected_sha, str) or len(expected_sha) != 64
+                        or any(char not in "0123456789abcdef" for char in expected_sha)):
+                    raise ValueError("Controller observation has no bound contract hash")
+                guarded = bootstrap.state.guard_excluded_paths(selected, policies, pinned=bool(policies))
+                if not policies:
+                    guarded = guarded.resolve()
+                with bootstrap.state.capture_open(guarded) as handle:
+                    content = handle.read()
+                selected_sha = hashlib.sha256(content).hexdigest()
+                if selected_sha != expected_sha:
+                    raise ValueError("Controller contract changed before diagnosis")
+                receipt = result.get("bootstrap_target_receipt")
+                if receipt is not None and (not isinstance(receipt, dict) or receipt.get("contract_sha256") != selected_sha):
+                    raise ValueError("Bootstrap target contract changed before diagnosis")
+                policies = (*policies, *bootstrap.state.read_policy_input(json.loads(content)))
+            bootstrap.guard_helper_imports(policies)
+            try:
+                supervisor = supervisor_module()
+                diagnosis = supervisor.load("status_diagnosis")
+            except (ImportError, SyntaxError) as error:
+                raise ValueError("Cannot load controller diagnosis helpers: " + str(error)) from error
+            if contract is None:
+                return diagnosis.attach_budget(result, None, supervisor.workflow, supervisor.journal, supervisor.runtime)
             with bootstrap.state.controller_binding.scope(selected, policies, selected_sha):
                 diagnosed = diagnosis.attach_budget(result, str(selected), supervisor.workflow, supervisor.journal,
                                                      supervisor.runtime)
