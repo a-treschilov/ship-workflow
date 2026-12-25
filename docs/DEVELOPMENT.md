@@ -571,6 +571,9 @@ CLI opens it. The fixture establishes the read itself, not a complete preceding 
 bootstrap target, its declared policy retains bootstrap restrictions, but it does not protect the initial contract
 read against this retargeting. The direct entry point needs the original authenticated policy before it opens any
 protected input or performs control side effects. Do not merge until this is enforced and tested end to end.
+The focused expected-failure `test_direct_recoveries_must_not_read_excluded_retargeted_contract` also observes
+that `recover` and `recover-preflight` open that excluded test file through the retargeted contract path. It
+does not establish that either command reaches publication or changes an actual run.
 One possible future direct-control interface accepts the original repository mapping, inline read policy and a
 bootstrap reference from the supervising host. The host must supply an authoritative original policy; a policy
 read from the run cannot authorize the reads used to discover it. The entry point must enforce that policy before

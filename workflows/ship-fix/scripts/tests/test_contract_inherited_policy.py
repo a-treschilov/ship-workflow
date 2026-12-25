@@ -522,6 +522,36 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
                     runner.main(["resume", "--contract", str(path)])
             self.assertEqual([], opened, "Direct resume opened a path retargeted to excluded content")
 
+    @unittest.expectedFailure
+    def test_direct_recoveries_must_not_read_excluded_retargeted_contract(self):
+        path = Path(self.contract).resolve()
+        private = path.parent / "private.json"
+        private.write_text("{}")
+        policy = ((str(path.parent), (private.name,)),)
+        path.unlink()
+        path.symlink_to(private)
+        runner_path = Path(__file__).resolve().parents[1] / "ship_run.py"
+        spec = importlib.util.spec_from_file_location("ship_recovery_policy_test", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        opened = []
+        original_open = builtins.open
+
+        def capture_open(candidate, *args, **kwargs):
+            if isinstance(candidate, (str, Path)) and Path(candidate).resolve() == private:
+                opened.append(str(candidate))
+            return original_open(candidate, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=capture_open):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                workflow.contract(path, inherited_policy=policy)
+            self.assertEqual([], opened)
+            for command in (["recover-preflight", "--repo", "api", "--reason", "fixed"],
+                            ["recover", "--blocker", "recovery-probe-" + "0" * 64, "--reason", "fixed"]):
+                with self.assertRaises((ValueError, OSError, KeyError, TypeError)):
+                    runner.main([*command, "--contract", str(path)])
+            self.assertEqual([], opened, "Direct recovery opened excluded content")
+
     def test_new_sidecar_cannot_retroactively_bind_historical_result(self):
         path = Path(self.contract).resolve()
         expected = workflow.sha(path)
