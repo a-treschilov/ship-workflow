@@ -467,6 +467,31 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertIn("binding could not be verified", diagnostic["operation_binding_error"])
 
+    @unittest.expectedFailure
+    def test_status_cli_rejoins_finished_worker_with_original_binding(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        journal = supervisor.journal
+        result = {"status": "interrupted", "last_result": {"status": "running", "stage": "gates",
+                  "repo": "api", "phase_id": "bound-test"}}
+        budget = {"status": "valid", "used_passes": 0, "limit": 2, "remaining_passes": 2}
+        with workflow.state.controller_binding.scope(path, (), expected):
+            worker = journal.start_worker(directory, "bound-test", [sys.executable, "-c", "pass"],
+                                          self.repo.resolve(), policy_contract=str(path))
+            worker.wait(timeout=20)
+            self.assertEqual("finished", journal.inspect_current(directory, "bound-test")["status"])
+        runner_path = Path(__file__).resolve().parents[1] / "ship_run.py"
+        spec = importlib.util.spec_from_file_location("ship_status_binding_test", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        with patch.object(runner, "supervisor_module", return_value=supervisor), \
+             patch.object(supervisor, "status", return_value=result), \
+             patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+            status = runner.main(["status", "--contract", str(path)])
+        self.assertEqual("resume", status["diagnosis"]["next_action"])
+
     def test_new_sidecar_cannot_retroactively_bind_historical_result(self):
         path = Path(self.contract).resolve()
         expected = workflow.sha(path)

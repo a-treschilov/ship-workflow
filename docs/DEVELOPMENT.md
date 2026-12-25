@@ -555,6 +555,13 @@ and phase ID match: those fields do not independently identify the same controll
 must bind the authenticated bootstrap attempt and its captured response to the actual supervisor lock identity,
 controller generation, selected contract and worker intent, and verify that binding across restart before clearing
 the second observation. Until then, retain it and require observation rather than inferring a duplicate.
+The experimental direct `status` command does not yet recover the original inherited controller policy and hash
+for this reconciliation. It therefore reports `inspect-evidence` for a finished bound worker when the active
+binding is unavailable, even when a confirmed result could otherwise permit `resume` or `recover`. The focused
+`test_status_cli_rejoins_finished_worker_with_original_binding` records this incomplete behavior as an expected
+failure. Do not construct the missing policy from an unverified worker record or assume it was empty: obtaining
+the policy must itself respect its exclusions before any protected input is opened. This remains a functional
+gap to close before merging the experimental diagnostics.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,
