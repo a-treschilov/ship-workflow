@@ -989,10 +989,29 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                 ".agents/workflows/ship-fix/scripts/ship_run.py", "status", "--contract", contract],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertNotEqual(0, stale_status.returncode)
+        def operation_evidence(directory):
+            return {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*")
+                    if path.is_file() and not path.name.endswith(".lock")}
+        bootstrap_dir = Path(json.loads(started.stdout)["bootstrap_dir"])
+        operations_before_stale_request = operation_evidence(run / "operations")
+        bootstrap_before_stale_request = operation_evidence(bootstrap_dir)
+        if getattr(self, "gate_dependency_recovery", False):
+            gate_before_stale_request = gate_counter.read_bytes()
+            probe_before_stale_request = recovery_counter.read_bytes()
         stale = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=60)
-        self.assertNotEqual(0, stale.returncode)
-        reason = json.loads(stale.stderr)["reason"].lower()
+        if stale.returncode == 0:
+            observation = json.loads(stale.stdout)
+            self.assertEqual("uncertain", observation.get("status"), observation)
+            self.assertIs(observation.get("reconciliation_required"), True)
+            reason = observation["reason"].lower()
+        else:
+            reason = json.loads(stale.stderr)["reason"].lower()
         self.assertTrue("input" in reason or (self.repo == self.project and "source states differ" in reason), reason)
+        self.assertEqual(operations_before_stale_request, operation_evidence(run / "operations"))
+        self.assertEqual(bootstrap_before_stale_request, operation_evidence(bootstrap_dir))
+        if getattr(self, "gate_dependency_recovery", False):
+            self.assertEqual(gate_before_stale_request, gate_counter.read_bytes())
+            self.assertEqual(probe_before_stale_request, recovery_counter.read_bytes())
 
     def exercise_static_gate_repair(self, static=False):
         self.c["telemetry_policy"].update(agent_implementation_required=True, agent_gate_repair_required=True)
