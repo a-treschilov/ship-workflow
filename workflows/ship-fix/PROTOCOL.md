@@ -470,8 +470,21 @@ including its stage, repository, slice, phase, reason, evidence references, reco
 and next action. Missing data remains null or absent. A running controller's diagnosis describes its last recorded
 result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
 if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
-status fields remain available. An unavailable budget audit also requires evidence inspection before resuming;
-running operations still require observation and that error alone does not change a completed `status` result's
+status fields remain available. When a bootstrap response conflicts with an independently observed controller,
+diagnosis retains the conflict reason while projecting the controller's available stage, repository, operation,
+budgets and evidence. When several records carry partial context, the main scope and its recorded counters come
+from the most complete single record (ties favor the deeper record); `recorded_contexts` preserves the separate
+records, their counters and phase evidence, with layer zero identifying the outer result. `operation_source`
+distinguishes bootstrap and controller operations; a bootstrap ID is not inspected in the controller's operations
+directory. These counters are observations, not
+an independent budget audit. An active direct or dependency observation is also shown in `active_operations`
+with its originating layer and scope. Active unresolved bootstrap attempts and their observed controllers retain
+the originating bootstrap operation. A stopped or interrupted controller still requires observation while an
+operation is unconfirmed. A stale operation observation may be replaced by a current finished result only after
+the original controller binding is verified. Missing, unbound or uncertain-exit evidence requires inspection;
+separate bootstrap observations remain active until their controller identity is independently joined.
+An unavailable budget audit also requires evidence inspection before resuming; running
+operations still require observation and that error alone does not change a completed `status` result's
 `none` action. For `auto-status`, controller observation and budget diagnosis must use the same selected contract
 bytes and the caller's inherited read policy, including for historical bootstrap responses without a receipt.
 If the binding changes or a completed result's budget or deadline audit fails, report it as uncertain and require

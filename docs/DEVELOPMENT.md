@@ -549,6 +549,12 @@ that the initial import and all transitive reads are allowed, it must stop witho
 the policy after importing the guard does not satisfy this requirement. Hash checks before and after diagnosis
 also do not exclude an uncooperative transient
 replacement; the stronger replacement-excluding boundary described below is still required.
+Status may reconcile a stale phase observation only against a currently inspected operation with its original
+controller binding. A separate bootstrap observation remains active even when its contract path, contract hash
+and phase ID match: those fields do not independently identify the same controller instance. A future join proof
+must bind the authenticated bootstrap attempt and its captured response to the actual supervisor lock identity,
+controller generation, selected contract and worker intent, and verify that binding across restart before clearing
+the second observation. Until then, retain it and require observation rather than inferring a duplicate.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,

@@ -216,47 +216,57 @@ def main(argv=None, *, prepared_callback=None):
             current = {**result, "status": result.get("status") if result.get("status") in {"running", "stopping"} else "uncertain",
                        "reconciliation_required": True,
                        "reason": "Controller diagnosis requires reconciliation: " + str(error)}
+            response = result.get("bootstrap_response")
+            conflict_reason = (result.get("reason") if result.get("stage") == "bootstrap"
+                               and isinstance(response, dict) and response.get("status") == "completed"
+                               and isinstance(result.get("controller_observation"), dict) else None)
+            if conflict_reason:
+                current["bootstrap_reason"] = conflict_reason
             if diagnosis is None:
                 detail = result
+                layers = []
                 deadlines = []
                 deadline_audit_error = None
+                controller_reason = None
                 while True:
+                    layers.append(detail)
                     deadlines.extend(detail[key] for key in ("deadline_at", "bootstrap_deadline_at") if key in detail)
                     if detail.get("deadline_audit_error"):
                         deadline_audit_error = str(detail["deadline_audit_error"])
-                    if not isinstance(detail.get("last_result"), dict):
+                    nested = detail.get("last_result")
+                    response = detail.get("bootstrap_response")
+                    if (not isinstance(nested, dict) and detail.get("stage") == "bootstrap"
+                            and detail.get("status") in {"running", "uncertain"} and isinstance(response, dict)
+                            and response.get("status") == "completed"):
+                        nested = detail.get("controller_observation")
+                        if isinstance(nested, dict) and nested.get("reason"):
+                            controller_reason = nested["reason"]
+                    if not isinstance(nested, dict):
                         break
-                    detail = detail["last_result"]
-                budgets = {}
-                for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries",
-                             "recovery_retries", "controller_retries"):
-                    used, limit = detail.get(name + "_used"), detail.get(name + "_limit")
-                    if type(used) is int and type(limit) is int and 0 <= used <= limit:
-                        budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
-                precheck = detail.get("precheck")
-                if isinstance(precheck, dict):
-                    used, limit, remaining = (precheck.get("used_passes"), precheck.get("limit"),
-                                              precheck.get("remaining_passes"))
-                    if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
-                        budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
-                    gate = precheck.get("gate_fix_budget")
-                    if isinstance(gate, dict):
-                        used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),
-                                                  gate.get("remaining_attempts"))
+                    detail = nested
+                scope_keys = ("stage", "repo", "slice_id", "phase_id")
+                context_layer, detail = max(enumerate(layers), key=lambda item: (sum(item[1].get(key) is not None for key in scope_keys), item[0]))
+                def recorded_budgets(layer):
+                    budgets = {}
+                    for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries",
+                                 "recovery_retries", "controller_retries"):
+                        used, limit = layer.get(name + "_used"), layer.get(name + "_limit")
+                        if type(used) is int and type(limit) is int and 0 <= used <= limit:
+                            budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
+                    precheck = layer.get("precheck")
+                    if isinstance(precheck, dict):
+                        used, limit, remaining = (precheck.get("used_passes"), precheck.get("limit"),
+                                                  precheck.get("remaining_passes"))
                         if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
-                            budgets["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
-                unresolved = result.get("unresolved_operations", [])
-                if not isinstance(unresolved, list):
-                    unresolved = []
-                unconfirmed = any(isinstance(item, dict) and
-                                  (item.get("error") == "Worker outcome is unconfirmed"
-                                   or (isinstance(item.get("observation"), dict)
-                                       and ((isinstance(item["observation"].get("process"), dict)
-                                       and item["observation"]["process"].get("status") == "running")
-                                            or (item["observation"].get("status") in {"running", "uncertain"}
-                                                and (not isinstance(item["observation"].get("process"), dict)
-                                                     or item["observation"]["process"].get("status") != "exited")))))
-                                  for item in unresolved)
+                            budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+                        gate = precheck.get("gate_fix_budget")
+                        if isinstance(gate, dict):
+                            used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),
+                                                      gate.get("remaining_attempts"))
+                            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+                                budgets["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+                    return budgets
+                budgets = recorded_budgets(detail)
                 evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
                                  "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
                                  "dependency_observation", "check_id", "blocker", "failed_phase_id", "attribution_path",
@@ -265,6 +275,114 @@ def main(argv=None, *, prepared_callback=None):
                                  "controller_recovery_path", "gate_path", "publication_path", "unresolved_operations",
                                  "controller_observations", "bootstrap_target_receipt", "bootstrap_response", "bootstrap_observation",
                                  "controller_observation")
+                wrapper_evidence_keys = ("unresolved_operations", "controller_observations", "bootstrap_target_receipt",
+                                         "bootstrap_response", "bootstrap_observation", "controller_observation")
+                contexts = [{"layer": index, **{key: layer[key] for key in scope_keys if layer.get(key) is not None},
+                             **({"reason": layer["reason"]} if layer.get("reason") else {}), "budgets": recorded_budgets(layer),
+                             "evidence": {key: layer[key] for key in evidence_keys if key in layer and key not in wrapper_evidence_keys}}
+                            for index, layer in enumerate(layers)
+                            if (any(layer.get(key) is not None for key in scope_keys) or layer.get("reason") or recorded_budgets(layer)
+                                or any(key in layer for key in evidence_keys if key not in wrapper_evidence_keys))]
+                last_result_reason = next((layer["reason"] for layer in reversed(layers[1:]) if layer.get("reason")), None)
+                unresolved_lists = [layer["unresolved_operations"] for layer in layers
+                                    if isinstance(layer.get("unresolved_operations"), list)]
+                unresolved = [item for entries in unresolved_lists for item in entries]
+                def unconfirmed_observation(observation):
+                    if not isinstance(observation, dict):
+                        return False
+                    process = observation.get("process")
+                    process_status = process.get("status") if isinstance(process, dict) else None
+                    return (process_status == "running" or
+                            (observation.get("status") in {"running", "uncertain"} and process_status != "exited"))
+                unconfirmed = any(isinstance(item, dict) and
+                                  (item.get("error") == "Worker outcome is unconfirmed"
+                                   or unconfirmed_observation(item.get("observation")))
+                                  for item in unresolved)
+                unconfirmed = unconfirmed or any(unconfirmed_observation(layer.get(key))
+                                                 for layer in layers for key in ("observation", "dependency_observation"))
+                busy_controls = [(index, layer) for index, layer in enumerate(layers)
+                                 if layer.get("status") in {"running", "stopping", "uncertain"}
+                                 and layer.get("reason") == "Supervisor control operation is in progress"]
+                unconfirmed = unconfirmed or bool(busy_controls)
+                bare_operations = [(index, layer) for index, layer in enumerate(layers)
+                                   if (index > 0 or layer.get("status") == "running" or layer.get("reason") in
+                                       {"Bootstrap worker outcome requires reconciliation", "Bootstrap worker has no confirmed terminal evidence"})
+                                   and layer.get("status") in {"running", "uncertain"} and isinstance(layer.get("phase_id"), str)
+                                   and not isinstance(layer.get("observation"), dict)
+                                   and not isinstance(layer.get("dependency_observation"), dict)]
+                unconfirmed = unconfirmed or bool(bare_operations)
+                busy_locks = [(index, layer) for index, layer in enumerate(layers)
+                              if layer.get("status") == "running" and layer.get("reason") in
+                              {"Check worker lock is busy", "Slice check worker lock is busy"}]
+                unconfirmed = unconfirmed or bool(busy_locks)
+                active_operations = [{"layer": index, "kind": key,
+                                      "operation": observation.get("operation") or layer.get("phase_id"),
+                                      "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
+                                      "observation": observation}
+                                     for index, layer in enumerate(layers) for key in ("observation", "dependency_observation")
+                                     if isinstance((observation := layer.get(key)), dict) and unconfirmed_observation(observation)]
+                active_operations.extend({"layer": index, "kind": "phase", "operation": layer["phase_id"],
+                                          "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
+                                          "observation": None} for index, layer in bare_operations)
+                active_operations.extend({"layer": index, "kind": "worker-lock", "operation": layer.get("phase_id"),
+                                          "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
+                                          "reason": layer["reason"], "observation": None} for index, layer in busy_locks)
+                active_operations.extend({"layer": index, "kind": "controller-control", "operation": None,
+                                          "reason": layer["reason"], "observation": None} for index, layer in busy_controls)
+                for index, layer in enumerate(layers):
+                    items = layer.get("unresolved_operations")
+                    if isinstance(items, list):
+                        for item in items:
+                            if isinstance(item, dict) and (item.get("error") == "Worker outcome is unconfirmed"
+                                                           or unconfirmed_observation(item.get("observation"))):
+                                active_operations.append({"layer": index, "kind": "unresolved", "operation": item.get("operation"),
+                                                          "observation": item.get("observation"), "reason": item.get("error")})
+                    controllers = layer.get("controller_observations")
+                    if not isinstance(controllers, list):
+                        continue
+                    for entry in controllers:
+                        if not isinstance(entry, dict):
+                            continue
+                        node, seen, depth = entry.get("controller"), set(), 0
+                        controller_contract = node.get("contract_path") if isinstance(node, dict) else None
+                        controller_digest = node.get("controller_contract_sha256") if isinstance(node, dict) else None
+                        while isinstance(node, dict):
+                            if id(node) in seen or depth >= 256:
+                                active_operations.append({"layer": index, "kind": "unverified-controller", "operation": None,
+                                                          "bootstrap_operation": entry.get("operation")})
+                                break
+                            seen.add(id(node))
+                            scope = {name: node[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in node}
+                            def add_active(kind, operation, observation=None, reason=None):
+                                active_operations.append({"layer": index, "controller_layer": depth, "kind": kind,
+                                                          "operation": operation, "bootstrap_operation": entry.get("operation"),
+                                                          "controller_contract": controller_contract,
+                                                          "controller_contract_sha256": controller_digest,
+                                                          "scope": scope, "observation": observation, "reason": reason})
+                            for key in ("observation", "dependency_observation"):
+                                observation = node.get(key)
+                                if unconfirmed_observation(observation):
+                                    add_active(key, observation.get("operation") or node.get("phase_id"), observation)
+                            items = node.get("unresolved_operations")
+                            if isinstance(items, list):
+                                for item in items:
+                                    if isinstance(item, dict) and (item.get("error") == "Worker outcome is unconfirmed"
+                                                                   or unconfirmed_observation(item.get("observation"))):
+                                        add_active("unresolved", item.get("operation"), item.get("observation"), item.get("error"))
+                            if node.get("status") in {"running", "stopping"}:
+                                add_active("controller-phase" if depth and node.get("phase_id") else "controller", node.get("phase_id"))
+                            elif (node.get("status") == "uncertain" and
+                                  ((isinstance(node.get("phase_id"), str) and
+                                    not (isinstance(node.get("observation"), dict)
+                                         and isinstance(node["observation"].get("process"), dict)
+                                         and node["observation"]["process"].get("status") == "exited"))
+                                   or node.get("reason") == "Supervisor control operation is in progress")):
+                                add_active("controller", node.get("phase_id"), reason=node.get("reason"))
+                            nested = node.get("last_result")
+                            if not isinstance(nested, dict):
+                                nested = node.get("controller_observation")
+                            node, depth = nested, depth + 1
+                unconfirmed = unconfirmed or bool(active_operations)
                 observation = detail.get("observation")
                 operation_status = observation.get("status") if isinstance(observation, dict) else detail.get("phase_status")
                 operation = detail.get("phase_id")
@@ -272,19 +390,40 @@ def main(argv=None, *, prepared_callback=None):
                 if isinstance(dependency, dict) and dependency.get("status") in {"running", "uncertain"}:
                     operation, operation_status = dependency.get("operation"), dependency["status"]
                 stage = detail.get("stage")
-                if stage is None and result.get("bootstrap_dir") and not result.get("contract_path"):
+                if stage is None and detail is result and result.get("bootstrap_dir") and not result.get("contract_path"):
                     stage = "bootstrap"
+                operation_source = ("bootstrap" if stage == "bootstrap" or
+                                    (detail is result and isinstance(result.get("bootstrap_response"), dict)
+                                     and isinstance(result.get("controller_observation"), dict)
+                                     and result["controller_observation"].get("status") == "not-started") else "controller")
+                evidence = {key: detail[key] for key in evidence_keys if key in detail}
+                for key in wrapper_evidence_keys:
+                    if key not in evidence:
+                        for layer in reversed(layers):
+                            if key in layer:
+                                evidence[key] = layer[key]
+                                break
+                if len(unresolved_lists) > 1:
+                    evidence["unresolved_operations"] = unresolved
                 current["diagnosis"] = {"schema_version": 1, "stage": stage, "repo": detail.get("repo"),
                                         "slice_id": detail.get("slice_id"), "lifecycle_status": detail.get("lifecycle_status"),
-                                        "operation": operation, "operation_reason": detail.get("reason"),
+                                        "operation": operation, "operation_source": operation_source,
+                                        "context_layer": context_layer, "operation_reason": detail.get("reason"),
                                         "operation_status": operation_status, "observation": observation,
                                         "deadline_at": deadlines[0] if deadlines else None, "deadline_observations": deadlines,
                                         "reason": current["reason"],
-                                        "evidence": {key: detail[key] if key in detail else result[key]
-                                                     for key in evidence_keys if key in detail or key in result}, "budgets": budgets,
+                                        "evidence": evidence, "budgets": budgets,
                                         "next_action": "observe" if current["status"] in {"running", "stopping"} or unconfirmed else "inspect-evidence"}
                 if deadline_audit_error:
                     current["diagnosis"]["deadline_audit_error"] = deadline_audit_error
+                if controller_reason is not None:
+                    current["diagnosis"]["controller_reason"] = controller_reason
+                if last_result_reason is not None:
+                    current["diagnosis"]["last_result_reason"] = last_result_reason
+                if len(contexts) > 1:
+                    current["diagnosis"]["recorded_contexts"] = contexts
+                if active_operations:
+                    current["diagnosis"]["active_operations"] = active_operations
                 parsed_deadlines = []
                 for deadline in deadlines:
                     try:
@@ -302,6 +441,8 @@ def main(argv=None, *, prepared_callback=None):
                 diagnosed = current
             else:
                 diagnosed = diagnosis.attach(current)
+            if conflict_reason:
+                diagnosed["diagnosis"]["bootstrap_reason"] = conflict_reason
             diagnosed["diagnosis"]["budget_error"] = current["reason"]
             if diagnosed["diagnosis"]["next_action"] not in {"observe", "none"}:
                 diagnosed["diagnosis"]["next_action"] = "inspect-evidence"

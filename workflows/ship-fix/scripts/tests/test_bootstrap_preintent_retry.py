@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -141,6 +142,95 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         nested["unresolved_operations"] = [{"error": "malformed evidence"}]
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", "inspect-evidence", 0), (result["status"], result["diagnosis"]["next_action"], calls))
+        nested.pop("last_result")
+        nested["stage"] = "bootstrap"
+        nested["reason"] = "Completed bootstrap response conflicts with controller observation"
+        nested["bootstrap_response"] = {"status": "completed"}
+        nested["controller_observation"] = {"status": "blocked", "stage": "gates", "repo": "api",
+                                             "phase_id": "gate-1", "reason": "service unavailable",
+                                             "diagnostic_path": "/observed/diagnostic"}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("gates", "api", "gate-1"),
+                         tuple(result["diagnosis"][key] for key in ("stage", "repo", "operation")))
+        self.assertEqual("service unavailable", result["diagnosis"]["operation_reason"])
+        self.assertEqual("/observed/diagnostic", result["diagnosis"]["evidence"]["diagnostic_path"])
+        self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
+        nested["controller_observation"]["unresolved_operations"] = [
+            {"operation": "gate-1", "error": "Worker outcome is unconfirmed"}]
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        for key in ("observation", "dependency_observation"):
+            with self.subTest(key=key):
+                nested.pop("unresolved_operations")
+                nested["controller_observation"] = {"status": "uncertain", "last_result": {
+                    "stage": "gates", key: {"status": "running"}}}
+                result, calls = observe(nested, AssertionError("must not inspect budget"))
+                self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+                nested["unresolved_operations"] = [{"operation": "bootstrap-1", "error": "outer evidence missing"}]
+        nested["controller_observation"] = {"status": "uncertain", "unresolved_operations": [
+            {"operation": "gate-1", "error": "Worker outcome is unconfirmed"}]}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        self.assertEqual(["bootstrap-1", "gate-1"],
+                         [item["operation"] for item in result["diagnosis"]["evidence"]["unresolved_operations"]])
+        nested.pop("unresolved_operations")
+        nested["controller_observation"] = {"status": "blocked", "reason": "guard retry limit reached",
+                                            "last_result": {"stage": "gates", "reason": "service unavailable"}}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(nested["reason"], result["diagnosis"]["bootstrap_reason"])
+        self.assertEqual("guard retry limit reached", result["diagnosis"]["controller_reason"])
+        self.assertEqual("service unavailable", result["diagnosis"]["operation_reason"])
+        self.assertEqual(0, calls)
+        nested["controller_observation"] = {"status": "blocked", "stage": "gates", "repo": "api", "phase_id": "gate-1",
+                                            "technical_retries_used": 1, "technical_retries_limit": 2,
+                                            "last_result": {"status": "blocked", "reason": "older result"}}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("gates", "api", "gate-1"),
+                         tuple(result["diagnosis"][key] for key in ("stage", "repo", "operation")))
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, result["diagnosis"]["budgets"]["technical_retries"])
+        self.assertIsNone(result["diagnosis"]["operation_reason"])
+        self.assertEqual("older result", result["diagnosis"]["last_result_reason"])
+        nested["controller_observation"]["last_result"]["phase_id"] = "prior-gate"
+        nested["controller_observation"]["diagnostic_path"] = "/run/gate-1"
+        nested["controller_observation"]["last_result"]["diagnostic_path"] = "/run/prior-gate"
+        nested["controller_observation"]["last_result"]["dependency_observation"] = {
+            "status": "running", "operation": "probe-after"}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        self.assertEqual("gate-1", result["diagnosis"]["operation"])
+        self.assertEqual("probe-after", result["diagnosis"]["active_operations"][0]["operation"])
+        self.assertEqual(2, result["diagnosis"]["active_operations"][0]["layer"])
+        self.assertEqual("prior-gate", result["diagnosis"]["active_operations"][0]["scope"]["phase_id"])
+        self.assertEqual("/run/gate-1", result["diagnosis"]["evidence"]["diagnostic_path"])
+        self.assertEqual("/run/prior-gate", result["diagnosis"]["recorded_contexts"][-1]["evidence"]["diagnostic_path"])
+        nested["controller_observation"]["last_result"].pop("dependency_observation")
+        nested["controller_observation"]["last_result"]["status"] = "running"
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", "prior-gate", 0), (result["diagnosis"]["next_action"],
+                         result["diagnosis"]["active_operations"][0]["operation"], calls))
+        for reason in ("Check worker lock is busy", "Slice check worker lock is busy"):
+            nested["controller_observation"]["last_result"] = {"status": "running", "reason": reason}
+            result, calls = observe(nested, AssertionError("must not inspect budget"))
+            self.assertEqual(("observe", reason, 0), (result["diagnosis"]["next_action"],
+                             result["diagnosis"]["active_operations"][0]["reason"], calls))
+        nested["controller_observation"]["last_result"] = {"status": "blocked", "reason": "older result"}
+        nested["controller_observation"]["last_result"]["phase_id"] = "prior-gate"
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("gates", "api", "gate-1"),
+                         tuple(result["diagnosis"][key] for key in ("stage", "repo", "operation")))
+        self.assertEqual("prior-gate", result["diagnosis"]["recorded_contexts"][-1]["phase_id"])
+        self.assertIsNone(result["diagnosis"]["operation_reason"])
+        self.assertEqual("older result", result["diagnosis"]["last_result_reason"])
+        nested["controller_observation"] = {"status": "blocked", "phase_id": "gate-1", "reason": "guard failed",
+                                            "last_result": {"reason": "older result"}}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertIsNone(result["diagnosis"]["stage"])
+        self.assertEqual("gate-1", result["diagnosis"]["operation"])
+        self.assertEqual("guard failed", result["diagnosis"]["operation_reason"])
+        self.assertEqual("older result", result["diagnosis"]["recorded_contexts"][-1]["reason"])
+        nested["controller_observation"] = {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
 
         completed = {"status": "completed", "contract_path": str(contract), "controller_contract_sha256": expected}
         contract.write_text('{"replacement":true}')
@@ -160,6 +250,16 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         completed["unresolved_operations"] = [{"error": "Worker outcome is unconfirmed"}]
         result, calls = observe(completed, ValueError("contract changed during diagnosis"))
         self.assertEqual(("uncertain", "observe", 1), (result["status"], result["diagnosis"]["next_action"], calls))
+        nested["controller_observation"] = {"status": "blocked", "reason": "guard retry limit reached",
+                                            "last_result": {"stage": "gates", "reason": "service unavailable"}}
+        conflict = {**completed, "status": "uncertain", "stage": "bootstrap", "reason": nested["reason"],
+                    "bootstrap_response": {"status": "completed"},
+                    "controller_observation": nested["controller_observation"]}
+        result, calls = observe(conflict, ValueError("contract changed during diagnosis"))
+        self.assertEqual(nested["reason"], result["diagnosis"]["bootstrap_reason"])
+        self.assertEqual("guard retry limit reached", result["diagnosis"]["controller_reason"])
+        self.assertIn("contract changed", result["diagnosis"]["reason"])
+        self.assertEqual(1, calls)
 
     def test_auto_status_guards_diagnosis_import_before_loading_it(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
@@ -207,6 +307,42 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             observed = runner.main(args)
         self.assertEqual(("running", "bootstrap", "observe"),
                          (observed["status"], observed["diagnosis"]["stage"], observed["diagnosis"]["next_action"]))
+        supervisor_loader.assert_not_called()
+
+    def test_auto_status_fallback_retains_multiple_active_attempts(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        result = {"status": "uncertain", "stage": "bootstrap", "controller_observation_error": "binding changed",
+                  "contract_path": str(self.project / "plans/.fix-runs/adopted/contract.json"),
+                  "unresolved_operations": [{"operation": "bootstrap-1", "observation": {"status": "running"}},
+                                            {"operation": "bootstrap-2", "error": "Worker outcome is unconfirmed"}],
+                  "controller_observations": [{"operation": "bootstrap-3", "controller": {
+                      "status": "uncertain", "last_result": {"status": "running", "stage": "gates",
+                                                                    "repo": "api", "phase_id": "gate-1"}}}]}
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", "[]",
+                "--read-policy", json.dumps(policy)]
+        with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+             patch.object(bootstrap, "status", return_value=result), \
+             patch.object(runner, "supervisor_module") as supervisor_loader:
+            observed = runner.main(args)
+        diagnostic = observed["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        active = diagnostic["active_operations"]
+        self.assertEqual({"bootstrap-1", "bootstrap-2"},
+                         {item["operation"] for item in active if item["kind"] == "unresolved"})
+        controller = next(item for item in active if item.get("bootstrap_operation") == "bootstrap-3")
+        self.assertEqual("gate-1", controller["operation"])
+        self.assertEqual({"stage": "gates", "repo": "api", "phase_id": "gate-1"}, controller["scope"])
+        supervisor_loader.assert_not_called()
+        result["unresolved_operations"] = []
+        result["controller_observations"][0]["controller"] = {"status": "uncertain", "phase_id": "gate-1",
+            "observation": {"status": "uncertain", "process": {"status": "exited"}}}
+        with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+             patch.object(bootstrap, "status", return_value=result), \
+             patch.object(runner, "supervisor_module") as supervisor_loader:
+            diagnostic = runner.main(args)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertNotIn("active_operations", diagnostic)
         supervisor_loader.assert_not_called()
 
     def test_import_failures_require_reconciliation(self):
@@ -272,13 +408,19 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         contract.write_text("{}")
         recorded = {"contract_path": str(contract), "bootstrap_target_receipt":
                     {"contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()},
-                    "bootstrap_response": {"status": "blocked", "reason": "startup failed"}}
+                    "bootstrap_response": {"status": "blocked", "stage": "bootstrap", "phase_id": "bootstrap-1",
+                                           "reason": "startup failed", "diagnostic_path": "/run/stderr",
+                                           "technical_retries_used": 1, "technical_retries_limit": 2}}
         fake = SimpleNamespace(status=lambda _: {"status": "not-started"})
         with patch.object(bootstrap, "supervisor_module", return_value=fake):
             result = bootstrap.controller_result(self.project, "fix", recorded, ())
         self.assertEqual("blocked", result["status"])
         self.assertEqual("startup failed", result["reason"])
-        self.assertEqual("inspect-evidence", supervisor.load("status_diagnosis").attach(result)["diagnosis"]["next_action"])
+        diagnostic = supervisor.load("status_diagnosis").attach(result)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual("bootstrap-1", diagnostic["operation"])
+        self.assertEqual("/run/stderr", diagnostic["evidence"]["diagnostic_path"])
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnostic["budgets"]["technical_retries"])
 
     def test_receipt_response_with_contract_preserves_startup_failure(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
@@ -334,6 +476,42 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("uncertain", result["status"])
         self.assertTrue(result["reconciliation_required"])
         self.assertEqual(recorded, result["bootstrap_observation"])
+
+    def test_conflicting_completed_response_exposes_observed_controller_stage(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        recorded = {"contract_path": str(contract), "bootstrap_response": {"status": "completed"}}
+        current = {"status": "blocked", "stage": "gates", "repo": "api", "phase_id": "gate-1",
+                   "reason": "service unavailable", "diagnostic_path": "/run/stderr"}
+        with patch.object(bootstrap, "supervisor_module", return_value=SimpleNamespace(status=lambda _: current)):
+            result = bootstrap.controller_result(self.project, "fix", recorded, ())
+        diagnostic = supervisor.load("status_diagnosis").attach(result)["diagnosis"]
+        self.assertEqual("uncertain", result["status"])
+        self.assertEqual(("gates", "api", "gate-1"),
+                         tuple(diagnostic[key] for key in ("stage", "repo", "operation")))
+        self.assertEqual("service unavailable", diagnostic["operation_reason"])
+        self.assertEqual("/run/stderr", diagnostic["evidence"]["diagnostic_path"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+
+    def test_conflicting_completed_response_observes_busy_control_lock(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        operations = contract.parent / "operations"
+        operations.mkdir(parents=True)
+        contract.write_text("{}")
+        recorded = {"contract_path": str(contract), "bootstrap_response": {"status": "completed"}}
+        with bootstrap.state.open_directory(operations) as parent:
+            descriptor = supervisor.lock_file(parent, "supervisor-control.lock")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(bootstrap, "supervisor_module", return_value=supervisor):
+                    result = bootstrap.controller_result(self.project, "fix", recorded, ())
+            finally:
+                os.close(descriptor)
+        self.assertEqual("uncertain", result["status"], result)
+        self.assertEqual("Supervisor control operation is in progress", result["controller_observation"]["reason"])
+        diagnostic = supervisor.load("status_diagnosis").attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
 
     def test_receipt_contract_change_during_running_controller_observation_is_rejected(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
@@ -614,6 +792,22 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         diagnostic = supervisor.load("status_diagnosis").attach(result)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertEqual(2, len(diagnostic["evidence"]["controller_observations"]))
+        def uncertain_controller(_, __, recorded, ___):
+            if "/other/" in recorded["contract_path"]:
+                return {"status": "uncertain", "contract_path": recorded["contract_path"], "last_result": {
+                    "status": "running", "stage": "gates", "repo": "api", "phase_id": "gate-1"}}
+            return {"status": "completed", "contract_path": recorded["contract_path"]}
+        with patch.object(bootstrap, "controller_result", side_effect=uncertain_controller), \
+             patch.object(bootstrap.journal, "start_worker", side_effect=AssertionError("unexpected retry")):
+            conflict = bootstrap.status(self.project, directory, args[6], args[7])
+            joined = bootstrap.advance(*args)
+        self.assertEqual("uncertain", conflict["status"], conflict)
+        self.assertEqual(conflict, joined)
+        diagnostic = supervisor.load("status_diagnosis").attach(conflict)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        controller = next(item for item in diagnostic["active_operations"] if item.get("bootstrap_operation") == "bootstrap-1")
+        self.assertEqual("gate-1", controller["operation"])
+        self.assertEqual({"stage": "gates", "repo": "api", "phase_id": "gate-1"}, controller["scope"])
         with patch.object(bootstrap, "controller_result", side_effect=lambda _, __, recorded, ___:
                           {"status": "running" if "/other/" in recorded["contract_path"] else "completed",
                            "contract_path": recorded["contract_path"]}):
@@ -856,7 +1050,9 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             (directory / "bootstrap-1-worker-stderr").write_text("failed before intent")
             observed = bootstrap.status(self.project, directory, args[6], args[7])
             self.assertEqual("uncertain", observed["status"])
-            self.assertEqual("observe", supervisor.load("status_diagnosis").attach(observed)["diagnosis"]["next_action"])
+            diagnostic = supervisor.load("status_diagnosis").attach(observed)["diagnosis"]
+            self.assertEqual("observe", diagnostic["next_action"])
+            self.assertEqual("bootstrap-1", diagnostic["active_operations"][0]["operation"])
             result = bootstrap.advance(*args)
         self.assertEqual("uncertain", result["status"], result)
         self.assertEqual("observe", supervisor.load("status_diagnosis").attach(result)["diagnosis"]["next_action"])
@@ -1066,6 +1262,10 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("running", live["status"])
         self.assertEqual({"bootstrap-1", "bootstrap-2", "bootstrap-3"},
                          {item["operation"] for item in live["unresolved_operations"]})
+        diagnostic = supervisor.load("status_diagnosis").attach(live)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual({"bootstrap-1", "bootstrap-2", "bootstrap-3"},
+                         {item["operation"] for item in diagnostic["active_operations"] if item["kind"] == "unresolved"})
         self.assertNotIn("deadline_audit_error", live)
         self.assertEqual(live, joined)
         altered = {**failed, "intent": {**failed["intent"], "stdin_sha256": "0" * 64}}
@@ -1281,6 +1481,7 @@ def load_tests(loader, tests, pattern):
                                BootstrapPreintentRetryTests("test_auto_status_must_guard_bootstrap_import_against_inherited_exclusion"),
                                BootstrapPreintentRetryTests("test_auto_status_never_rebinds_after_observation_or_diagnosis_failure"),
                                BootstrapPreintentRetryTests("test_auto_status_guards_diagnosis_import_before_loading_it"),
+                               BootstrapPreintentRetryTests("test_auto_status_fallback_retains_multiple_active_attempts"),
                                BootstrapPreintentRetryTests("test_import_failures_require_reconciliation"),
                                BootstrapPreintentRetryTests("test_legacy_contract_change_during_observation_requires_reconciliation"),
                                BootstrapPreintentRetryTests("test_receipt_honors_adopted_contract_policy_before_observing_controller"),
@@ -1288,6 +1489,8 @@ def load_tests(loader, tests, pattern):
                                BootstrapPreintentRetryTests("test_receipt_response_with_contract_preserves_startup_failure"),
                                BootstrapPreintentRetryTests("test_receipt_alone_does_not_authorize_an_unobserved_start"),
                                BootstrapPreintentRetryTests("test_receipt_contract_change_during_status_requires_reconciliation"),
+                               BootstrapPreintentRetryTests("test_conflicting_completed_response_exposes_observed_controller_stage"),
+                               BootstrapPreintentRetryTests("test_conflicting_completed_response_observes_busy_control_lock"),
                                BootstrapPreintentRetryTests("test_receipt_contract_change_during_running_controller_observation_is_rejected"),
                                BootstrapPreintentRetryTests("test_controller_observation_error_is_not_hidden_by_later_completed_observation"),
                                BootstrapPreintentRetryTests("test_missing_output_after_inspection_requires_reconciliation"),

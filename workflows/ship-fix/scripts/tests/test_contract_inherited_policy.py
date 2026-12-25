@@ -436,6 +436,37 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
             self.assertEqual("finished", observed["observation"]["status"])
         self.assertFalse((directory / "historical-worker-binding.json").exists())
 
+    def test_status_reconciles_real_finished_worker_only_with_original_binding(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        journal = supervisor.journal
+        diagnosis = supervisor.load("status_diagnosis")
+        result = {"status": "interrupted", "last_result": {"status": "running", "stage": "gates",
+                  "repo": "api", "phase_id": "bound-test"}}
+        budget = {"status": "valid", "used_passes": 0, "limit": 2, "remaining_passes": 2}
+        with workflow.state.controller_binding.scope(path, (), expected):
+            worker = journal.start_worker(directory, "bound-test", [sys.executable, "-c", "pass"],
+                                          self.repo.resolve(), policy_contract=str(path))
+            worker.wait(timeout=20)
+            self.assertEqual("finished", journal.inspect_current(directory, "bound-test")["status"])
+            with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+                diagnostic = diagnosis.attach_budget(result, str(path), supervisor.workflow, journal, supervisor.runtime)["diagnosis"]
+            self.assertEqual("resume", diagnostic["next_action"])
+            self.assertEqual("bound-test", diagnostic["settled_operations"][0]["recorded"]["operation"])
+        with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+            diagnostic = diagnosis.attach_budget(result, str(path), supervisor.workflow, journal, supervisor.runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
+        binding = directory / "bound-test-worker-binding.json"
+        binding.write_text('{}')
+        with workflow.state.controller_binding.scope(path, (), expected), \
+             patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+            diagnostic = diagnosis.attach_budget(result, str(path), supervisor.workflow, journal, supervisor.runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("binding could not be verified", diagnostic["operation_binding_error"])
+
     def test_new_sidecar_cannot_retroactively_bind_historical_result(self):
         path = Path(self.contract).resolve()
         expected = workflow.sha(path)

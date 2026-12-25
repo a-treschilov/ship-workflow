@@ -65,6 +65,257 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("observe", diagnostic["next_action"])
         self.assertEqual(unresolved, diagnostic["evidence"]["unresolved_operations"])
 
+    def test_interrupted_controller_observes_recorded_live_operation(self):
+        for status in ("interrupted", "stopped", "blocked"):
+            with self.subTest(status=status):
+                result = {"status": status, "last_result": {"stage": "gates", "repo": "api",
+                          "phase_id": "gate-1", "observation": {"status": "running"}}}
+                diagnostic = diagnosis.attach(result)["diagnosis"]
+                self.assertEqual("observe", diagnostic["next_action"])
+                self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+                self.assertEqual({"stage": "gates", "repo": "api", "phase_id": "gate-1"},
+                                 diagnostic["active_operations"][0]["scope"])
+                result["last_result"].pop("observation")
+                result["last_result"]["status"] = "running"
+                diagnostic = diagnosis.attach(result)["diagnosis"]
+                self.assertEqual("observe", diagnostic["next_action"])
+                self.assertEqual(("phase", "gate-1"),
+                                 (diagnostic["active_operations"][0]["kind"], diagnostic["active_operations"][0]["operation"]))
+                for reason in ("Check worker lock is busy", "Slice check worker lock is busy"):
+                    result["last_result"] = {"status": "running", "reason": reason}
+                    diagnostic = diagnosis.attach(result)["diagnosis"]
+                    self.assertEqual("observe", diagnostic["next_action"])
+                    self.assertEqual(reason, diagnostic["active_operations"][0]["reason"])
+        result = {"status": "uncertain", "stage": "bootstrap", "phase_id": "bootstrap-1",
+                  "reconciliation_required": True, "reason": "Bootstrap worker outcome requires reconciliation"}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("bootstrap-1", diagnostic["active_operations"][0]["operation"])
+        result["reason"] = "Bootstrap output requires reconciliation: invalid output"
+        self.assertEqual("inspect-evidence", diagnosis.attach(result)["diagnosis"]["next_action"])
+
+    def test_conflicting_controller_and_multiple_attempts_keep_active_provenance(self):
+        result = {"status": "uncertain", "stage": "bootstrap", "reconciliation_required": True,
+                  "unresolved_operations": [{"operation": "bootstrap-1", "observation": {"status": "running"}},
+                                            {"operation": "bootstrap-2", "error": "Worker outcome is unconfirmed"}],
+                  "controller_observations": [{"operation": "bootstrap-3", "controller": {
+                      "status": "uncertain", "last_result": {"status": "running", "stage": "gates",
+                                                                    "repo": "api", "phase_id": "gate-1"}}}]}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        active = diagnostic["active_operations"]
+        self.assertEqual({"bootstrap-1", "bootstrap-2"},
+                         {item["operation"] for item in active if item["kind"] == "unresolved"})
+        controller = next(item for item in active if item.get("bootstrap_operation") == "bootstrap-3")
+        self.assertEqual("gate-1", controller["operation"])
+        self.assertEqual({"stage": "gates", "repo": "api", "phase_id": "gate-1"}, controller["scope"])
+        result["unresolved_operations"] = []
+        result["controller_observations"][0]["controller"] = {"status": "uncertain", "phase_id": "gate-1",
+            "observation": {"status": "uncertain", "process": {"status": "exited"}}}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertNotIn("active_operations", diagnostic)
+
+    def test_bootstrap_operation_is_not_inspected_as_controller_operation(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {}}
+        result = {"status": "blocked", "stage": "bootstrap", "phase_id": "bootstrap-1",
+                  "contract_path": "/run/contract.json", "bootstrap_response": {"status": "blocked"},
+                  "controller_observation": {"status": "not-started"}}
+        diagnostic = diagnosis.attach_budget(result, result["contract_path"], workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("bootstrap", diagnostic["operation_source"])
+        self.assertEqual("bootstrap-1", diagnostic["operation"])
+        journal.inspect.assert_not_called()
+        result.pop("stage")
+        diagnostic = diagnosis.attach_budget(result, result["contract_path"], workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("bootstrap", diagnostic["operation_source"])
+        journal.inspect.assert_not_called()
+        result["blocker"] = "probe"
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 1}}
+        ledger, spec = Mock(), Mock()
+        ledger.history.return_value = []
+        with patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+            diagnostic = diagnosis.attach_budget(result, result["contract_path"], workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        journal.inspect.assert_not_called()
+
+    def test_interrupted_controller_reconciles_only_the_confirmed_operation(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {}}
+        workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0, "limit": 2,
+                                                       "remaining_passes": 2}
+        binding = {"contract_path": "/run/contract.json", "contract_sha256": "a" * 64}
+        runtime.state.controller_binding.current.return_value = binding
+        journal.inspect_current.side_effect = lambda *_: journal.inspect.return_value
+        result = {"status": "interrupted", "last_result": {"status": "running", "stage": "gates",
+                  "repo": "api", "phase_id": "gate-1"}}
+        result["last_result"]["observation"] = {"status": "absent"}
+        journal.inspect.return_value = {"status": "absent"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("record is absent", diagnostic["operation_binding_error"])
+        result["last_result"]["observation"] = {"status": "finished"}
+        journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
+        runtime.state.controller_binding.current.return_value = None
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
+        runtime.state.controller_binding.current.return_value = binding
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("resume", diagnostic["next_action"])
+        result["last_result"].pop("observation")
+        journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("resume", diagnostic["next_action"])
+        self.assertNotIn("active_operations", diagnostic)
+        self.assertEqual("gate-1", diagnostic["settled_operations"][0]["recorded"]["operation"])
+        runtime.state.controller_binding.current.return_value = None
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
+        self.assertNotIn("settled_operations", diagnostic)
+        runtime.state.controller_binding.current.return_value = binding
+        journal.inspect_current.side_effect = None
+        journal.inspect_current.return_value = {"status": "uncertain", "binding_status": "unverified"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("binding could not be verified", diagnostic["operation_binding_error"])
+        journal.inspect_current.side_effect = lambda *_: journal.inspect.return_value
+        journal.inspect.return_value = {"status": "absent"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("record is absent", diagnostic["operation_binding_error"])
+        journal.inspect.return_value = {"status": "uncertain", "process": {"status": "exited"}}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        result["unresolved_operations"] = [{"operation": "bootstrap-2", "observation": {"status": "running"}}]
+        journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("bootstrap-2", diagnostic["active_operations"][0]["operation"])
+        result.pop("unresolved_operations")
+        same = {"operation": "bootstrap-1", "controller": {"status": "uncertain", "contract_path": "/run/contract.json",
+                "controller_contract_sha256": "a" * 64,
+                "last_result": {"status": "running", "stage": "gates", "repo": "api", "phase_id": "gate-1"}}}
+        result["controller_observations"] = [same]
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual(1, len(diagnostic["settled_operations"]))
+        self.assertEqual("bootstrap-1", diagnostic["active_operations"][0]["bootstrap_operation"])
+        same["controller"]["last_result"]["observation"] = {"status": "running"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertTrue(any(item["kind"] == "observation" for item in diagnostic["active_operations"]))
+        same["controller"]["last_result"]["dependency_observation"] = {"status": "running", "operation": "gate-1"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertTrue(any(item["kind"] == "dependency_observation" for item in diagnostic["active_operations"]))
+        other = {"operation": "bootstrap-2", "controller": {**same["controller"], "contract_path": "/other/contract.json"}}
+        result["controller_observations"].append(other)
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual({"bootstrap-1", "bootstrap-2"},
+                         {item["bootstrap_operation"] for item in diagnostic["active_operations"]})
+        result["controller_observations"].pop()
+        other = {"operation": "bootstrap-2", "controller": {**same["controller"], "controller_contract_sha256": "b" * 64}}
+        result["controller_observations"].append(other)
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual({"bootstrap-1", "bootstrap-2"},
+                         {item["bootstrap_operation"] for item in diagnostic["active_operations"]})
+        result.pop("controller_observations")
+        result["last_result"] = {"status": "uncertain", "reason": "Supervisor control operation is in progress",
+                                 "last_result": result["last_result"]}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("controller-control", diagnostic["active_operations"][0]["kind"])
+
+    def test_conflicting_bootstrap_response_retains_controller_diagnosis(self):
+        observed = {"status": "blocked", "stage": "gates", "repo": "api", "slice_id": "a",
+                    "phase_id": "gate-1", "reason": "service unavailable", "diagnostic_path": "/run/stderr",
+                    "technical_retries_used": 1, "technical_retries_limit": 2}
+        result = {"status": "uncertain", "stage": "bootstrap", "reconciliation_required": True,
+                  "reason": "Completed bootstrap response conflicts with controller observation",
+                  "bootstrap_response": {"status": "completed"}, "controller_observation": observed}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual(("gates", "api", "a", "gate-1"),
+                         tuple(diagnostic[key] for key in ("stage", "repo", "slice_id", "operation")))
+        self.assertEqual(result["reason"], diagnostic["reason"])
+        self.assertEqual("service unavailable", diagnostic["operation_reason"])
+        self.assertEqual("service unavailable", diagnostic["controller_reason"])
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnostic["budgets"]["technical_retries"])
+        self.assertEqual("/run/stderr", diagnostic["evidence"]["diagnostic_path"])
+        self.assertEqual(observed, diagnostic["evidence"]["controller_observation"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        result["controller_observation"] = {"status": "not-started"}
+        self.assertEqual("bootstrap", diagnosis.attach(result)["diagnosis"]["stage"])
+        result["controller_observation"] = {"status": "uncertain", "unresolved_operations": [
+            {"operation": "gate-1", "error": "Worker outcome is unconfirmed"}]}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("gate-1", diagnostic["evidence"]["unresolved_operations"][0]["operation"])
+        for key in ("observation", "dependency_observation"):
+            with self.subTest(key=key):
+                result["controller_observation"] = {"status": "uncertain", "last_result": {
+                    "stage": "gates", key: {"status": "running"}}}
+                self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+                result["controller_observation"]["last_result"][key] = {"status": "uncertain", "process": {"status": "exited"}}
+                self.assertEqual("inspect-evidence", diagnosis.attach(result)["diagnosis"]["next_action"])
+        result["unresolved_operations"] = [{"operation": "bootstrap-1", "error": "outer evidence missing"}]
+        result["controller_observation"] = {"status": "uncertain", "unresolved_operations": [
+            {"operation": "gate-1", "error": "Worker outcome is unconfirmed"}]}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual(["bootstrap-1", "gate-1"],
+                         [item["operation"] for item in diagnostic["evidence"]["unresolved_operations"]])
+        result.pop("unresolved_operations")
+        result["controller_observation"] = {"status": "blocked", "reason": "guard retry limit reached",
+                                            "last_result": {"stage": "gates", "reason": "service unavailable"}}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual(result["reason"], diagnostic["reason"])
+        self.assertEqual("guard retry limit reached", diagnostic["controller_reason"])
+        self.assertEqual("service unavailable", diagnostic["operation_reason"])
+        result["controller_observation"] = {"status": "blocked", "stage": "gates", "repo": "api",
+                                            "phase_id": "gate-1", "reason": "guard retry limit reached",
+                                            "technical_retries_used": 1, "technical_retries_limit": 2,
+                                            "last_result": {"status": "blocked", "reason": "older result"}}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual(("gates", "api", "gate-1"),
+                         tuple(diagnostic[key] for key in ("stage", "repo", "operation")))
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnostic["budgets"]["technical_retries"])
+        self.assertEqual("guard retry limit reached", diagnostic["operation_reason"])
+        self.assertEqual("older result", diagnostic["last_result_reason"])
+        result["controller_observation"]["last_result"]["phase_id"] = "prior-gate"
+        result["controller_observation"]["diagnostic_path"] = "/run/gate-1"
+        result["controller_observation"]["last_result"]["diagnostic_path"] = "/run/prior-gate"
+        result["controller_observation"]["last_result"]["dependency_observation"] = {
+            "status": "running", "operation": "probe-after"}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("gate-1", diagnostic["operation"])
+        self.assertEqual("probe-after", diagnostic["active_operations"][0]["operation"])
+        self.assertEqual(2, diagnostic["active_operations"][0]["layer"])
+        self.assertEqual("prior-gate", diagnostic["active_operations"][0]["scope"]["phase_id"])
+        self.assertEqual("/run/gate-1", diagnostic["evidence"]["diagnostic_path"])
+        self.assertEqual("/run/prior-gate", diagnostic["recorded_contexts"][-1]["evidence"]["diagnostic_path"])
+        result["controller_observation"]["last_result"]["phase_id"] = "prior-gate"
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual(("gates", "api", "gate-1"),
+                         tuple(diagnostic[key] for key in ("stage", "repo", "operation")))
+        self.assertEqual("prior-gate", diagnostic["recorded_contexts"][-1]["phase_id"])
+        self.assertEqual("guard retry limit reached", diagnostic["operation_reason"])
+        self.assertEqual("older result", diagnostic["last_result_reason"])
+        result["controller_observation"] = {"status": "blocked", "phase_id": "gate-1", "reason": "guard failed",
+                                            "last_result": {"reason": "older result"}}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertIsNone(diagnostic["stage"])
+        self.assertEqual("gate-1", diagnostic["operation"])
+        self.assertEqual("guard failed", diagnostic["operation_reason"])
+        self.assertEqual("older result", diagnostic["recorded_contexts"][-1]["reason"])
+        result["controller_observation"] = {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+
     def test_deadline_is_loaded_from_original_scheduler_binding(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()
         workflow.contract.return_value = {"autonomy": {"deadline_seconds": 3600}}
@@ -334,6 +585,17 @@ class StatusDiagnosisTests(unittest.TestCase):
                  patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
                 diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
             self.assertEqual(action, diagnostic["next_action"])
+        bootstrap_result = {**result, "stage": "bootstrap", "phase_id": "bootstrap-1",
+                            "bootstrap_response": {"status": "blocked"}, "controller_observation": {"status": "not-started"}}
+        for observed, action in (({"status": "absent"}, "inspect-evidence"), ({"status": "running"}, "observe")):
+            journal.inspect.reset_mock()
+            journal.inspect.return_value = observed
+            with self.subTest(bootstrap=observed), \
+                 patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                 patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                diagnostic = diagnosis.attach_budget(bootstrap_result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual(action, diagnostic["next_action"])
+            journal.inspect.assert_called_once_with(Path("/run/operations"), "after-1")
 
     def test_inaccessible_operation_does_not_offer_recovery(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()

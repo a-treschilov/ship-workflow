@@ -5,20 +5,28 @@ import importlib.util
 from datetime import datetime, timedelta, timezone
 
 
-def describe(result):
-    """Return a stable diagnostic projection of the recorded observation."""
-    detail = result
-    deadlines = []
-    deadline_audit_error = None
-    while True:
-        for key in ("deadline_at", "bootstrap_deadline_at"):
-            if key in detail:
-                deadlines.append(detail[key])
-        if detail.get("deadline_audit_error"):
-            deadline_audit_error = str(detail["deadline_audit_error"])
-        if not isinstance(detail.get("last_result"), dict):
-            break
-        detail = detail["last_result"]
+EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
+                 "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
+                 "dependency_observation", "check_id", "blocker", "failed_phase_id", "attribution_path",
+                 "attribution_sha256", "routing", "reservation_path", "authorization_path", "authorization_sha256",
+                 "handoff_observations", "handoff_path", "handoff_sha256", "diagnostic_path", "descriptor_path",
+                 "controller_recovery_path", "gate_path", "publication_path", "unresolved_operations",
+                 "controller_observations", "bootstrap_target_receipt", "bootstrap_response", "bootstrap_observation",
+                 "controller_observation")
+WRAPPER_EVIDENCE_KEYS = ("unresolved_operations", "controller_observations", "bootstrap_target_receipt",
+                         "bootstrap_response", "bootstrap_observation", "controller_observation")
+
+
+def unconfirmed_observation(observation):
+    if not isinstance(observation, dict):
+        return False
+    process = observation.get("process")
+    process_status = process.get("status") if isinstance(process, dict) else None
+    return (process_status == "running" or
+            (observation.get("status") in {"running", "uncertain"} and process_status != "exited"))
+
+
+def recorded_budgets(detail):
     budgets = {}
     for name in ("technical_retries", "scope_reconciliation_retries",
                  "preflight_recovery_retries", "recovery_retries", "controller_retries"):
@@ -27,33 +35,155 @@ def describe(result):
             budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
     precheck = detail.get("precheck")
     if isinstance(precheck, dict):
-        used, limit = precheck.get("used_passes"), precheck.get("limit")
-        remaining = precheck.get("remaining_passes")
+        used, limit, remaining = precheck.get("used_passes"), precheck.get("limit"), precheck.get("remaining_passes")
         if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
             budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
         gate = precheck.get("gate_fix_budget")
         if isinstance(gate, dict):
-            used = gate.get("cumulative_used_attempts")
-            limit = gate.get("limit")
-            remaining = gate.get("remaining_attempts")
+            used, limit, remaining = gate.get("cumulative_used_attempts"), gate.get("limit"), gate.get("remaining_attempts")
             if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
                 budgets["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+    return budgets
+
+
+def additional_active_operations(layers):
+    """Retain live unresolved attempts and nested controller provenance."""
+    active = []
+    for index, layer in enumerate(layers):
+        unresolved = layer.get("unresolved_operations")
+        if isinstance(unresolved, list):
+            for item in unresolved:
+                if isinstance(item, dict) and (item.get("error") == "Worker outcome is unconfirmed"
+                                               or unconfirmed_observation(item.get("observation"))):
+                    active.append({"layer": index, "kind": "unresolved", "operation": item.get("operation"),
+                                   "observation": item.get("observation"), "reason": item.get("error")})
+        controllers = layer.get("controller_observations")
+        if not isinstance(controllers, list):
+            continue
+        for entry in controllers:
+            if not isinstance(entry, dict):
+                continue
+            node, seen, depth = entry.get("controller"), set(), 0
+            controller_contract = node.get("contract_path") if isinstance(node, dict) else None
+            controller_digest = node.get("controller_contract_sha256") if isinstance(node, dict) else None
+            while isinstance(node, dict):
+                if id(node) in seen or depth >= 256:
+                    active.append({"layer": index, "kind": "unverified-controller", "operation": None,
+                                   "bootstrap_operation": entry.get("operation")})
+                    break
+                seen.add(id(node))
+                scope = {name: node[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in node}
+                def add(kind, operation, observation=None, reason=None):
+                    active.append({"layer": index, "controller_layer": depth, "kind": kind, "operation": operation,
+                                   "bootstrap_operation": entry.get("operation"), "controller_contract": controller_contract,
+                                   "controller_contract_sha256": controller_digest, "scope": scope,
+                                   "observation": observation, "reason": reason})
+                for key in ("observation", "dependency_observation"):
+                    observation = node.get(key)
+                    if unconfirmed_observation(observation):
+                        add(key, observation.get("operation") or node.get("phase_id"), observation)
+                items = node.get("unresolved_operations")
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and (item.get("error") == "Worker outcome is unconfirmed"
+                                                       or unconfirmed_observation(item.get("observation"))):
+                            add("unresolved", item.get("operation"), item.get("observation"), item.get("error"))
+                if node.get("status") in {"running", "stopping"}:
+                    add("controller-phase" if depth and node.get("phase_id") else "controller", node.get("phase_id"))
+                elif (node.get("status") == "uncertain" and
+                      ((isinstance(node.get("phase_id"), str) and
+                        not (isinstance(node.get("observation"), dict)
+                             and isinstance(node["observation"].get("process"), dict)
+                             and node["observation"]["process"].get("status") == "exited"))
+                       or node.get("reason") == "Supervisor control operation is in progress")):
+                    add("controller", node.get("phase_id"), reason=node.get("reason"))
+                nested = node.get("last_result")
+                if not isinstance(nested, dict):
+                    nested = node.get("controller_observation")
+                node, depth = nested, depth + 1
+    return active
+
+
+def describe(result):
+    """Return a stable diagnostic projection of the recorded observation."""
+    detail = result
+    layers = []
+    deadlines = []
+    deadline_audit_error = None
+    controller_reason = None
+    while True:
+        layers.append(detail)
+        for key in ("deadline_at", "bootstrap_deadline_at"):
+            if key in detail:
+                deadlines.append(detail[key])
+        if detail.get("deadline_audit_error"):
+            deadline_audit_error = str(detail["deadline_audit_error"])
+        nested = detail.get("last_result")
+        response = detail.get("bootstrap_response")
+        if (not isinstance(nested, dict) and detail.get("stage") == "bootstrap"
+                and detail.get("status") in {"running", "uncertain"} and isinstance(response, dict)
+                and response.get("status") == "completed"):
+            nested = detail.get("controller_observation")
+            if isinstance(nested, dict) and nested.get("reason"):
+                controller_reason = nested["reason"]
+        if not isinstance(nested, dict):
+            break
+        detail = nested
+    # Never combine a phase or its counters with a repository from another record.
+    scope_keys = ("stage", "repo", "slice_id", "phase_id")
+    context_layer, detail = max(enumerate(layers), key=lambda item: (sum(item[1].get(key) is not None for key in scope_keys), item[0]))
+    budgets = recorded_budgets(detail)
+    contexts = [{"layer": index, **{key: layer[key] for key in scope_keys if layer.get(key) is not None},
+                 **({"reason": layer["reason"]} if layer.get("reason") else {}), "budgets": recorded_budgets(layer),
+                 "evidence": {key: layer[key] for key in EVIDENCE_KEYS if key in layer and key not in WRAPPER_EVIDENCE_KEYS}}
+                for index, layer in enumerate(layers)
+                if (any(layer.get(key) is not None for key in scope_keys) or layer.get("reason") or recorded_budgets(layer)
+                    or any(key in layer for key in EVIDENCE_KEYS if key not in WRAPPER_EVIDENCE_KEYS))]
+    last_result_reason = next((layer["reason"] for layer in reversed(layers[1:]) if layer.get("reason")), None)
     status = result.get("status")
+    unresolved_lists = [layer["unresolved_operations"] for layer in layers
+                        if isinstance(layer.get("unresolved_operations"), list)]
+    unresolved = [item for entries in unresolved_lists for item in entries]
+    unconfirmed = any(isinstance(item, dict) and
+                      (item.get("error") == "Worker outcome is unconfirmed"
+                       or unconfirmed_observation(item.get("observation"))) for item in unresolved)
+    unconfirmed = unconfirmed or any(unconfirmed_observation(layer.get(key))
+                                     for layer in layers for key in ("observation", "dependency_observation"))
+    busy_controls = [(index, layer) for index, layer in enumerate(layers)
+                     if layer.get("status") in {"running", "stopping", "uncertain"}
+                     and layer.get("reason") == "Supervisor control operation is in progress"]
+    unconfirmed = unconfirmed or bool(busy_controls)
+    bare_operations = [(index, layer) for index, layer in enumerate(layers)
+                       if (index > 0 or layer.get("status") == "running" or layer.get("reason") in
+                           {"Bootstrap worker outcome requires reconciliation", "Bootstrap worker has no confirmed terminal evidence"})
+                       and layer.get("status") in {"running", "uncertain"} and isinstance(layer.get("phase_id"), str)
+                       and not isinstance(layer.get("observation"), dict)
+                       and not isinstance(layer.get("dependency_observation"), dict)]
+    unconfirmed = unconfirmed or bool(bare_operations)
+    busy_locks = [(index, layer) for index, layer in enumerate(layers)
+                  if layer.get("status") == "running" and layer.get("reason") in
+                  {"Check worker lock is busy", "Slice check worker lock is busy"}]
+    unconfirmed = unconfirmed or bool(busy_locks)
+    active_operations = [{"layer": index, "kind": key,
+                          "operation": observation.get("operation") or layer.get("phase_id"),
+                          "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
+                          "observation": observation}
+                         for index, layer in enumerate(layers) for key in ("observation", "dependency_observation")
+                         if isinstance((observation := layer.get(key)), dict) and unconfirmed_observation(observation)]
+    active_operations.extend({"layer": index, "kind": "phase", "operation": layer["phase_id"],
+                              "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
+                              "observation": None} for index, layer in bare_operations)
+    active_operations.extend({"layer": index, "kind": "worker-lock", "operation": layer.get("phase_id"),
+                              "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
+                              "reason": layer["reason"], "observation": None} for index, layer in busy_locks)
+    active_operations.extend({"layer": index, "kind": "controller-control", "operation": None,
+                              "reason": layer["reason"], "observation": None} for index, layer in busy_controls)
+    additional = additional_active_operations(layers)
+    active_operations.extend(additional)
+    unconfirmed = unconfirmed or bool(additional)
     if status in {"running", "stopping", "uncertain"}:
         action = "observe"
         if status == "uncertain" and result.get("reconciliation_required"):
-            unresolved = result.get("unresolved_operations", [])
-            if not isinstance(unresolved, list):
-                unresolved = []
-            unconfirmed = any(isinstance(item, dict) and
-                              (item.get("error") == "Worker outcome is unconfirmed"
-                               or (isinstance(item.get("observation"), dict)
-                                   and ((isinstance(item["observation"].get("process"), dict)
-                                         and item["observation"]["process"].get("status") == "running")
-                                        or (item["observation"].get("status") in {"running", "uncertain"}
-                                            and (not isinstance(item["observation"].get("process"), dict)
-                                                 or item["observation"]["process"].get("status") != "exited")))))
-                              for item in unresolved)
             if not unconfirmed:
                 action = "inspect-evidence"
     elif status in {"stopped", "interrupted"}:
@@ -64,15 +194,8 @@ def describe(result):
         action = "none"
     else:
         action = "inspect-evidence"
-    evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
-                     "repairable_failures", "diagnostic", "failure", "digest", "precheck",
-                     "scenario_observation", "dependency_observation", "check_id", "blocker",
-                     "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
-                     "reservation_path", "authorization_path", "authorization_sha256",
-                     "handoff_observations", "handoff_path", "handoff_sha256",
-                     "diagnostic_path", "descriptor_path", "controller_recovery_path",
-                     "gate_path", "publication_path", "unresolved_operations", "controller_observations",
-                     "bootstrap_target_receipt", "bootstrap_response", "bootstrap_observation", "controller_observation")
+    if status != "completed" and unconfirmed:
+        action = "observe"
     observation = detail.get("observation")
     operation_status = observation.get("status") if isinstance(observation, dict) else detail.get("phase_status")
     operation = detail.get("phase_id")
@@ -80,18 +203,36 @@ def describe(result):
     if isinstance(dependency, dict) and dependency.get("status") in {"running", "uncertain"}:
         operation, operation_status = dependency.get("operation"), dependency["status"]
     stage = detail.get("stage")
-    if stage is None and result.get("bootstrap_dir") and not result.get("contract_path"):
+    if stage is None and detail is result and result.get("bootstrap_dir") and not result.get("contract_path"):
         stage = "bootstrap"
+    operation_source = ("bootstrap" if stage == "bootstrap" or
+                        (detail is result and isinstance(result.get("bootstrap_response"), dict)
+                         and isinstance(result.get("controller_observation"), dict)
+                         and result["controller_observation"].get("status") == "not-started") else "controller")
     reason = result.get("reason") or detail.get("reason")
     if not reason and detail.get("phase_status") in {"failed", "blocked", "interrupted"}:
         reason = "Phase " + detail["phase_status"]
+    evidence = {key: detail[key] for key in EVIDENCE_KEYS if key in detail}
+    for key in WRAPPER_EVIDENCE_KEYS:
+        if key not in evidence:
+            for layer in reversed(layers):
+                if key in layer:
+                    evidence[key] = layer[key]
+                    break
+    if len(unresolved_lists) > 1:
+        evidence["unresolved_operations"] = unresolved
     return {"schema_version": 1, "stage": stage, "repo": detail.get("repo"),
             "slice_id": detail.get("slice_id"), "lifecycle_status": detail.get("lifecycle_status"),
             "operation": operation,
+            "operation_source": operation_source,
+            "context_layer": context_layer,
             "operation_status": operation_status, "reason": reason,
             "operation_reason": detail.get("reason"),
-            "evidence": {key: detail[key] if key in detail else result[key]
-                         for key in evidence_keys if key in detail or key in result},
+            **({"controller_reason": controller_reason} if controller_reason is not None else {}),
+            **({"last_result_reason": last_result_reason} if last_result_reason is not None else {}),
+            **({"recorded_contexts": contexts} if len(contexts) > 1 else {}),
+            **({"active_operations": active_operations} if active_operations else {}),
+            "evidence": evidence,
             "observation": observation, "budgets": budgets,
             "deadline_at": deadlines[0] if deadlines else None, "deadline_observations": deadlines, "next_action": action,
             **({"deadline_audit_error": deadline_audit_error} if deadline_audit_error else {})}
@@ -99,6 +240,42 @@ def describe(result):
 
 def attach(result):
     return enforce_deadline({**result, "diagnosis": describe(result)})
+
+
+def matching_activity(diagnostic, identifier):
+    return [item for item in diagnostic.get("active_operations", []) if item.get("operation") == identifier
+            and item.get("layer") == diagnostic.get("context_layer") and "bootstrap_operation" not in item
+            and item.get("kind") in {"phase", "observation", "dependency_observation", "worker-lock"}]
+
+
+def reconcile_activity(result, diagnostic, matched, observation):
+    """Replace a stale observation only for the currently inspected operation."""
+    status = observation.get("status")
+    process = observation.get("process")
+    exited = status == "uncertain" and isinstance(process, dict) and process.get("status") == "exited"
+    if status != "finished" and not exited:
+        return
+    if not matched:
+        return
+    active = diagnostic.get("active_operations", [])
+    remaining = [item for item in active if item not in matched]
+    diagnostic["settled_operations"] = [{"recorded": item, "current_observation": observation} for item in matched]
+    if remaining:
+        diagnostic["active_operations"] = remaining
+        return
+    diagnostic.pop("active_operations", None)
+    if result.get("status") in {"running", "stopping", "completed"}:
+        return
+    diagnostic["next_action"] = ("resume" if status == "finished" and result.get("status") in {"stopped", "interrupted"}
+                                 else "inspect-evidence")
+
+
+def require_activity_inspection(result, diagnostic, matched, message):
+    """Do not treat a missing or unbound operation as confirmed complete."""
+    diagnostic["operation_binding_error"] = message
+    remaining = [item for item in diagnostic.get("active_operations", []) if item not in matched]
+    if not remaining and result.get("status") not in {"running", "stopping", "completed"}:
+        diagnostic["next_action"] = "inspect-evidence"
 
 
 def enforce_deadline(result):
@@ -180,7 +357,7 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
     repo = diagnostic.get("repo")
     identifier = diagnostic.get("operation")
     operation_unavailable = False
-    if contract and identifier and journal is not None and runtime is not None:
+    if contract and identifier and diagnostic.get("operation_source") != "bootstrap" and journal is not None and runtime is not None:
         try:
             operations = Path(contract).parent / "operations"
             journal.validate_identifier(identifier)
@@ -190,6 +367,52 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             observation = journal.inspect(operations, identifier)
             diagnostic["operation_status"] = observation.get("status")
             diagnostic["current_operation"] = observation
+            try:
+                binding = runtime.state.controller_binding.current()
+            except (AttributeError, TypeError):
+                binding = None
+            digest = binding.get("contract_sha256") if isinstance(binding, dict) else None
+            bound = (isinstance(binding, dict) and binding.get("contract_path") == str(contract)
+                     and isinstance(digest, str) and len(digest) == 64
+                     and all(char in "0123456789abcdef" for char in digest))
+            matched = matching_activity(diagnostic, identifier)
+            process = observation.get("process")
+            terminal = (observation.get("status") == "finished" or
+                        (observation.get("status") == "uncertain" and isinstance(process, dict)
+                         and process.get("status") == "exited"))
+            if terminal or observation.get("status") == "absent":
+                try:
+                    if observation.get("status") == "absent":
+                        raise ValueError("Current operation record is absent; outcome requires evidence inspection")
+                    if not bound:
+                        raise ValueError("Current controller binding is unavailable")
+                    checked = journal.inspect_current(operations, identifier)
+                    if not isinstance(checked, dict) or checked.get("binding_status") == "unverified":
+                        raise ValueError("Current operation binding could not be verified")
+                    diagnostic["current_operation"] = checked
+                    diagnostic["operation_status"] = checked.get("status")
+                    if checked.get("status") == "running":
+                        diagnostic["next_action"] = "observe"
+                    else:
+                        checked_process = checked.get("process")
+                        checked_terminal = (checked.get("status") == "finished" or
+                                            (checked.get("status") == "uncertain" and isinstance(checked_process, dict)
+                                             and checked_process.get("status") == "exited"))
+                        if not checked_terminal:
+                            raise ValueError("Current operation outcome could not be verified")
+                        reconcile_activity(result, diagnostic, matched, checked)
+                        if checked.get("status") == "uncertain":
+                            operation_unavailable = True
+                            if diagnostic["next_action"] not in {"observe", "none"}:
+                                diagnostic["next_action"] = "inspect-evidence"
+                except (OSError, ValueError, TypeError, AttributeError) as error:
+                    operation_unavailable = True
+                    if matched:
+                        require_activity_inspection(result, diagnostic, matched, str(error))
+                    else:
+                        diagnostic["operation_binding_error"] = str(error)
+                        if diagnostic["next_action"] not in {"observe", "none"}:
+                            diagnostic["next_action"] = "inspect-evidence"
             if (observation.get("status") == "running"
                     or (observation.get("status") == "uncertain"
                         and observation.get("process", {}).get("status") != "exited")):
@@ -238,12 +461,12 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                         and after.get("process", {}).get("status") != "exited")):
                     diagnostic["next_action"] = "observe"
                 elif (result.get("status") == "blocked" and diagnostic["next_action"] != "observe"
-                      and not operation_unavailable):
+                      and diagnostic.get("operation_source") != "bootstrap" and not operation_unavailable):
                     diagnostic["next_action"] = "recover" if pending[0]["blocker"] == blocker else "inspect-evidence"
                 elif diagnostic["next_action"] not in {"observe", "none"}:
                     diagnostic["next_action"] = "inspect-evidence"
             elif (blocker and result.get("status") == "blocked" and diagnostic["next_action"] != "observe"
-                  and not operation_unavailable):
+                  and diagnostic.get("operation_source") != "bootstrap" and not operation_unavailable):
                 if matching and matching[3] and matching[3]["status"] == "available":
                     diagnostic["next_action"] = "resume"
                 elif len(entries) < limit:

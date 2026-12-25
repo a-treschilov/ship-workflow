@@ -16,6 +16,10 @@
 - Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
+- Preserve the observed controller stage, operation, budgets and evidence in a conflicting bootstrap response,
+  while retaining the conflict reason and reconciliation guidance.
+- Reconcile stale operation activity only against its currently verified controller binding; retain separate
+  bootstrap observations and require evidence inspection for missing or unbound operation records.
 - Bind auto-status observation and budget diagnosis to the same contract and inherited read policy; report a
   failed binding or an unauditable completed result as uncertain.
 - Include retirement and worker-diagnostic evidence when pre-intent slice author or repair launches exhaust
