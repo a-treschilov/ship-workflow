@@ -574,9 +574,14 @@ available; retain the run and its budgets until that capability is available. In
 authorization binds the original user authorization, exact attributed paths, authors and dependency order. The
 scheduler publishes this authorization when its evidence can be safely verified, and reports its path and hash;
 an unverifiable authorization remains blocked. Publishing it does not reserve a repair attempt. A new
-authorization publication records a write-once intent first. If that intent exists but the authorization
+authorization publication records a write-once intent first, including the hash of the exact authorization bytes;
+new autonomous contracts set `autonomy.failed_check_intent_binding` to true to record that version 2 intent binding
+is required. A version 1 intent remains available
+for diagnosis but cannot authorize publication without independently verified version provenance. If an intent exists but the authorization
 cannot be confirmed, the controller reports an uncertain outcome and does not repeat the publication. An existing
-authorization must be revalidated and its containing directory synchronized before it is treated as durable.
+authorization with a missing intent also remains uncertain: absence cannot distinguish an old publication from
+lost evidence. A version 2 intent must match the actual authorization bytes. An existing authorization must be
+revalidated and its containing directory synchronized before it is treated as durable.
 A reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
 the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event. While such a
 reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check

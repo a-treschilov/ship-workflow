@@ -10,6 +10,8 @@
   the original autonomous deadline.
 - Report an unconfirmed or missing recovery operation without restarting it, including after an observation was recorded.
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
+- Bind new scoped failed-check authorization intents to the exact published bytes and record that requirement in
+  new contracts. Report missing, mismatched or unproven legacy publication evidence as uncertain.
 - Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.

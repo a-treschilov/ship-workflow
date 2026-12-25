@@ -582,6 +582,12 @@ The attribution proof refuses inherited exclusions before contract validation. D
 require a policy-safe preliminary contract read, and nested lock derivation, agent task validation and transitive
 recovery adapters need policy-bound filesystem access. Other callers must not treat this partial proof layer as
 sufficient authorization for a failed-check writer.
+The experimental `inspect_existing` authorization observer can compare an existing record with the bound contract,
+original deadline and current histories and attempt to sync its files. Its output is diagnostic only: a process
+that does not honor the cooperative locks can still replace an artifact after an identity check. It cannot resolve
+an uncertain publication, clear the supervisor's reconciliation requirement or authorize a worker. There is no
+CLI for it; do not connect it to resume until a replacement-excluding boundary and an auditable reconciliation
+record have been implemented and tested.
 That preliminary read must bind the exact validated contract bytes to every later contract hash and retain the
 identity of the run directory throughout validation. Reopening the contract for its hash can bind a different
 snapshot, and resolving a parent symlink only once does not prevent subsequent reads from entering another run.

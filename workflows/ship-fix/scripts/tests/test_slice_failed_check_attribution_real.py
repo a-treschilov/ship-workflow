@@ -240,6 +240,185 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         granted = first
         self.assertEqual("authorized", granted["status"])
         self.assertEqual(granted["path"], first_scheduled["authorization_path"])
+        intent_bytes = intent.read_bytes()
+        bound_intent = json.loads(intent_bytes)
+        self.assertEqual(2, bound_intent["schema_version"])
+        self.assertEqual(granted["sha256"], bound_intent["authorization_sha256"])
+        legacy_intent = {key: value for key, value in bound_intent.items() if key != "authorization_sha256"}
+        legacy_intent["schema_version"] = 1
+        try:
+            intent.write_text(json.dumps(legacy_intent))
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "version provenance"):
+                publish_authorization()
+            intent.write_text(json.dumps({**bound_intent, "authorization_sha256": "0" * 64}))
+            with self.assertRaises(authorization.PublicationUncertain):
+                publish_authorization()
+        finally:
+            intent.write_bytes(intent_bytes)
+        published_path = Path(granted["path"])
+        published_bytes = published_path.read_bytes()
+        try:
+            published_path.write_text(json.dumps(granted["record"], indent=2))
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "bytes differ"):
+                publish_authorization()
+        finally:
+            published_path.write_bytes(published_bytes)
+        intent_backup = intent.with_name("test-authorization-intent-backup")
+        try:
+            os.replace(intent, intent_backup)
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "intent is missing"):
+                publish_authorization()
+        finally:
+            if intent_backup.exists():
+                os.replace(intent_backup, intent)
+        original_verify = authorization.verify_historical
+        def replace_intent_during_final_validation(*args, **kwargs):
+            os.replace(intent, intent_backup)
+            intent.write_bytes(intent_bytes)
+            return original_verify(*args, **kwargs)
+        try:
+            with patch.object(authorization, "verify_historical", side_effect=replace_intent_during_final_validation):
+                with self.assertRaisesRegex(authorization.PublicationUncertain, "replaced during publication"):
+                    publish_authorization()
+        finally:
+            if intent_backup.exists():
+                os.replace(intent_backup, intent)
+        value = workflow.contract(self.contract)
+        deadline = schedule.binding(Path(self.contract), value, datetime.now(timezone.utc))
+        contract_sha = attribution.journal.file_sha256(Path(self.contract))
+        def inspect_authorization():
+            return authorization.inspect_existing(
+                self.contract, "api", granted["path"], result["attribution_path"], result["attribution_sha256"],
+                expected_contract_sha256=contract_sha, attribution=attribution)
+        observed_authorization = inspect_authorization()
+        self.assertEqual(granted["sha256"], observed_authorization["sha256"])
+        self.assertEqual(deadline.isoformat(), observed_authorization["deadline_at"])
+        self.assertFalse(observed_authorization["deadline_expired"])
+        self.assertEqual("diagnostic-only", observed_authorization["authority"])
+        late_deadline = datetime.fromisoformat(granted["record"]["at"]) - timedelta(microseconds=1)
+        with patch.object(attribution.journal, "autonomous_deadline", return_value=late_deadline):
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "after the autonomous deadline"):
+                inspect_authorization()
+        contract_bytes = Path(self.contract).read_bytes()
+        acquire_locks = attribution.journal.acquire_repository_locks
+        def change_contract_after_lock_selection(*args, **kwargs):
+            descriptors = acquire_locks(*args, **kwargs)
+            Path(self.contract).write_bytes(contract_bytes + b" ")
+            return descriptors
+        try:
+            with patch.object(attribution.journal, "acquire_repository_locks", side_effect=change_contract_after_lock_selection):
+                with self.assertRaises(authorization.PublicationUncertain):
+                    inspect_authorization()
+        finally:
+            Path(self.contract).write_bytes(contract_bytes)
+        try:
+            with patch.object(attribution.journal, "acquire_repository_locks", side_effect=change_contract_after_lock_selection):
+                with self.assertRaises((ValueError, authorization.PublicationUncertain)):
+                    publish_authorization()
+        finally:
+            Path(self.contract).write_bytes(contract_bytes)
+        original_digest = authorization.contract_digest
+        for target in (1, 2):
+            calls = [0]
+            def swap_during_contract_digest(*args, **kwargs):
+                calls[0] += 1
+                if calls[0] != target:
+                    return original_digest(*args, **kwargs)
+                Path(self.contract).write_bytes(contract_bytes + b" ")
+                try:
+                    return original_digest(*args, **kwargs)
+                finally:
+                    Path(self.contract).write_bytes(contract_bytes)
+            with patch.object(authorization, "contract_digest", side_effect=swap_during_contract_digest):
+                with self.assertRaises((ValueError, authorization.PublicationUncertain)):
+                    publish_authorization()
+            self.assertGreaterEqual(calls[0], target)
+        inherited = ((str(self.repo), ("excluded.txt",)),)
+        with attribution.workflow.state.controller_binding.scope(Path(self.contract), inherited, contract_sha):
+            with self.assertRaisesRegex(ValueError, "inherited read exclusions"):
+                inspect_authorization()
+        raw_contract, _ = attribution.journal.read(Path(self.contract))
+        raw_contract["read_excludes"] = {"api": ["excluded.txt"]}
+        with patch.object(attribution.journal, "read", return_value=(raw_contract, contract_sha)), \
+             patch.object(attribution.workflow, "contract") as validate_contract:
+            with self.assertRaisesRegex(ValueError, "declared read exclusions"):
+                inspect_authorization()
+            validate_contract.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "declared read exclusions"):
+                publish_authorization()
+            validate_contract.assert_not_called()
+        original_exists = attribution.workflow.guarded_exists
+        def absent_authorization(path, value):
+            return False if str(path) == granted["path"] else original_exists(path, value)
+        with patch.object(attribution.workflow, "guarded_exists", side_effect=absent_authorization):
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "not present"):
+                inspect_authorization()
+        self.assertTrue(Path(granted["path"]).exists())
+        original_history = attribution.workflow.history
+        def changed_slice_history(path, *args, **kwargs):
+            rows = original_history(path, *args, **kwargs)
+            if Path(path) == self.run / "api" / "slices" / "a":
+                return rows + [(rows[-1][0], Path(str(rows[-1][1]) + ".new"), rows[-1][2])]
+            return rows
+        with patch.object(attribution.workflow, "history", side_effect=changed_slice_history):
+            with self.assertRaises(authorization.PublicationUncertain):
+                inspect_authorization()
+        original_fsync = os.fsync
+        def fail_file_sync(fd):
+            if os.path.samestat(os.fstat(fd), os.stat(granted["path"])):
+                raise OSError("authorization file durability unknown")
+            return original_fsync(fd)
+        with patch.object(authorization.os, "fsync", side_effect=fail_file_sync):
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "file durability unknown"):
+                inspect_authorization()
+        authorization_path = Path(granted["path"])
+        backup = authorization_path.with_name("test-authorization-backup")
+        def replace_after_directory_sync(fd):
+            result = original_fsync(fd)
+            if (stat.S_ISDIR(os.fstat(fd).st_mode)
+                    and os.path.samestat(os.fstat(fd), os.stat(authorization_path.parent))
+                    and not backup.exists()):
+                payload = authorization_path.read_bytes()
+                os.replace(authorization_path, backup)
+                authorization_path.write_bytes(payload)
+            return result
+        try:
+            with patch.object(authorization.os, "fsync", side_effect=replace_after_directory_sync):
+                with self.assertRaisesRegex(authorization.PublicationUncertain, "replaced"):
+                    inspect_authorization()
+        finally:
+            if backup.exists():
+                os.replace(backup, authorization_path)
+        original_sha = attribution.workflow.guarded_sha
+        synced = [False]
+        def remember_directory_sync(fd):
+            result = original_fsync(fd)
+            if (stat.S_ISDIR(os.fstat(fd).st_mode)
+                    and os.path.samestat(os.fstat(fd), os.stat(authorization_path.parent))):
+                synced[0] = True
+            return result
+        def replace_before_final_hash(path, value):
+            if str(path) == granted["path"] and synced[0] and not backup.exists():
+                payload = authorization_path.read_bytes()
+                os.replace(authorization_path, backup)
+                authorization_path.write_bytes(payload)
+            return original_sha(path, value)
+        try:
+            with patch.object(authorization.os, "fsync", side_effect=remember_directory_sync), \
+                 patch.object(attribution.workflow, "guarded_sha", side_effect=replace_before_final_hash):
+                with self.assertRaisesRegex(authorization.PublicationUncertain, "replaced"):
+                    inspect_authorization()
+        finally:
+            if backup.exists():
+                os.replace(backup, authorization_path)
+        class FutureDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(days=2)
+        with patch.object(authorization, "datetime", FutureDatetime):
+            expired_observation = inspect_authorization()
+        self.assertEqual(deadline.isoformat(), expired_observation["deadline_at"])
+        self.assertTrue(expired_observation["deadline_expired"])
         original_fsync = os.fsync
         def fail_intent_directory_sync(fd):
             if (stat.S_ISDIR(os.fstat(fd).st_mode)

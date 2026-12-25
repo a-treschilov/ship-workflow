@@ -150,7 +150,7 @@ def compile_candidate(project_root, run_dir, workflow, original_request, authori
                 "approved_at": approved_at, "review_fix_limit": 8, "slice_review_fix_limit": 5,
                 "gate_fix_limit": 3, "technical_retries": 3, "scope_reconciliation_retries": 2,
                 "preflight_recovery_retries": 2, "recovery_retries": 2, "deadline_seconds": 86400,
-                "amendment_operation_binding": True}}
+                "amendment_operation_binding": True, "failed_check_intent_binding": True}}
     if needed:
         contract["autonomous_slicing_required"] = list(needed)
     if read_policy["inherited_read_policy"] is not None:

@@ -193,7 +193,7 @@ def validate_autonomy(value, *, state, require):
     fields = {"approved_by", "user_authorization", "approved_at", "review_fix_limit", "slice_review_fix_limit",
               "gate_fix_limit", "technical_retries", "deadline_seconds"}
     optional = {"scope_reconciliation_retries", "preflight_recovery_retries", "recovery_retries",
-                "amendment_operation_binding"}
+                "amendment_operation_binding", "failed_check_intent_binding"}
     require(isinstance(policy, dict) and fields <= set(policy) <= fields | optional,
             "Invalid autonomy authorization")
     require(policy.get("approved_by") == "user", "Autonomy requires user authorization")
@@ -212,6 +212,8 @@ def validate_autonomy(value, *, state, require):
                 "Invalid autonomy recovery_retries")
     if "amendment_operation_binding" in policy:
         require(policy["amendment_operation_binding"] is True, "Invalid autonomy amendment_operation_binding")
+    if "failed_check_intent_binding" in policy:
+        require(policy["failed_check_intent_binding"] is True, "Invalid autonomy failed_check_intent_binding")
     require(type(policy.get("deadline_seconds")) is int and policy["deadline_seconds"] > 0,
             "Invalid autonomy deadline_seconds")
     if "autonomy_deadline_at" in value:
