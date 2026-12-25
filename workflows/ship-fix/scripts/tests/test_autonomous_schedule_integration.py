@@ -552,11 +552,13 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
             with self.assertRaisesRegex(ValueError, "differs from the original input"):
                 bootstrap.advance(*args, plan_path=str(plan))
             observed = bootstrap.status(self.project, first["bootstrap_dir"], args[6], args[7])
-            self.assertEqual("interrupted", observed["status"])
+            self.assertEqual("interrupted", observed["status"], observed)
             (Path(first["bootstrap_dir"]) / "bootstrap-1-worker-stderr").write_text("failed to acquire lock")
             observed = bootstrap.status(self.project, first["bootstrap_dir"], args[6], args[7])
-            self.assertEqual("interrupted", observed["status"])
-            self.assertIn("before recording", observed["reason"])
+            self.assertEqual("uncertain", observed["status"], observed)
+            self.assertIn("reconciliation", observed["reason"])
+            self.assertEqual("bootstrap-1", observed["phase_id"])
+            self.assertEqual(str(Path(first["bootstrap_dir"]) / "bootstrap-1-worker-stderr"), observed["diagnostic_path"])
             with self.assertRaisesRegex(ValueError, "policy"):
                 bootstrap.status(self.project, first["bootstrap_dir"], args[6],
                                  {"read_excludes": {"api": ["private"]}, "inherited_read_policy": None})
