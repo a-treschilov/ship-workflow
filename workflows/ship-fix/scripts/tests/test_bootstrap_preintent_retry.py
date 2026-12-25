@@ -1242,7 +1242,17 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([BootstrapPreintentRetryTests("test_receipt_honors_adopted_contract_policy_before_observing_controller"),
+    return unittest.TestSuite([BootstrapPreintentRetryTests("test_controller_observation_must_not_import_excluded_supervisor"),
+                               BootstrapPreintentRetryTests("test_controller_observation_must_not_import_inherited_excluded_supervisor"),
+                               BootstrapPreintentRetryTests("test_helper_import_guard_rejects_symlink_to_excluded_target"),
+                               BootstrapPreintentRetryTests("test_helper_import_guard_rejects_permitted_symlink_and_scan_failure"),
+                               BootstrapPreintentRetryTests("test_auto_status_must_guard_bootstrap_import_against_caller_exclusion"),
+                               BootstrapPreintentRetryTests("test_auto_status_must_guard_bootstrap_import_against_inherited_exclusion"),
+                               BootstrapPreintentRetryTests("test_auto_status_never_rebinds_after_observation_or_diagnosis_failure"),
+                               BootstrapPreintentRetryTests("test_auto_status_guards_diagnosis_import_before_loading_it"),
+                               BootstrapPreintentRetryTests("test_import_failures_require_reconciliation"),
+                               BootstrapPreintentRetryTests("test_legacy_contract_change_during_observation_requires_reconciliation"),
+                               BootstrapPreintentRetryTests("test_receipt_honors_adopted_contract_policy_before_observing_controller"),
                                BootstrapPreintentRetryTests("test_blocked_response_after_receipt_does_not_recommend_start"),
                                BootstrapPreintentRetryTests("test_receipt_response_with_contract_preserves_startup_failure"),
                                BootstrapPreintentRetryTests("test_receipt_alone_does_not_authorize_an_unobserved_start"),
