@@ -541,4 +541,5 @@ def load_tests(loader, tests, pattern):
                                ProbeRealTests("test_invalid_proposal_retries_and_preserves_attempt_history"),
                                ProbeRealTests("test_interrupted_check_is_retried_without_rewriting_first_attempt"),
                                ProbeRealTests("test_check_that_overwrites_user_file_preserves_backup_and_stops"),
+                               ProbeRealTests("test_check_finishing_after_attempt_selection_still_checks_source_protection"),
                                ProbeRealTests("test_check_protection_preserves_preexisting_unscoped_work")])
