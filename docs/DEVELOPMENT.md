@@ -677,6 +677,10 @@ tracks started and exited tasks while holding the coalition lock. A research imp
 to establish a supported ABI and prove that its boundary cannot be repopulated after a terminal observation;
 equal task counts by themselves do not establish either property. In particular, launchd job restart policy
 must be controlled independently of the observed counts.
+The macOS SDK's `sys/event.h` also marks `NOTE_TRACK`, `NOTE_TRACKERR` and `NOTE_CHILD` unsupported since 10.5.
+A `NOTE_FORK` event followed by user-space registration of the reported child leaves a window in which that child
+can create another descendant. Do not treat kqueue fork notifications alone as an automatically inherited,
+race-free containment boundary.
 
 A future isolated-candidate provider could instead run the original author against a private copy and export a
 sealed snapshot for independent checks. A copy or Git worktree alone does not isolate writes: the provider must
