@@ -230,6 +230,13 @@ validates and seals that binding. This mechanical preparation is not semantic pl
 For a prepared autonomy contract, `ship_run.py start --contract ABSOLUTE_CONTRACT --host codex|claude
 --executable ABSOLUTE_HOST` starts its detached controller. `status`, `stop` and `resume` take `--contract`;
 resume uses the original saved configuration. Invoke each as a standalone helper command from the project root.
+The saved configuration does not carry a separately supplied inherited read policy, and these direct commands
+cannot accept that policy. They can open the contract before checking its saved hash; if its path has been
+retargeted, this can read a file excluded by the original policy. When a separate inherited policy applies,
+do not use these direct commands until the original policy and contract identity can be enforced before reads;
+retain the same run and use only observations permitted by that policy. `auto-status` also currently loads its
+bootstrap helpers before enforcing caller exclusions, so it cannot safely observe a run when those exclusions
+cover a loaded helper or its dependencies. These limitations are unresolved and do not authorize a new run.
 A stop request leaves separately guarded operations running for reconciliation. An independent supervisor guard
 terminates a stuck controller and its synchronous helper process group on stop, controller interruption or the
 bound autonomous deadline; a separate in-group anchor preserves the group identity and the guard lock remains held
