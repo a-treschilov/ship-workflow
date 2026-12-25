@@ -1,6 +1,7 @@
 """Contract loading honors inherited exclusions before opening its bytes."""
 
 from contextlib import contextmanager
+import builtins
 import fcntl
 import importlib.util
 import io
@@ -491,6 +492,35 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
              patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
             status = runner.main(["status", "--contract", str(path)])
         self.assertEqual("resume", status["diagnosis"]["next_action"])
+
+    @unittest.expectedFailure
+    def test_direct_resume_must_not_read_excluded_retargeted_contract(self):
+        path = Path(self.contract).resolve()
+        private = path.parent / "private.json"
+        private.write_text("{}")
+        policy = ((str(path.parent), (private.name,)),)
+        path.unlink()
+        path.symlink_to(private)
+        runner_path = Path(__file__).resolve().parents[1] / "ship_run.py"
+        spec = importlib.util.spec_from_file_location("ship_resume_policy_test", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        opened = []
+        original_open = builtins.open
+
+        def capture_open(candidate, *args, **kwargs):
+            if isinstance(candidate, (str, Path)) and Path(candidate) == path:
+                opened.append(str(candidate))
+            return original_open(candidate, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=capture_open):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.resume(supervisor, path, inherited_policy=policy)
+            self.assertEqual([], opened)
+            with patch.object(runner, "supervisor_module", return_value=supervisor):
+                with self.assertRaises((ValueError, OSError)):
+                    runner.main(["resume", "--contract", str(path)])
+            self.assertEqual([], opened, "Direct resume opened a path retargeted to excluded content")
 
     def test_new_sidecar_cannot_retroactively_bind_historical_result(self):
         path = Path(self.contract).resolve()

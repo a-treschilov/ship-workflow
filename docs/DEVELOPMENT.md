@@ -562,6 +562,15 @@ binding is unavailable, even when a confirmed result could otherwise permit `res
 failure. Do not construct the missing policy from an unverified worker record or assume it was empty: obtaining
 the policy must itself respect its exclusions before any protected input is opened. This remains a functional
 gap to close before merging the experimental diagnostics.
+Independent review also found that direct `resume` supplies no separate inherited policy, and the saved supervisor
+configuration does not retain one. The parent can read the contract and controller artifacts and modify controller
+files before comparing the saved configuration and before a worker validates its binding. The focused expected-failure
+`test_direct_resume_must_not_read_excluded_retargeted_contract` demonstrates that, after a contract path is retargeted
+to a file excluded by a separately supplied original policy, an explicit bound resume refuses the read while the direct
+CLI opens it. The fixture establishes the read itself, not a complete preceding controller run. For an unchanged
+bootstrap target, its declared policy retains bootstrap restrictions, but it does not protect the initial contract
+read against this retargeting. The direct entry point needs the original authenticated policy before it opens any
+protected input or performs control side effects. Do not merge until this is enforced and tested end to end.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,
