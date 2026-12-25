@@ -50,6 +50,10 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
         result["unresolved_operations"].pop()
         result["unresolved_operations"].append({"operation": "bootstrap-2", "observation": {
+            "status": "failed", "process": {"status": "running"}}})
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+        result["unresolved_operations"].pop()
+        result["unresolved_operations"].append({"operation": "bootstrap-2", "observation": {
             "status": "uncertain", "process": {"status": "unconfirmed"}}})
         self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
 
