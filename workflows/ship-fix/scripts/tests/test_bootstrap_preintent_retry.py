@@ -109,19 +109,38 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                 return runner.main(args), budget.call_count
 
         nested = {"status": "uncertain", "contract_path": str(contract), "controller_observation_error": "receipt mismatch",
+                  "deadline_at": "2031-01-01T00:00:00+00:00", "bootstrap_deadline_at": "invalid",
                   "bootstrap_observation": {"bootstrap_target_receipt": {"contract_sha256": expected}},
                   "last_result": {"stage": "gates", "repo": "api", "phase_id": "gate-1",
                                   "diagnostic_path": "/observed/diagnostic", "technical_retries_used": 1,
-                                  "technical_retries_limit": 2}}
+                                  "technical_retries_limit": 2, "phase_status": "failed", "failure": "timeout",
+                                  "deadline_at": "2030-01-01T00:00:00+00:00",
+                                  "deadline_audit_error": "deadline unavailable",
+                                  "precheck": {"used_passes": 1, "limit": 3, "remaining_passes": 2,
+                                               "gate_fix_budget": {"cumulative_used_attempts": 2, "limit": 3,
+                                                                   "remaining_attempts": 1}}}}
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", True, 0), (result["status"], result["reconciliation_required"], calls))
         self.assertEqual("inspect-evidence", result["diagnosis"]["next_action"])
         self.assertEqual(("gates", "api", "gate-1"), tuple(result["diagnosis"][key] for key in ("stage", "repo", "operation")))
         self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, result["diagnosis"]["budgets"]["technical_retries"])
         self.assertEqual("/observed/diagnostic", result["diagnosis"]["evidence"]["diagnostic_path"])
+        self.assertEqual("timeout", result["diagnosis"]["evidence"]["failure"])
+        self.assertEqual("failed", result["diagnosis"]["operation_status"])
+        self.assertEqual("2030-01-01T00:00:00+00:00", result["diagnosis"]["deadline_at"])
+        self.assertEqual("Invalid recorded deadline", result["diagnosis"]["deadline_error"])
+        self.assertEqual("deadline unavailable", result["diagnosis"]["deadline_audit_error"])
+        self.assertEqual({"used": 1, "limit": 3, "remaining": 2}, result["diagnosis"]["budgets"]["review_fix"])
+        self.assertEqual({"used": 2, "limit": 3, "remaining": 1}, result["diagnosis"]["budgets"]["gate_fix"])
         nested["unresolved_operations"] = [{"observation": {"status": "uncertain", "process": {"status": "running"}}}]
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", "observe", 0), (result["status"], result["diagnosis"]["next_action"], calls))
+        nested["unresolved_operations"] = [{"error": "Worker outcome is unconfirmed"}]
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("uncertain", "observe", 0), (result["status"], result["diagnosis"]["next_action"], calls))
+        nested["unresolved_operations"] = [{"error": "malformed evidence"}]
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("uncertain", "inspect-evidence", 0), (result["status"], result["diagnosis"]["next_action"], calls))
 
         completed = {"status": "completed", "contract_path": str(contract), "controller_contract_sha256": expected}
         contract.write_text('{"replacement":true}')
@@ -138,6 +157,9 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         contract.write_text("{}")
         result, _ = observe(completed, lambda result, *_: {**result, "diagnosis": {"budget_error": "unreadable"}})
         self.assertEqual(("uncertain", True), (result["status"], result["reconciliation_required"]))
+        completed["unresolved_operations"] = [{"error": "Worker outcome is unconfirmed"}]
+        result, calls = observe(completed, ValueError("contract changed during diagnosis"))
+        self.assertEqual(("uncertain", "observe", 1), (result["status"], result["diagnosis"]["next_action"], calls))
 
     def test_auto_status_guards_diagnosis_import_before_loading_it(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"

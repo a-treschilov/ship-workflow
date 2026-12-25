@@ -218,7 +218,14 @@ def main(argv=None, *, prepared_callback=None):
                        "reason": "Controller diagnosis requires reconciliation: " + str(error)}
             if diagnosis is None:
                 detail = result
-                while isinstance(detail.get("last_result"), dict):
+                deadlines = []
+                deadline_audit_error = None
+                while True:
+                    deadlines.extend(detail[key] for key in ("deadline_at", "bootstrap_deadline_at") if key in detail)
+                    if detail.get("deadline_audit_error"):
+                        deadline_audit_error = str(detail["deadline_audit_error"])
+                    if not isinstance(detail.get("last_result"), dict):
+                        break
                     detail = detail["last_result"]
                 budgets = {}
                 for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries",
@@ -226,22 +233,69 @@ def main(argv=None, *, prepared_callback=None):
                     used, limit = detail.get(name + "_used"), detail.get(name + "_limit")
                     if type(used) is int and type(limit) is int and 0 <= used <= limit:
                         budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
+                precheck = detail.get("precheck")
+                if isinstance(precheck, dict):
+                    used, limit, remaining = (precheck.get("used_passes"), precheck.get("limit"),
+                                              precheck.get("remaining_passes"))
+                    if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+                        budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+                    gate = precheck.get("gate_fix_budget")
+                    if isinstance(gate, dict):
+                        used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),
+                                                  gate.get("remaining_attempts"))
+                        if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+                            budgets["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
                 unresolved = result.get("unresolved_operations", [])
                 if not isinstance(unresolved, list):
                     unresolved = []
-                unconfirmed = any(isinstance(item, dict) and isinstance(item.get("observation"), dict)
-                                  and item["observation"].get("status") in {"running", "uncertain"}
-                                  and (not isinstance(item["observation"].get("process"), dict)
-                                       or item["observation"]["process"].get("status") != "exited")
+                unconfirmed = any(isinstance(item, dict) and
+                                  (item.get("error") == "Worker outcome is unconfirmed"
+                                   or (isinstance(item.get("observation"), dict)
+                                       and ((isinstance(item["observation"].get("process"), dict)
+                                       and item["observation"]["process"].get("status") == "running")
+                                            or (item["observation"].get("status") in {"running", "uncertain"}
+                                                and (not isinstance(item["observation"].get("process"), dict)
+                                                     or item["observation"]["process"].get("status") != "exited")))))
                                   for item in unresolved)
-                evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "diagnostic_path",
-                                 "bootstrap_observation", "controller_observation", "unresolved_operations")
+                evidence_keys = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
+                                 "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
+                                 "dependency_observation", "check_id", "blocker", "failed_phase_id", "attribution_path",
+                                 "attribution_sha256", "routing", "reservation_path", "authorization_path", "authorization_sha256",
+                                 "handoff_observations", "handoff_path", "handoff_sha256", "diagnostic_path", "descriptor_path",
+                                 "controller_recovery_path", "gate_path", "publication_path", "unresolved_operations",
+                                 "controller_observations", "bootstrap_target_receipt", "bootstrap_response", "bootstrap_observation",
+                                 "controller_observation")
+                observation = detail.get("observation")
+                operation_status = observation.get("status") if isinstance(observation, dict) else detail.get("phase_status")
+                operation = detail.get("phase_id")
+                dependency = detail.get("dependency_observation")
+                if isinstance(dependency, dict) and dependency.get("status") in {"running", "uncertain"}:
+                    operation, operation_status = dependency.get("operation"), dependency["status"]
                 current["diagnosis"] = {"schema_version": 1, "stage": detail.get("stage"), "repo": detail.get("repo"),
-                                        "slice_id": detail.get("slice_id"), "operation": detail.get("phase_id"),
+                                        "slice_id": detail.get("slice_id"), "lifecycle_status": detail.get("lifecycle_status"),
+                                        "operation": operation, "operation_reason": detail.get("reason"),
+                                        "operation_status": operation_status, "observation": observation,
+                                        "deadline_at": deadlines[0] if deadlines else None, "deadline_observations": deadlines,
                                         "reason": current["reason"],
                                         "evidence": {key: detail[key] if key in detail else result[key]
                                                      for key in evidence_keys if key in detail or key in result}, "budgets": budgets,
                                         "next_action": "observe" if current["status"] in {"running", "stopping"} or unconfirmed else "inspect-evidence"}
+                if deadline_audit_error:
+                    current["diagnosis"]["deadline_audit_error"] = deadline_audit_error
+                parsed_deadlines = []
+                for deadline in deadlines:
+                    try:
+                        parsed = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+                        if parsed.tzinfo is None or parsed.utcoffset() is None:
+                            raise ValueError("Deadline needs a timezone")
+                        parsed_deadlines.append((parsed, deadline))
+                    except (AttributeError, TypeError, ValueError, OverflowError):
+                        current["diagnosis"]["deadline_error"] = "Invalid recorded deadline"
+                if parsed_deadlines:
+                    earliest, earliest_text = min(parsed_deadlines, key=lambda item: item[0])
+                    current["diagnosis"]["deadline_at"] = earliest_text
+                    current["diagnosis"]["earliest_deadline_at"] = earliest_text
+                    current["diagnosis"]["deadline_expired"] = earliest <= datetime.now(timezone.utc)
                 diagnosed = current
             else:
                 diagnosed = diagnosis.attach(current)

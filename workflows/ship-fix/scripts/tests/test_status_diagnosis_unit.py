@@ -46,6 +46,9 @@ class StatusDiagnosisTests(unittest.TestCase):
         result = {"status": "uncertain", "reconciliation_required": True,
                   "unresolved_operations": [{"operation": "bootstrap-1", "error": "missing"}]}
         self.assertEqual("inspect-evidence", diagnosis.attach(result)["diagnosis"]["next_action"])
+        result["unresolved_operations"].append({"operation": "bootstrap-2", "error": "Worker outcome is unconfirmed"})
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+        result["unresolved_operations"].pop()
         result["unresolved_operations"].append({"operation": "bootstrap-2", "observation": {
             "status": "uncertain", "process": {"status": "unconfirmed"}}})
         self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])

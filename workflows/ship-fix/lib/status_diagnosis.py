@@ -45,10 +45,14 @@ def describe(result):
             unresolved = result.get("unresolved_operations", [])
             if not isinstance(unresolved, list):
                 unresolved = []
-            unconfirmed = any(isinstance(item, dict) and isinstance(item.get("observation"), dict)
-                              and item["observation"].get("status") in {"running", "uncertain"}
-                              and (not isinstance(item["observation"].get("process"), dict)
-                                   or item["observation"]["process"].get("status") != "exited")
+            unconfirmed = any(isinstance(item, dict) and
+                              (item.get("error") == "Worker outcome is unconfirmed"
+                               or (isinstance(item.get("observation"), dict)
+                                   and ((isinstance(item["observation"].get("process"), dict)
+                                         and item["observation"]["process"].get("status") == "running")
+                                        or (item["observation"].get("status") in {"running", "uncertain"}
+                                            and (not isinstance(item["observation"].get("process"), dict)
+                                                 or item["observation"]["process"].get("status") != "exited")))))
                               for item in unresolved)
             if not unconfirmed:
                 action = "inspect-evidence"
