@@ -559,6 +559,14 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
             self.assertIn("reconciliation", observed["reason"])
             self.assertEqual("bootstrap-1", observed["phase_id"])
             self.assertEqual(str(Path(first["bootstrap_dir"]) / "bootstrap-1-worker-stderr"), observed["diagnostic_path"])
+            plan.write_text("Original approved plan\n")
+            directory = Path(first["bootstrap_dir"])
+            before = {path.relative_to(directory): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+            rejoined = bootstrap.advance(*args, plan_path=str(plan))
+            self.assertEqual("uncertain", rejoined["status"], rejoined)
+            self.assertEqual("bootstrap-1", rejoined["phase_id"])
+            after = {path.relative_to(directory): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+            self.assertEqual(before, after)
             with self.assertRaisesRegex(ValueError, "policy"):
                 bootstrap.status(self.project, first["bootstrap_dir"], args[6],
                                  {"read_excludes": {"api": ["private"]}, "inherited_read_policy": None})
