@@ -233,7 +233,8 @@ on resume. These commands operate on an existing contract; the default `/ship` a
 `status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
 budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
 If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require
-observation, and a budget audit error alone does not change a completed run's `none` action.
+observation. A budget audit error alone does not change a completed `status` result's `none` action; `auto-status`
+reports a completed result as uncertain if its contract binding, budget or deadline audit cannot be verified.
 An unresolved recovery request is shown with its recorded operation. Observe a live or unconfirmed operation;
 inspect another blocker's pending request before starting a new recovery.
 An expired or invalid recorded deadline requires evidence inspection instead of another start, resume or recovery;
