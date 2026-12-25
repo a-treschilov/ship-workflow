@@ -422,7 +422,10 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
         except (OSError, ValueError, KeyError, TypeError) as error:
             diagnostic["operation_error"] = str(error)
             operation_unavailable = True
-            if diagnostic["next_action"] != "observe":
+            matched = matching_activity(diagnostic, identifier)
+            remaining = [item for item in diagnostic.get("active_operations", []) if item not in matched]
+            if (diagnostic["next_action"] != "observe" or
+                    (not remaining and result.get("status") not in {"running", "stopping"})):
                 diagnostic["next_action"] = "inspect-evidence"
     if not contract:
         return enforce_deadline(result)

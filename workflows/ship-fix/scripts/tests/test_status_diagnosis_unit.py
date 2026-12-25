@@ -158,6 +158,33 @@ class StatusDiagnosisTests(unittest.TestCase):
         result["status"] = "uncertain"
         diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        journal.inspect.side_effect = OSError("operation records unavailable")
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("operation records unavailable", diagnostic["operation_error"])
+        result["last_result"].pop("observation")
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+        running_observation = {"status": "running", "process": {"status": "running"}}
+        result["last_result"]["observation"] = running_observation
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual(running_observation, diagnostic["observation"])
+        self.assertEqual(running_observation, diagnostic["active_operations"][0]["observation"])
+        self.assertIn("operation records unavailable", diagnostic["operation_error"])
+        result["last_result"].pop("observation")
+        result["unresolved_operations"] = [{"operation": "bootstrap-2", "observation": {"status": "running"}}]
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        result.pop("unresolved_operations")
+        result["status"] = "running"
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        result["status"] = "stopping"
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        journal.inspect.side_effect = None
         result["status"] = "interrupted"
         result["last_result"]["observation"] = {"status": "finished"}
         journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
