@@ -1,5 +1,7 @@
 """Audit immutable slice histories and their predecessor budgets."""
 
+import hashlib
+import json
 from typing import Any, Callable, NamedTuple
 
 
@@ -39,6 +41,7 @@ def audit_slice_history(
     strict=False,
     cache=None,
     upto_state=None,
+    expected_sha256=None,
     access,
     state,
     slicer,
@@ -71,16 +74,30 @@ def audit_slice_history(
     require(resolved not in visited, "Historical slice reference cycle/current run")
     visited.add(resolved)
     cache = {} if cache is None else cache
-    cache_key = (resolved, repo, slice_id, tuple(inherited_policy), strict, upto_state)
+    if expected_sha256 is not None:
+        path = state.guard_excluded_paths(source, inherited_policy, pinned=bool(inherited_policy))
+        if not inherited_policy:
+            path = path.resolve()
+        with state.capture_open(path) as handle:
+            content = handle.read()
+        require(hashlib.sha256(content).hexdigest() == expected_sha256, "Historical slice contract changed before audit")
+        raw = json.loads(content)
+    else:
+        raw = None
+    cache_key = (resolved, repo, slice_id, tuple(inherited_policy), strict, upto_state, expected_sha256)
     if cache_key in cache:
         return cache[cache_key]
-    old = with_read_policy(guarded_load(source, {"_read_policy": inherited_policy}), inherited_policy)
+    old = with_read_policy(raw if expected_sha256 is not None else guarded_load(source, {"_read_policy": inherited_policy}), inherited_policy)
+    if expected_sha256 is not None:
+        old["_expected_contract_sha256"] = expected_sha256
     legacy_review_limit = review_limit
     access.validate_autonomy(old)
     if old.get("autonomy") is not None:
         review_limit = old["autonomy"]["slice_review_fix_limit"]
     guard_path(source, old)
     source_sha256 = guarded_sha(source, old)
+    require(expected_sha256 is None or source_sha256 == expected_sha256,
+            "Historical slice contract changed during audit")
     require(
         old.get("schema_version") == version
         and old.get("workflow") in {"ship", "fix"}

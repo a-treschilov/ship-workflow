@@ -18,9 +18,9 @@ def paths(contract, identifier):
             operations / (identifier + "-gate-task.json"), operations / (identifier + "-worker-request.json"))
 
 
-def decision(contract, value, repo, identifier, state_hash, *, workflow, journal):
+def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, live=True):
     return check_retry.decision_for(contract, value, repo, identifier, state_hash, paths(contract, identifier), None,
-                                    workflow=workflow, journal=journal)
+                                    workflow=workflow, journal=journal, live=live)
 
 
 def record(contract, value, repo, identifier, state_hash, *, workflow, journal):
@@ -34,7 +34,7 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
     marker, *_ = paths(contract, identifier)
     workflow.guard_path(marker, value)
     stored, _ = journal.read(marker)
-    if stored != decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal):
+    if stored != decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal, live=live):
         raise ValueError("Gate worker retry evidence changed")
     if live:
         status = journal.inspect(Path(contract).parent / "operations", identifier).get("status")
@@ -42,4 +42,5 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
             raise BlockingIOError("Gate worker lock is busy")
         if status != "absent":
             raise ValueError("Gate worker is not confirmed absent")
-    return list(map(str, paths(contract, identifier)))
+    return list(map(str, paths(contract, identifier))) + retirement.binding_paths(
+        contract, value, identifier, workflow=workflow, journal=journal)

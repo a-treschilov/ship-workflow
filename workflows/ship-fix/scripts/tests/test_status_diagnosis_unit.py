@@ -14,6 +14,20 @@ spec.loader.exec_module(diagnosis)
 
 
 class StatusDiagnosisTests(unittest.TestCase):
+    def test_scoped_authorization_reference_is_available_in_diagnosis(self):
+        result = {"status": "blocked", "stage": "slice-check-attribution", "repo": "api",
+                  "authorization_path": "/run/authorization.json", "authorization_sha256": "a" * 64}
+        evidence = diagnosis.attach(result)["diagnosis"]["evidence"]
+        self.assertEqual(result["authorization_path"], evidence["authorization_path"])
+        self.assertEqual(result["authorization_sha256"], evidence["authorization_sha256"])
+
+    def test_uncertain_authorization_requires_evidence_inspection(self):
+        result = {"status": "uncertain", "stage": "slice-check-attribution", "reconciliation_required": True,
+                  "authorization_path": "/run/authorization.json", "reason": "Publication outcome is uncertain"}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual(result["authorization_path"], diagnostic["evidence"]["authorization_path"])
+
     def test_reconciliation_requires_inspection_unless_work_is_unconfirmed(self):
         result = {"status": "uncertain", "reconciliation_required": True,
                   "unresolved_operations": [{"operation": "bootstrap-1", "error": "missing"}]}

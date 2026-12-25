@@ -55,6 +55,19 @@ class AgentReviewTests(LifecycleFixture, unittest.TestCase):
             '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n')
         self.executable.chmod(0o755)
 
+    def test_record_evidence_child_keeps_inherited_exclusion(self):
+        private = self.repo.resolve() / "private"
+        private.mkdir()
+        source = private / "evidence.json"
+        source.write_text('{}')
+        output = self.run / "evidence.json"
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        expected = workflow.sha(self.contract)
+        with review.agent.runtime_access.state.controller_binding.scope(self.contract, policy, expected):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                review.record_evidence(self.project, self.contract, "api", source, output)
+        self.assertFalse(output.exists())
+
     def dispatch(self, envelope):
         self.response.write_text(envelope if isinstance(envelope, str) else json.dumps(envelope))
         previous = workflow.history(self.run / "api")[-1][2]

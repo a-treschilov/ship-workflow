@@ -172,8 +172,8 @@ def check_attempt(contract, value, repo, slice_id, state_hash):
             return attempt
         runtime.guard(contract, [operations / (identifier + suffix) for suffix in
                                  (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr")])
-        observed = journal.inspect(operations, identifier)
-        if observed.get("status") == "running":
+        observed = journal.inspect_current(operations, identifier)
+        if observed.get("status") == "running" or observed.get("binding_status") == "unverified":
             return attempt
         intent = observed.get("intent")
         if (not isinstance(intent, dict) or intent.get("policy_contract") != str(contract)
@@ -283,7 +283,10 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
     if old is not None:
         return old
     review.review.publish_once(task_path, task)
-    observation = journal.inspect(operations, identifier)
+    observation = journal.inspect_current(operations, identifier)
+    if observation.get("binding_status") == "unverified":
+        return {"status": ("blocked" if observation["status"] == "uncertain" else observation["status"]), "phase_id": identifier,
+                "reason": observation["binding_reason"], "observation": observation}
     if observation["status"] == "absent":
         diagnostic = operations / (identifier + "-worker-stderr")
         runtime.guard(contract, [diagnostic])

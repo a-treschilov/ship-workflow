@@ -69,6 +69,18 @@ def workflow_module():
     return module
 
 
+def load_contract(contract_path):
+    workflow = workflow_module()
+    if workflow.state.controller_binding.current() is not None:
+        return workflow.contract(contract_path)
+    return json.loads(Path(contract_path).read_text())
+
+
+def revalidate_controller_contract(workflow, contract_path):
+    if workflow.state.controller_binding.current() is not None:
+        workflow.state.contract_read_policy(contract_path)
+
+
 def checks_module():
     spec = importlib.util.spec_from_file_location("run_checks_checks", HELPER.with_name("ship_checks.py"))
     module = importlib.util.module_from_spec(spec)
@@ -195,6 +207,7 @@ def observe_scenario(contract_path, repo, out_dir, boundary):
                                                               pinned_out_dir=inputs_dir)
     input_hashes_before = workflow.seal_files(inputs, value)
     result = scenario_module().execute(probe, boundary, value["repo_paths"][repo], sanitize=checks_module().sanitize)
+    revalidate_controller_contract(workflow, str(contract))
     scenario_module().verify_result(probe, boundary, result, stdout=result["stdout"], stderr=result["stderr"])
     stdout, stderr = directory / "stdout.log", directory / "stderr.log"
     write_text_once(workflow.state, stdout, result.pop("stdout"))
@@ -314,6 +327,7 @@ def _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, sto
             boundary.unconfirmed = True
         done = (run(check["argv"], cwd=repo_path) if "argv" in check
                 else run(command, cwd=repo_path, shell=True))
+        revalidate_controller_contract(workflow, contract_path)
         if summary is not None:
             summary[cid].update(status="unverified", exit_code=done.returncode,
                                 reason="execution completed; evidence recording did not complete")
@@ -353,8 +367,14 @@ def _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, sto
             body["reason"] = f"Declared command exited {done.returncode}; see {log.name}."
         inp = Path(str(prefix) + "-input.json")
         workflow.state.write_once(inp, body, pinned=True)
-        rec = run([sys.executable, "-I", "-B", str(HELPER), "record-evidence", "--contract", contract_path,
-                   "--repo", repo, "--file", str(inp), "--out", str(Path(str(prefix) + "-record.json"))])
+        evidence_argv = [sys.executable, "-I", "-B", str(HELPER), "record-evidence", "--contract", contract_path,
+                         "--repo", repo, "--file", str(inp), "--out", str(Path(str(prefix) + "-record.json"))]
+        binding = workflow.state.controller_binding.current()
+        options = {}
+        if binding is not None:
+            evidence_argv.append("--access-binding-stdin")
+            options["input"] = json.dumps(binding)
+        rec = run(evidence_argv, **options)
         note = (rec.stdout + rec.stderr).strip().splitlines()[-1:] or [""]
         results[cid] = (done.returncode, note[0])
         if progress is None:
@@ -463,6 +483,7 @@ def run_amended_requirement(contract_path, repo, criterion_id, argv, out_dir, ph
             dependency_manifests[dependency] = str(snapshot)
             dependency_states[dependency] = (str(dep_path), workflow.sha(dep_path))
         completed = run(argv, cwd=value["repo_paths"][repo])
+        revalidate_controller_contract(workflow, contract_path)
         log_path = directory / "execution.log"
         write_text_once(workflow.state, log_path, checks_module().sanitize(
             (completed.stdout + "\n--- stderr ---\n" + completed.stderr).encode()))
@@ -495,6 +516,10 @@ def run_amended_requirement(contract_path, repo, criterion_id, argv, out_dir, ph
                   "command": shlex.join(argv), "exit_code": completed.returncode,
                   "before_manifest": str(before_path), "after_manifest": str(after_path),
                   "artifact_paths": [str(log_path)], "dependency_manifests": dependency_manifests}
+        if workflow.state.controller_binding.current() is not None:
+            # The phase-end checkpoint seals this independently of the worker
+            # journal, so missing journal sidecars cannot imply a legacy run.
+            result["controller_binding_required"] = True
         workflow.bind_amended_dependencies(current, repo, result, criterion)
         result["artifact_hashes"] = workflow.seal_files([str(before_path), str(after_path), str(log_path),
                                                          *dependency_manifests.values()], current)
@@ -546,6 +571,7 @@ def run_recovery_evidence(contract_path, repo, retry_id, finding_id, argv, out_d
         capture(workflow.state, value["repo_paths"][repo], scope, before, latest["excludes"],
                 workflow.repo_read_excludes(value, repo), workflow.read_policy(value))
         completed = run(argv, cwd=value["repo_paths"][repo])
+        revalidate_controller_contract(workflow, contract_path)
         log_path = directory / "execution.log"
         write_text_once(workflow.state, log_path, checks_module().sanitize(
             (completed.stdout + "\n--- stderr ---\n" + completed.stderr).encode()))
@@ -589,7 +615,7 @@ def report_required(gate_results, stop_on_fail):
 
 def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=False,
           session_id=None, at=None, summary=None, independent_static=False):
-    contract = json.loads(Path(contract_path).read_text())
+    contract = load_contract(contract_path)
     if repo not in contract["repo_paths"]:
         raise SystemExit("Unknown repo")
     workflow = workflow_module()
@@ -679,7 +705,7 @@ def gates(contract_path, repo, scope, out_dir, phase_id, ids="", stop_on_fail=Fa
 
 def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template="{repo}-gates-1",
                     ids="", stop_on_fail=False, session_id=None, at=None, summary=None):
-    contract = json.loads(Path(contract_path).read_text())
+    contract = load_contract(contract_path)
     repo_list = (list(contract["repos"]) if repos is None
                  else [r.strip() for r in repos.split(",") if r.strip()])
     unknown = [r for r in repo_list if r not in contract.get("repo_paths", {})]
@@ -702,7 +728,11 @@ def gates_all_repos(contract_path, repos, scope_dir, out_dir, phase_id_template=
             _, status = gates(contract_path, repo, str(scope), str(repo_out), phase_id,
                               ids, stop_on_fail, session_id, at, repo_summary)
             phase_end = Path(contract_path).resolve().parent / "telemetry" / f"{phase_id}-end.json"
-            phase_status = json.loads(phase_end.read_text())["status"]
+            workflow = workflow_module()
+            if workflow.state.controller_binding.current() is not None:
+                phase_status = workflow.guarded_load(phase_end, contract)["status"]
+            else:
+                phase_status = json.loads(phase_end.read_text())["status"]
         except (Exception, SystemExit) as error:
             if repo_summary is not None:
                 repo_summary.update(phase_status="blocked", reason=str(error))
@@ -757,6 +787,9 @@ def main():
     parser.add_argument("--at")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args()
+    binding = workflow_module().state.controller_binding.current()
+    if binding is not None and Path(args.contract).absolute() != Path(binding["contract_path"]):
+        raise ValueError("Check runner contract differs from controller binding")
     if args.command == "scenario-observe":
         if not args.repo or not args.boundary:
             raise SystemExit("scenario-observe requires --repo and --boundary")
@@ -856,7 +889,7 @@ def execute(args, summary=None):
         raise SystemExit("gates requires --repo or --all-repos/--repos")
     if not args.group:
         raise SystemExit("checks requires --group")
-    contract = json.loads(Path(args.contract).read_text())
+    contract = load_contract(args.contract)
     if not args.repo or not args.scope:
         raise SystemExit("checks requires --repo and --scope")
     wanted = {i for i in args.ids.split(",") if i}
@@ -893,8 +926,25 @@ def execute(args, summary=None):
     sys.exit(0 if all(code == 0 for code, _ in results.values()) else 1)
 
 
+def main_with_binding():
+    descriptor = os.environ.pop("SHIP_CONTROLLER_BINDING_FD", None)
+    if descriptor is None:
+        return main()
+    if not descriptor.isdecimal() or int(descriptor) < 3:
+        raise ValueError("Invalid check runner binding descriptor")
+    with os.fdopen(int(descriptor), "rb") as handoff:
+        data = handoff.read(1048577)
+    if len(data) > 1048576:
+        raise ValueError("Check runner binding is too large")
+    state = workflow_module().state
+    state.configure_helper_binding(json.loads(data))
+    binding = state._helper_access_binding
+    with state.controller_binding.scope(binding["contract_path"], binding["inherited_policy"], binding["contract_sha256"]):
+        return main()
+
+
 if __name__ == "__main__":
     try:
-        main()
+        main_with_binding()
     except (ValueError, OSError, KeyError, TypeError) as error:
         raise SystemExit(f"Blocked: {error}") from error

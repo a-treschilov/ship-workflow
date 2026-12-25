@@ -367,6 +367,9 @@ def artifact_paths(directory, identifier, observation):
         names += ["-process.json", "-process-end.json"]
     else:
         names.append("-result.json")
+    intent, _ = operation_journal.read(directory / (identifier + "-intent.json"))
+    if isinstance(intent, dict) and "worker_binding_sha256" in intent:
+        names += ["-worker-request.json", "-worker-binding.json"]
     paths = [directory / (identifier + name) for name in names]
     return [str(path) for path in paths]
 
@@ -836,7 +839,10 @@ def inspect(directory, identifier, *, recorded_end=None, read_policy=None, expec
     runtime_access.guard(task["contract_path"], [*operation_journal.operation_paths(directory, identifier),
                          Path(directory) / (identifier + "-process.json"),
                          Path(directory) / (identifier + "-process-end.json")])
-    record = operation_journal.inspect(directory, identifier)
+    record = (operation_journal.inspect(directory, identifier) if recorded_end is not None
+              else operation_journal.inspect_current(directory, identifier))
+    if record.get("binding_status") == "unverified":
+        return record
     if record.get("status") == "running" and recorded_end is not None:
         contract_path = Path(task["contract_path"])
         end_path = contract_path.parent / "telemetry" / (identifier + "-end.json")

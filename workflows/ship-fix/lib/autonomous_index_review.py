@@ -137,7 +137,9 @@ def active_operation(contract, value, certificate_hash):
         if phase.artifact_exists(task):
             observed = phase.agent_operation.inspect(operations, identifier)
             if observed.get("status") in {"running", "uncertain"}:
-                return {"status": observed["status"], "stage": "archive-index-review", "phase_id": identifier}
+                return {"status": ("blocked" if observed.get("binding_status") == "unverified" and observed["status"] == "uncertain" else observed["status"]), "stage": "archive-index-review", "phase_id": identifier,
+                        **({"reason": observed["binding_reason"], "observation": observed}
+                           if observed.get("binding_status") == "unverified" else {})}
         return None
     return None
 

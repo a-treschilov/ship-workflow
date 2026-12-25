@@ -18,6 +18,20 @@ import unicodedata
 
 
 import importlib.util
+import _imp
+
+_binding_path = Path(__file__).resolve().parent.parent / "lib" / "controller_binding.py"
+_binding_key = "ship_controller_binding:" + str(_binding_path)
+_imp.acquire_lock()
+try:
+    controller_binding = sys.modules.get(_binding_key)
+    if controller_binding is None:
+        _binding_spec = importlib.util.spec_from_file_location(_binding_key, _binding_path)
+        controller_binding = importlib.util.module_from_spec(_binding_spec)
+        _binding_spec.loader.exec_module(controller_binding)
+        sys.modules[_binding_key] = controller_binding
+finally:
+    _imp.release_lock()
 
 _git_spec = importlib.util.spec_from_file_location("ship_git_index", Path(__file__).resolve().parent.parent / "lib" / "git_index.py")
 git_index = importlib.util.module_from_spec(_git_spec)
@@ -90,8 +104,51 @@ def digest(value):
                                      ensure_ascii=True).encode()).hexdigest()
 
 
+_helper_access_binding = None
+
+
+def configure_helper_binding(binding):
+    """Install the enclosing controller's immutable policy for one helper process."""
+    global _helper_access_binding
+    require(isinstance(binding, dict) and set(binding) == {"contract_path", "contract_sha256", "inherited_policy"}
+            and isinstance(binding["contract_path"], str) and Path(binding["contract_path"]).is_absolute()
+            and isinstance(binding["contract_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", binding["contract_sha256"])
+            and isinstance(binding["inherited_policy"], (list, tuple)), "Invalid helper access binding")
+    policies = []
+    for item in binding["inherited_policy"]:
+        require(isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str)
+                and Path(item[0]).is_absolute() and isinstance(item[1], (list, tuple)), "Invalid helper access policy")
+        for path in item[1]:
+            relative_path(path)
+        policies.append((item[0], tuple(item[1])))
+    normalized = {**binding, "inherited_policy": tuple(policies)}
+    require(_helper_access_binding is None or _helper_access_binding == normalized,
+            "Helper access binding cannot change")
+    _helper_access_binding = normalized
+
+
 def contract_read_policy(path):
     """Read the declared exclusions or refuse a policy that cannot be enforced."""
+    binding = _helper_access_binding or controller_binding.current()
+    if binding is not None:
+        inherited = binding["inherited_policy"]
+        selected = Path(path).absolute() == Path(binding["contract_path"])
+        guarded = guard_excluded_paths(Path(path).absolute(), inherited, pinned=bool(inherited))
+        if not inherited:
+            guarded = guarded.resolve()
+        try:
+            with capture_open(guarded) as handle:
+                content = handle.read()
+            if selected and binding["contract_sha256"] is not None:
+                require(hashlib.sha256(content).hexdigest() == binding["contract_sha256"],
+                        "Helper contract changed")
+            value = json.loads(content)
+        except (json.JSONDecodeError, FileNotFoundError):
+            if selected:
+                raise
+            return inherited
+        return (*inherited, *read_policy_input(value)) if isinstance(value, dict) else inherited
     try:
         contract = load(path)
     except (json.JSONDecodeError, FileNotFoundError):
@@ -130,6 +187,9 @@ def read_policy_input(contract):
 
 
 def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False, mode=0o666):
+    binding = _helper_access_binding or controller_binding.current()
+    if binding is not None:
+        contract_read_policy(binding["contract_path"])
     path = Path(path)
     if not pinned:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +206,8 @@ def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False,
                 if sync:
                     handle.flush()
                     os.fsync(handle.fileno())
+            if binding is not None:
+                contract_read_policy(binding["contract_path"])
             os.link(temporary.name, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
             if sync:
                 os.fsync(parent)
@@ -267,6 +329,8 @@ def validate_run(contract_path, attempt_id, workflow):
         opener = capture_open(contract_source) if policies else open(contract_source, "rb")
         with opener as contract_input:
             contract_hash = hashlib.file_digest(contract_input, "sha256").hexdigest()
+        if _helper_access_binding is not None:
+            require(contract_hash == _helper_access_binding["contract_sha256"], "Helper contract changed")
         seal = guard(root / "setup-seals" / (identifier + ".json"))
         write_once(seal, {"schema_version": 2, "run_id": meta["run_id"], "phase_id": identifier,
                           "contract_sha256": contract_hash}, pinned=bool(policies))
@@ -352,13 +416,13 @@ def guarded_exists(path, policies):
     path = Path(path).absolute()
     if not policies:
         return path.exists() or path.is_symlink()
-    guard_excluded_paths(path, policies, pinned=True)
-    parent = guard_excluded_paths(path.parent, policies, pinned=True)
     try:
+        guard_excluded_paths(path, policies, pinned=True)
+        parent = guard_excluded_paths(path.parent, policies, pinned=True)
         with open_directory(parent) as fd:
             os.stat(path.name, dir_fd=fd, follow_symlinks=False)
         return True
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
@@ -1063,6 +1127,21 @@ def main():
     spec.loader.exec_module(cli)
     parser = cli.build_parser(__doc__, END_REASONS)
     args = parser.parse_args()
+    if getattr(args, "access_binding_stdin", False):
+        require(args.command != "record-evidence" or args.batch != "-",
+                "Evidence batch stdin cannot share the helper binding stream")
+        raw_binding = sys.stdin.read(1048577)
+        require(len(raw_binding) <= 1048576, "Helper access binding is too large")
+        configure_helper_binding(json.loads(raw_binding))
+        require(Path(args.contract).absolute() == Path(_helper_access_binding["contract_path"]),
+                "Helper access binding names a different contract")
+        with controller_binding.scope(args.contract, _helper_access_binding["inherited_policy"],
+                                      _helper_access_binding["contract_sha256"]):
+            return main_dispatch(args)
+    return main_dispatch(args)
+
+
+def main_dispatch(args):
     if args.command != "replace-setup" and getattr(args, "contract", None):
         policies = contract_read_policy(args.contract)
         source = guard_excluded_paths(Path(args.contract).absolute(), policies, pinned=bool(policies))
@@ -1074,10 +1153,19 @@ def main():
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                return dispatch(args)
+                result = dispatch(args)
+                if _helper_access_binding is not None:
+                    contract_read_policy(args.contract)
+                return result
             finally:
                 if args.command in {"validate-run", "phase", "transition", "complete", "amend-requirements"}:
-                    capture_usage_locked(root, policies)
+                    try:
+                        if _helper_access_binding is not None:
+                            contract_read_policy(args.contract)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        capture_usage_locked(root, policies)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
@@ -1136,6 +1224,8 @@ def load_workflow():
     spec = importlib.util.spec_from_file_location("ship_workflow", path)
     workflow = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(workflow)
+    if _helper_access_binding is not None:
+        workflow.configure_helper_binding(_helper_access_binding)
     return workflow
 
 

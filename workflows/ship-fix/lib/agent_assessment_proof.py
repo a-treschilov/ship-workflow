@@ -19,7 +19,7 @@ response = load("agent_assessment_result")
 cross = load("cross_repo_observation")
 
 
-def validate(value, repo, path, assessment, previous_path, previous, final, *, access):
+def validate(value, repo, path, assessment, previous_path, previous, final, *, access, live=True):
     identifier = assessment.get("agent_checker_phase_id")
     access.require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]+", identifier),
                    "Invalid checker phase ID")
@@ -219,7 +219,6 @@ def validate(value, repo, path, assessment, previous_path, previous, final, *, a
             with agent.operation_journal.open_directory(operations) as directory:
                 exists = agent.operation_journal.exists_at(directory, paths[0].name)
             if exists:
-                retry.validate(contract, value, repo, prior, previous_hash, workflow=access,
-                               journal=agent.operation_journal, agent=agent)
-                prior_paths.extend(map(str, paths))
+                prior_paths.extend(retry.validate(contract, value, repo, prior, previous_hash, workflow=access,
+                                                  journal=agent.operation_journal, agent=agent, live=live))
     return [str(start_path), str(end_path), *operation_paths, *observations, *cross_paths, *prior_paths, *scenario_paths]

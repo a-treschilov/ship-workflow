@@ -25,7 +25,7 @@ def paths(contract, identifier):
             root / "tasks" / (identifier + ".json"), operations / (identifier + "-role.json"))
 
 
-def decision(contract, value, repo, slice_id, identifier, state_path, *, workflow, journal, agent):
+def decision(contract, value, repo, slice_id, identifier, state_path, *, workflow, journal, agent, live=True):
     marker, diagnostic, task_path, dispatch_path, launch_path, start_path, artifact_path, role_path = paths(contract, identifier)
     for path in (*paths(contract, identifier), Path(state_path)):
         workflow.guard_path(path, value)
@@ -49,7 +49,7 @@ def decision(contract, value, repo, slice_id, identifier, state_path, *, workflo
     expected = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
                 "stdin_sha256": hashlib.sha256(task["prompt"].encode()).hexdigest(), "locks": task["locks"],
                 "policy_contract": str(contract)}
-    if launch != expected:
+    if not journal.worker_launch_matches(launch, expected, launch_path, inherited_policy=value.get("_read_policy", ()), expected_sha256=value.get("_expected_contract_sha256"), live=live):
         raise ValueError("Slice repair launch differs from its task")
     with journal.open_regular(diagnostic) as handle:
         if not handle.read():
@@ -90,7 +90,7 @@ def validate(contract, value, repo, slice_id, identifier, state_path, *, workflo
     marker, *_ = paths(contract, identifier)
     workflow.guard_path(marker, value)
     saved, _ = journal.read(marker)
-    if saved != decision(contract, value, repo, slice_id, identifier, state_path, workflow=workflow, journal=journal, agent=agent):
+    if saved != decision(contract, value, repo, slice_id, identifier, state_path, workflow=workflow, journal=journal, agent=agent, live=live):
         raise ValueError("Slice repair launch retry evidence changed")
     if live:
         status = agent.inspect(Path(contract).parent / "operations", identifier).get("status")
@@ -98,4 +98,4 @@ def validate(contract, value, repo, slice_id, identifier, state_path, *, workflo
             raise BlockingIOError("Slice repair worker lock is busy")
         if status != "absent":
             raise ValueError("Slice repair worker is not confirmed absent")
-    return list(map(str, paths(contract, identifier)))
+    return list(map(str, paths(contract, identifier))) + retirement.binding_paths(contract, value, identifier, workflow=workflow, journal=journal)

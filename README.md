@@ -190,6 +190,9 @@ Publication requires filesystem support for exclusive renames and atomic index e
 witness remains in run history, or beside the archived plan if run-local placement is unavailable.
 `auto-status` observes the saved bootstrap directory using its original repository mapping and read policy,
 without reopening the plan or starting a worker.
+New bootstraps record their selected run before controller start, so an authenticated receipt can locate the
+controller after a worker exits even if its final response was lost. Status observes the controller independently;
+an incomplete or conflicting record still requires inspection.
 The non-resetting 24-hour deadline starts with preparation and carries through the lifecycle run.
 An invalid proposed contract can be revised up to three times before a run is created; revisions retain the
 original input and share the technical retry budget.

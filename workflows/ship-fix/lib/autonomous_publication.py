@@ -147,7 +147,7 @@ def _publish_candidate(project_root, run_dir, candidate):
     if started:
         workflow_module.contract(str(run / "contract.json"))
         return {"status": "prepared", "contract_path": str(run / "contract.json"),
-                "bootstrap_sha256": candidate["bootstrap_sha256"]}
+                "bootstrap_sha256": candidate["bootstrap_sha256"], "contract_sha256": candidate["contract_sha256"]}
     # Snapshot precedes contract: a failed setup never freezes a missing approved plan.
     prefix = (([run / "approved-plan.md"] if workflow == "ship" else [])
               + [run / "inputs/autonomy-bootstrap.json"] + [Path(item["path"]) for item in schedules.values()])
@@ -159,4 +159,4 @@ def _publish_candidate(project_root, run_dir, candidate):
         publish_once(path, files[path], policies)
     workflow_module.contract(str(run / "contract.json"))
     return {"status": "prepared", "contract_path": str(run / "contract.json"),
-            "bootstrap_sha256": candidate["bootstrap_sha256"]}
+            "bootstrap_sha256": candidate["bootstrap_sha256"], "contract_sha256": candidate["contract_sha256"]}

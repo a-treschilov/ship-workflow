@@ -570,6 +570,70 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         with self.assertRaises(ValueError):
             slice_checks.advance(self.project, self.contract, "api", "a")
 
+    def test_bound_slice_failure_seals_its_handoff(self):
+        path = Path(__file__).resolve().parents[2] / "lib/slice_gate_failure.py"
+        spec = importlib.util.spec_from_file_location("ship_test_bound_slice_gate_failure", path)
+        failure = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(failure)
+        args, _ = self.prepare_run(check_code="raise SystemExit(4)", technical_retries=0)
+        self.assertEqual("implemented", self.run_step(auto, args)["status"])
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
+            with slice_checks.runtime.state.controller_binding.scope(self.contract, policy, selected):
+                result = slice_checks.advance(self.project, self.contract, "api", "a")
+            if result["status"] in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("blocked", result["status"], result)
+        with slice_checks.runtime.state.controller_binding.scope(self.contract, policy, selected):
+            value = workflow.contract(str(self.contract))
+            published = failure.publish(Path(self.project), Path(self.contract), value, "api", "a",
+                                        workflow=workflow, checks=slice_checks)
+            record = published["record"]
+            marker = self.run / "operations" / (result["phase_id"] + "-handoff-complete.json")
+            self.assertEqual(workflow.sha(marker), record["artifact_hashes"][str(marker)])
+            marker.write_bytes(marker.read_bytes() + b" ")
+            with self.assertRaises(ValueError):
+                failure.verify_historical(Path(self.contract), value, "api", "a", published["path"],
+                                          published["sha256"], record["state_path"], workflow=workflow,
+                                          checks=slice_checks)
+
+    def test_bound_slice_failure_seals_handoffs_for_both_attempts(self):
+        path = Path(__file__).resolve().parents[2] / "lib/slice_gate_failure.py"
+        spec = importlib.util.spec_from_file_location("ship_test_bound_slice_retry_failure", path)
+        failure = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(failure)
+        args, _ = self.prepare_run(check_code="raise SystemExit(4)", technical_retries=1)
+        self.assertEqual("implemented", self.run_step(auto, args)["status"])
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
+            with slice_checks.runtime.state.controller_binding.scope(self.contract, policy, selected):
+                result = slice_checks.advance(self.project, self.contract, "api", "a")
+            if result["status"] in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("blocked", result["status"], result)
+        self.assertTrue(result["phase_id"].endswith("-retry-1"))
+        with slice_checks.runtime.state.controller_binding.scope(self.contract, policy, selected):
+            value = workflow.contract(str(self.contract))
+            published = failure.publish(Path(self.project), Path(self.contract), value, "api", "a",
+                                        workflow=workflow, checks=slice_checks)
+        record = published["record"]
+        markers = list((self.run / "operations").glob("auto-slice-pre-review-*-handoff-complete.json"))
+        self.assertEqual(2, len(markers))
+        for marker in markers:
+            self.assertEqual(workflow.sha(marker), record["artifact_hashes"][str(marker)])
+        historical_value = workflow.contract(str(self.contract), inherited_policy=policy, expected_sha256=selected)
+        verify_args = (Path(self.contract), historical_value, "api", "a", published["path"],
+                       published["sha256"], record["state_path"])
+        self.assertEqual(record, failure.verify_historical(*verify_args, workflow=workflow, checks=slice_checks))
+        prior = next(marker for marker in markers if "-retry-" not in marker.name)
+        prior.write_bytes(prior.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            failure.verify_historical(*verify_args, workflow=workflow, checks=slice_checks)
+
     def test_slice_failure_candidate_binds_operation_and_source(self):
         path = Path(__file__).resolve().parents[2] / "lib/slice_gate_failure.py"
         spec = importlib.util.spec_from_file_location("ship_test_slice_gate_failure", path)

@@ -75,3 +75,17 @@ class AmendmentExecutionUnitTests(unittest.TestCase):
             execution.select_attempt(self.project, Path(self.contract), value, "api",
                                      previous, state_hash, entry, locks)
         self.assertTrue(identifier.startswith("auto-amendment-check-"))
+
+    def test_unconfirmed_handoff_does_not_consume_a_retry(self):
+        value = {"autonomy": {"technical_retries": 1}}
+        previous = {"source_manifest": "/run/source.json", "scope": ["source.txt"]}
+        entry = {"criterion_id": "fix.extra-runtime", "argv": [sys.executable, "-c", "pass"], "reason": "Check"}
+        unverified = {"status": "uncertain", "binding_status": "unverified", "binding_reason": "handoff missing"}
+        with patch.object(execution.journal, "inspect_current", return_value=unverified) as inspect, \
+             patch.object(execution.probe.phase, "artifact_exists", return_value=False):
+            attempt, stopped = execution.select_attempt(self.project, Path(self.contract), value, "api",
+                previous, "a" * 64, entry, [])
+        self.assertEqual(0, attempt)
+        self.assertEqual(("blocked", "handoff missing"), (stopped["status"], stopped["reason"]))
+        inspect.assert_called_once()
+        self.fresh.assert_not_called()

@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from autonomous_schedule_fixtures import supervisor, workflow
 from lifecycle_fixtures import LifecycleFixture
@@ -58,8 +59,44 @@ class SupervisorGuardRecoveryTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("blocked", controller.record(self.contract, workflow.sha(self.contract), RuntimeError("crash"), **later)["status"])
         self.assertEqual("blocked", controller.record(self.contract, workflow.sha(self.contract), RuntimeError("crash"), **kwargs)["status"])
 
+    def test_inherited_exclusion_blocks_recovery_publication(self):
+        policy = ((str(self.run), ("operations/supervisor-guard-recovery",)),)
+        with self.assertRaises(ValueError):
+            recovery.record(self.contract, workflow.sha(self.contract), -9, workflow=workflow,
+                            journal=supervisor.journal, runtime=supervisor.runtime, inherited_policy=policy)
+        self.assertFalse((self.run / "operations/supervisor-guard-recovery").exists())
+
+    def test_changed_contract_is_rejected_before_recovery_validation(self):
+        digest = workflow.sha(self.contract)
+        self.c["autonomy"]["technical_retries"] = 100
+        self.save("contract.json", self.c)
+        with mock.patch.object(workflow, "contract", side_effect=AssertionError("validation must not run")):
+            with self.assertRaisesRegex(ValueError, "Supervisor contract changed"):
+                recovery.inspect(self.contract, digest, workflow=workflow, journal=supervisor.journal,
+                                 runtime=supervisor.runtime)
+
+    def test_journal_publication_honours_inherited_exclusion(self):
+        directory = self.run / "operations" / "private"
+        directory.mkdir(parents=True)
+        policy = ((str(self.run), ("operations/private",)),)
+        with self.assertRaises(ValueError):
+            supervisor.journal.publish(directory / "attempt.json", {}, policy_contract=self.contract,
+                                       inherited_policy=policy)
+        self.assertFalse((directory / "attempt.json").exists())
+
+    def test_controller_recovery_preserves_inherited_exclusion(self):
+        controller = supervisor.load("controller_recovery")
+        policy = ((str(self.run), ("operations/controller-recovery",)),)
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            controller.record(self.contract, workflow.sha(self.contract), RuntimeError("crash"),
+                              workflow=workflow, journal=supervisor.journal, runtime=supervisor.runtime,
+                              inherited_policy=policy)
+        self.assertFalse((self.run / "operations/controller-recovery").exists())
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(loader.loadTestsFromName(name, SupervisorGuardRecoveryTests) for name in (
         "test_guard_retries_remain_bounded_across_reloads", "test_zero_retry_budget_blocks_first_guard_failure",
-        "test_controller_restart_event_is_charged_once"))
+        "test_controller_restart_event_is_charged_once", "test_inherited_exclusion_blocks_recovery_publication",
+        "test_changed_contract_is_rejected_before_recovery_validation", "test_journal_publication_honours_inherited_exclusion",
+        "test_controller_recovery_preserves_inherited_exclusion"))

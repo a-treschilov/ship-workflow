@@ -46,9 +46,20 @@ HELPER = ".agents/workflows/ship-fix/scripts/ship_state.py"
 MODELS = ".agents/workflows/ship-fix/scripts/agent_models.py"
 
 
-def helper(project, *args):
-    result = subprocess.run([sys.executable, "-I", "-B", HELPER, *map(str, args)], cwd=project,
-                            capture_output=True, text=True, errors="replace")
+def helper(project, *args, access_binding=None):
+    argv = [sys.executable, "-I", "-B", HELPER, *map(str, args)]
+    options = {}
+    active = phase.agent_operation.runtime_access.state.controller_binding.current()
+    if active is not None:
+        if access_binding is not None and access_binding != active:
+            raise ValueError("Helper access binding differs from the active controller")
+        access_binding = active
+    if access_binding is not None:
+        if access_binding["contract_sha256"] is None:
+            raise ValueError("Helper access binding needs a selected contract hash")
+        argv.append("--access-binding-stdin")
+        options["input"] = json.dumps(access_binding)
+    result = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace", **options)
     if result.returncode:
         raise ValueError("Review helper failed: " + result.stderr.strip())
     return result.stdout
@@ -77,7 +88,7 @@ def prompt_for(project, contract, value, repo, previous, packet, events, identif
                                          ensure_ascii=True, separators=(",", ":")) + "\n")
 
 
-def ensure_models(project, contract, host):
+def ensure_models(project, contract, host, *, inherited_policy=(), expected_contract_sha256=None):
     """Refresh managed role adapters before a fresh noninteractive dispatch."""
     roles = ("implementer", "reviewer", "plan-checker", "slicer")
     paths = [project / MODELS, project / ".agents/agent-models.yaml",
@@ -85,11 +96,15 @@ def ensure_models(project, contract, host):
              *(project / ".agents/roles" / (role + ".md") for role in roles),
              *(project / (".codex/agents" if host == "codex" else ".claude/agents")
                / (role + (".toml" if host == "codex" else ".md")) for role in roles)]
-    phase.agent_operation.runtime_access.guard(contract, paths)
+    def guard():
+        phase.agent_operation.runtime_access.guard(contract, paths, inherited_policy=inherited_policy,
+                                                   expected_sha256=expected_contract_sha256)
+    guard()
     env = os.environ.copy()
     env.pop("SHIP_ROOT", None)
 
     def run(command):
+        guard()
         return subprocess.run([sys.executable, "-I", "-B", MODELS, command, "--host", host], cwd=project,
                               env=env, capture_output=True, text=True, errors="replace")
 
@@ -297,7 +312,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
                 raise
             return {"status": "running", "phase_id": identifier}
         if observation["status"] in {"running", "uncertain"}:
-            return {"status": observation["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observation.get("binding_status") == "unverified"
+                               and observation["status"] == "uncertain" else observation["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observation["binding_reason"], "observation": observation}
+                       if observation.get("binding_status") == "unverified" else {})}
         try:
             phase.agent_operation.require_phase_status(observation, "passed")
             outcome = "passed"

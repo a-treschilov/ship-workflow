@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
+import signal
 import stat
 import subprocess
 import sys
@@ -48,20 +50,26 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def publish(path, value, *, policy_contract=None):
+def publish(path, value, *, policy_contract=None, inherited_policy=(), expected_contract_sha256=None, before_link=None):
     """Publish complete JSON exactly once, including across interrupted writes."""
+    binding_module = sys.modules.get("ship_controller_binding:" + str(Path(__file__).resolve().with_name("controller_binding.py")))
+    active = binding_module.current() if binding_module is not None else None
+    if policy_contract is None and active is not None:
+        policy_contract = active["contract_path"]
     guard = None
     if policy_contract is not None:
         access_spec = importlib.util.spec_from_file_location("ship_publish_runtime_access", Path(__file__).with_name("runtime_access.py"))
         access = importlib.util.module_from_spec(access_spec)
         access_spec.loader.exec_module(access)
-        access.guard(policy_contract, [path, path.parent])
-        guard = lambda name: access.guard(policy_contract, [path.parent / name])
+        access.guard(policy_contract, [path, path.parent], inherited_policy=inherited_policy,
+                     expected_sha256=expected_contract_sha256)
+        guard = lambda name: access.guard(policy_contract, [path.parent / name], inherited_policy=inherited_policy,
+                                          expected_sha256=expected_contract_sha256)
     with open_directory(path.parent) as directory:
-        publish_at(directory, path.name, value, guard=guard)
+        publish_at(directory, path.name, value, guard=guard, before_link=before_link)
 
 
-def publish_at(directory, name, value, *, guard=None):
+def publish_at(directory, name, value, *, guard=None, before_link=None):
     payload = (json.dumps(value, sort_keys=True, ensure_ascii=True) + "\n").encode()
     temporary = ".operation-" + secrets.token_hex(16) + ".tmp"
     if guard is not None:
@@ -74,6 +82,10 @@ def publish_at(directory, name, value, *, guard=None):
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        if guard is not None:
+            guard(name)
+        if before_link is not None:
+            before_link()
         os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         os.fsync(directory)
     finally:
@@ -181,7 +193,8 @@ def guard_operation(policy_contract, directory, identifier, cwd):
     access_spec.loader.exec_module(access)
     root = Path(directory)
     suffixes = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr",
-                "-worker-stderr", "-worker-request.json")
+                "-worker-stderr", "-worker-request.json", "-worker-binding.json", "-handoff-failure.json",
+                "-handoff-complete.json")
     if identifier.startswith("auto-amendment-check-"):
         suffixes += ("-amendment-retry.json",)
     if identifier.startswith("auto-implement-"):
@@ -278,6 +291,87 @@ def inspect(directory, identifier):
             os.close(fd)
 
 
+def confirmed_pre_dispatch_failure(parent, identifier, observed):
+    """Recognize only a journaled worker preflight failure before any process was started."""
+    result = observed.get("result") if observed.get("status") == "finished" else None
+    error = result.get("error") if isinstance(result, dict) else None
+    empty = hashlib.sha256(b"").hexdigest()
+    return (isinstance(result, dict) and result.get("exit_code") is None
+            and isinstance(error, str) and error.startswith("Agent preflight failed: ")
+            and result.get("stdout_sha256") == result.get("stderr_sha256") == empty
+            and not any(exists_at(parent, identifier + suffix) for suffix in
+                        ("-process.json", "-process-end.json", "-handoff-complete.json", "-handoff-failure.json")))
+
+
+def inspect_current(directory, identifier):
+    """Observe a current worker without treating an unbound result as a new bound result."""
+    module = sys.modules.get("ship_controller_binding:" + str(Path(__file__).resolve().with_name("controller_binding.py")))
+    binding = module.current() if module is not None else None
+    if binding is not None:
+        access_spec = importlib.util.spec_from_file_location("ship_current_operation_access", Path(__file__).with_name("runtime_access.py"))
+        access = importlib.util.module_from_spec(access_spec)
+        access_spec.loader.exec_module(access)
+        root = Path(directory)
+        access.guard(binding["contract_path"], [root, *(root / (identifier + suffix) for suffix in
+            (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr",
+             "-worker-request.json", "-worker-binding.json", "-handoff-failure.json", "-handoff-complete.json"))])
+    observed = inspect(directory, identifier)
+    if observed["status"] == "absent":
+        return observed
+    if binding is None:
+        intent = observed.get("intent")
+        if (observed["status"] != "running" and isinstance(intent, dict)
+                and ("worker_binding_sha256" in intent or intent.get("binding_handoff_required") is True)):
+            return {"status": "uncertain", "binding_status": "unverified",
+                    "binding_reason": "The original controller binding is required to reconcile this operation",
+                    "observation": observed}
+        return observed
+    try:
+        with open_directory(directory) as parent:
+            failure_name = identifier + "-handoff-failure.json"
+            if observed["status"] != "running" and exists_at(parent, failure_name):
+                access_spec = importlib.util.spec_from_file_location("ship_handoff_failure_access", Path(__file__).with_name("runtime_access.py"))
+                access = importlib.util.module_from_spec(access_spec)
+                access_spec.loader.exec_module(access)
+                access.guard(binding["contract_path"], [Path(directory) / failure_name])
+                failure, _ = read_at(parent, failure_name)
+                _, intent_sha256 = read_at(parent, identifier + "-intent.json")
+                require(isinstance(failure, dict) and set(failure) == {"schema_version", "id", "intent_sha256", "reason"}
+                        and failure.get("schema_version") == 1 and failure.get("id") == identifier
+                        and failure.get("intent_sha256") == intent_sha256
+                        and isinstance(failure.get("reason"), str), "Invalid worker handoff failure")
+                raise ValueError("Check runner handoff failed; operation requires reconciliation: " + failure["reason"])
+            if observed["status"] != "running" and observed.get("intent", {}).get("binding_handoff_required") is True:
+                complete_name = identifier + "-handoff-complete.json"
+                if exists_at(parent, complete_name):
+                    complete, _ = read_at(parent, complete_name)
+                    _, intent_sha256 = read_at(parent, identifier + "-intent.json")
+                    payload_hash = worker_binding_record(identifier, binding)["binding_sha256"]
+                    require(complete == {"schema_version": 1, "id": identifier, "intent_sha256": intent_sha256,
+                                         "binding_sha256": payload_hash}, "Check runner handoff confirmation differs")
+                else:
+                    require(confirmed_pre_dispatch_failure(parent, identifier, observed),
+                            "Check runner handoff was not confirmed")
+            verified = verify_worker_binding(parent, identifier, binding)
+            if not verified:
+                raise ValueError("Existing worker has no verifiable controller binding")
+            _, digest = read_at(parent, identifier + "-worker-binding.json")
+            launch, _ = read_at(parent, identifier + "-worker-request.json")
+            require(isinstance(launch, dict) and launch.get("worker_binding_sha256") == digest,
+                    "Worker request does not bind its controller policy")
+            if observed["status"] != "running":
+                intent = observed.get("intent")
+                require(isinstance(intent, dict) and intent.get("worker_binding_sha256") == digest,
+                        "Operation intent does not bind its controller policy")
+    except (ValueError, FileNotFoundError) as error:
+        if observed["status"] == "running":
+            return {**observed, "binding_status": "unverified", "binding_reason": str(error)}
+        return {"status": "uncertain", "binding_status": "unverified",
+                "binding_reason": "Operation result requires controller binding reconciliation: " + str(error),
+                "observation": observed}
+    return observed
+
+
 def execute(directory, identifier, argv, cwd, stdin=None, locks=None, policy_contract=None, *, inherited_lock=None,
             deadline=None):
     """Execute one operation once; duplicate calls return its recorded outcome.
@@ -331,6 +425,68 @@ def require_same_request(request, argv, cwd, stdin, locks, policy_contract, dead
             or request.get("stdin_sha256") != stdin_hash or request.get("locks", []) != locks
             or request.get("policy_contract") != policy_contract or request.get("deadline") != deadline):
         raise ValueError("Operation ID already belongs to a different request")
+
+
+def worker_binding_record(identifier, binding):
+    payload = json.dumps(binding, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    return {"schema_version": 1, "id": identifier, "contract_path": binding["contract_path"],
+            "contract_sha256": binding["contract_sha256"], "binding_sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def worker_binding_record_hash(record):
+    payload = (json.dumps(record, sort_keys=True, ensure_ascii=True) + "\n").encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def worker_launch_matches(launch, expected, launch_path, *, inherited_policy=(), expected_sha256=None, live=True):
+    """Accept a legacy launch or verify its immutable controller-binding reference."""
+    if not isinstance(launch, dict):
+        return False
+    if "worker_binding_sha256" not in launch:
+        return launch == expected
+    digest = launch["worker_binding_sha256"]
+    if ({key: value for key, value in launch.items() if key != "worker_binding_sha256"} != expected
+            or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not isinstance(expected.get("policy_contract"), str)):
+        return False
+    path = Path(launch_path).with_name(expected["id"] + "-worker-binding.json")
+    spec = importlib.util.spec_from_file_location("ship_launch_runtime_access", Path(__file__).with_name("runtime_access.py"))
+    access = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(access)
+    inherited_policy, expected_sha256 = access.state.controller_binding.merge(expected["policy_contract"],
+                                                                               inherited_policy, expected_sha256)
+    access.guard(expected["policy_contract"], [path], inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+    record, actual = read(path)
+    binding = access.state.controller_binding.current()
+    if live and binding is not None and record != worker_binding_record(expected["id"], binding):
+        return False
+    guarded_contract = access.state.guard_excluded_paths(Path(expected["policy_contract"]), inherited_policy,
+                                                         pinned=bool(inherited_policy))
+    if not inherited_policy:
+        guarded_contract = guarded_contract.resolve()
+    with access.state.capture_open(guarded_contract) as handle:
+        contract_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    if expected_sha256 is not None and contract_digest != expected_sha256:
+        raise ValueError("Runtime contract changed")
+    return (actual == digest and isinstance(record, dict)
+            and set(record) == {"schema_version", "id", "contract_path", "contract_sha256", "binding_sha256"}
+            and record.get("schema_version") == 1 and record.get("id") == expected["id"]
+            and record.get("contract_path") == expected["policy_contract"]
+            and record.get("contract_sha256") == contract_digest
+            and isinstance(record.get("contract_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", record["contract_sha256"]) is not None
+            and isinstance(record.get("binding_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", record["binding_sha256"]) is not None)
+
+
+def verify_worker_binding(parent, identifier, binding):
+    name = identifier + "-worker-binding.json"
+    if not exists_at(parent, name):
+        return binding is None
+    require(binding is not None, "Existing worker requires its original controller binding")
+    observed, _ = read_at(parent, name)
+    require(observed == worker_binding_record(identifier, binding), "Existing worker controller binding differs")
+    return True
 
 
 def parse_deadline(deadline):
@@ -394,6 +550,17 @@ def _execute_locked(parent, identifier, argv, cwd, stdin, locks, lock_fds, polic
     request = {"schema_version": 1, "id": identifier, "argv": argv, "cwd": str(cwd),
                "stdin_sha256": hashlib.sha256(stdin.encode()).hexdigest() if stdin is not None else None,
                "locks": locks, "policy_contract": policy_contract, "started_at": now()}
+    binding_name = identifier + "-worker-binding.json"
+    if exists_at(parent, binding_name):
+        binding_record, binding_hash = read_at(parent, binding_name)
+        launch, _ = read_at(parent, identifier + "-worker-request.json")
+        require(isinstance(binding_record, dict) and isinstance(launch, dict)
+                and launch.get("worker_binding_sha256") == binding_hash,
+                "Worker request does not bind its controller policy")
+        request["worker_binding_sha256"] = binding_hash
+    binding_module = sys.modules.get("ship_controller_binding:" + str(Path(__file__).resolve().with_name("controller_binding.py")))
+    if binding_module is not None and binding_module.current() is not None and checks_runner_request(identifier, argv):
+        request["binding_handoff_required"] = True
     if deadline is not None:
         request["deadline"] = deadline
     intent, result = identifier + "-intent.json", identifier + "-result.json"
@@ -417,29 +584,49 @@ def _execute_locked(parent, identifier, argv, cwd, stdin, locks, lock_fds, polic
     return _inspect_at(parent, identifier)
 
 
-def autonomous_deadline(policy_contract):
+def autonomous_deadline(policy_contract, *, inherited_policy=(), expected_contract_sha256=None):
     """Validate the scheduler's original run binding before enforcing its deadline."""
     contract_path = Path(policy_contract)
     access_spec = importlib.util.spec_from_file_location("ship_deadline_access", Path(__file__).with_name("runtime_access.py"))
     access = importlib.util.module_from_spec(access_spec)
     access_spec.loader.exec_module(access)
+    inherited_policy, expected_contract_sha256 = access.state.controller_binding.merge(
+        contract_path, inherited_policy, expected_contract_sha256)
     run_path = contract_path.parent / "run.json"
     binding_path = contract_path.parent / "operations" / "scheduler-start.json"
     operations = binding_path.parent
-    access.guard(policy_contract, [contract_path, run_path, binding_path, operations / "scheduler.lock",
-                                   operations / "supervisor-config.json"])
-    policies = access.state.contract_read_policy(contract_path)
+    bound_contract = None
+    if expected_contract_sha256 is not None:
+        guarded = access.state.guard_excluded_paths(contract_path, inherited_policy, pinned=bool(inherited_policy))
+        if not inherited_policy:
+            guarded = guarded.resolve()
+        bound_contract, digest = read(guarded)
+        if digest != expected_contract_sha256 or not isinstance(bound_contract, dict):
+            raise ValueError("Autonomous deadline contract changed")
+        policies = (*inherited_policy, *access.state.read_policy_input(bound_contract))
+        for path in (contract_path, run_path, binding_path, operations, operations / "scheduler.lock",
+                     operations / "supervisor-config.json"):
+            access.state.guard_excluded_paths(path, policies, pinned=bool(policies))
+    else:
+        if inherited_policy:
+            raise ValueError("Inherited deadline policy requires a bound contract hash")
+        access.guard(policy_contract, [contract_path, run_path, binding_path, operations / "scheduler.lock",
+                                       operations / "supervisor-config.json"])
+        policies = access.state.contract_read_policy(contract_path)
     pinned_contract = access.state.guard_excluded_paths(contract_path, policies, pinned=bool(policies))
     pinned_operations = access.state.guard_excluded_paths(operations, policies, pinned=bool(policies))
     if not policies:
         pinned_contract, pinned_operations = pinned_contract.resolve(), pinned_operations.resolve()
+    pinned_run = access.state.guard_excluded_paths(pinned_contract.parent / "run.json", policies, pinned=bool(policies))
     with open_directory(pinned_operations) as directory:
         if not exists_at(directory, binding_path.name):
             if exists_at(directory, "scheduler.lock") or exists_at(directory, "supervisor-config.json"):
                 raise ValueError("Autonomous deadline binding is missing")
             return None
     contract, contract_hash = read(pinned_contract)
-    run, run_hash = read(pinned_contract.parent / "run.json")
+    if bound_contract is not None and (contract_hash != expected_contract_sha256 or contract != bound_contract):
+        raise ValueError("Autonomous deadline contract changed")
+    run, run_hash = read(pinned_run)
     binding, _ = read(pinned_operations / "scheduler-start.json")
     policy = contract.get("autonomy") if isinstance(contract, dict) else None
     if not isinstance(policy, dict) or type(policy.get("deadline_seconds")) is not int or policy["deadline_seconds"] <= 0:
@@ -458,7 +645,31 @@ def autonomous_deadline(policy_contract):
                 "deadline_at": deadline.isoformat()}
     if binding != expected:
         raise ValueError("Autonomous deadline binding changed")
+    if bound_contract is not None and file_sha256(pinned_contract) != expected_contract_sha256:
+        raise ValueError("Autonomous deadline contract changed")
     return deadline
+
+
+def checks_runner_request(identifier, argv):
+    return (identifier.startswith(("auto-scenario-", "auto-amendment-check-", "auto-gates-", "auto-pre-review-",
+                                   "auto-preflight-", "auto-slice-pre-review-")) and len(argv) >= 4
+            and argv[:3] == [sys.executable, "-I", "-B"]
+            and argv[3] == ".agents/workflows/ship-fix/scripts/ship_run_checks.py")
+
+
+def write_handoff(descriptor, payload, timeout=10):
+    """Send a bounded binding without waiting indefinitely for a stalled reader."""
+    os.set_blocking(descriptor, False)
+    until = time.monotonic() + timeout
+    remaining = memoryview(payload)
+    while remaining:
+        wait = until - time.monotonic()
+        if wait <= 0 or not select.select([], [descriptor], [], wait)[1]:
+            raise TimeoutError("Check runner did not consume its binding")
+        try:
+            remaining = remaining[os.write(descriptor, remaining):]
+        except BlockingIOError:
+            continue
 
 
 def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier, intent_sha256, policy_contract,
@@ -475,6 +686,7 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
             slicer.preflight(parent, identifier, argv, str(cwd), stdin, locks, requested_deadline)
         except (ValueError, OSError, KeyError, TypeError) as error:
             return {"exit_code": None, "error": "Slicer preflight failed: " + str(error)}
+    trusted_checks_runner = False
     if policy_contract is not None:
         try:
             run_deadline = autonomous_deadline(policy_contract)
@@ -499,17 +711,20 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
                 scenario = importlib.util.module_from_spec(scenario_spec)
                 scenario_spec.loader.exec_module(scenario)
                 scenario.preflight(policy_contract, identifier, argv, str(cwd), stdin, locks)
+                trusted_checks_runner = True
             elif identifier.startswith("auto-amendment-check-") and exists_at(parent, identifier + "-amendment-task.json"):
                 check_spec = importlib.util.spec_from_file_location("ship_worker_amendment_check", Path(__file__).with_name("autonomous_amendment_execution.py"))
                 check = importlib.util.module_from_spec(check_spec)
                 check_spec.loader.exec_module(check)
                 check.preflight(policy_contract, identifier, argv, str(cwd), stdin, locks)
+                trusted_checks_runner = True
             elif identifier.startswith(("auto-gates-", "auto-pre-review-", "auto-preflight-", "auto-slice-pre-review-")) and exists_at(parent, identifier + "-gate-task.json"):
                 gate_file = "autonomous_slice_checks.py" if identifier.startswith("auto-slice-pre-review-") else "autonomous_gates.py"
                 gate_spec = importlib.util.spec_from_file_location("ship_worker_gates", Path(__file__).with_name(gate_file))
                 gate = importlib.util.module_from_spec(gate_spec)
                 gate_spec.loader.exec_module(gate)
                 gate.preflight(policy_contract, identifier, argv, str(cwd), stdin, locks)
+                trusted_checks_runner = True
             else:
                 task = agent.load_task(Path(policy_contract).parent / "operations", identifier)
                 if (task["argv"] != argv or task["cwd"] != str(cwd) or task["prompt"] != stdin
@@ -520,16 +735,82 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
             return {"exit_code": None, "error": "Agent preflight failed: " + str(error)}
     if deadline is not None and datetime.now(timezone.utc) >= deadline:
         return {"exit_code": None, "error": "Autonomous deadline reached before dispatch"}
-    if lock_fds:
-        return process_guard.run(argv, cwd, stdin, out, err, lock_fds, parent, identifier, intent_sha256,
-                                 deadline=deadline.isoformat() if deadline is not None else None)
-    try:
-        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                   stdout=out, stderr=err, start_new_session=True, pass_fds=tuple(lock_fds))
-    except OSError as exc:
-        return {"exit_code": None, "error": str(exc)}
-    process.communicate(input=stdin.encode() if stdin is not None else None)
-    return {"exit_code": process.returncode, "error": None}
+    binding_module = sys.modules.get("ship_controller_binding:" + str(Path(__file__).resolve().with_name("controller_binding.py")))
+    binding = binding_module.current() if binding_module is not None else None
+    if trusted_checks_runner and not (len(argv) >= 4 and argv[:3] == [sys.executable, "-I", "-B"]
+                                      and argv[3] == ".agents/workflows/ship-fix/scripts/ship_run_checks.py"):
+        return {"exit_code": None, "error": "Validated check operation does not use the trusted runner"}
+    env = None
+    if trusted_checks_runner:
+        env = os.environ.copy()
+        env.pop("SHIP_CONTROLLER_BINDING_FD", None)
+    def launch(extra_fds=(), on_ready=None):
+        if lock_fds:
+            return process_guard.run(argv, cwd, stdin, out, err, lock_fds, parent, identifier, intent_sha256,
+                                     deadline=deadline.isoformat() if deadline is not None else None,
+                                     extra_fds=extra_fds, env=env, on_ready=on_ready)
+        try:
+            process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                       stdout=out, stderr=err, start_new_session=True,
+                                       pass_fds=tuple(lock_fds) + tuple(extra_fds), env=env)
+        except OSError as exc:
+            return {"exit_code": None, "error": str(exc)}
+        if on_ready is not None:
+            try:
+                on_ready()
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+        process.communicate(input=stdin.encode() if stdin is not None else None)
+        return {"exit_code": process.returncode, "error": None}
+    if trusted_checks_runner and binding is not None:
+        try:
+            payload = json.dumps(binding).encode()
+            require(len(payload) <= 1048576, "Check runner binding is too large")
+            read_fd, write_fd = os.pipe()
+        except (OSError, ValueError, TypeError) as error:
+            return {"exit_code": None, "error": "Check runner binding preparation failed: " + str(error)}
+        descriptors = [read_fd, write_fd]
+        def send_binding():
+            os.close(descriptors[0])
+            descriptors[0] = None
+            try:
+                write_handoff(descriptors[1], payload)
+                access_spec = importlib.util.spec_from_file_location("ship_handoff_publish_access", Path(__file__).with_name("runtime_access.py"))
+                access = importlib.util.module_from_spec(access_spec)
+                access_spec.loader.exec_module(access)
+                directory = Path(policy_contract).parent / "operations"
+                publish_at(parent, identifier + "-handoff-complete.json", {"schema_version": 1, "id": identifier,
+                    "intent_sha256": intent_sha256,
+                    "binding_sha256": worker_binding_record(identifier, binding)["binding_sha256"]},
+                    guard=lambda name: access.guard(policy_contract, [directory / name]))
+            except OSError as error:
+                # This marker is not a retry authorization: the child may
+                # already have executed even though transfer failed.
+                marker = identifier + "-handoff-failure.json"
+                access_spec = importlib.util.spec_from_file_location("ship_handoff_publish_access", Path(__file__).with_name("runtime_access.py"))
+                access = importlib.util.module_from_spec(access_spec)
+                access_spec.loader.exec_module(access)
+                directory = Path(policy_contract).parent / "operations"
+                publish_at(parent, marker, {"schema_version": 1, "id": identifier,
+                    "intent_sha256": intent_sha256, "reason": str(error)},
+                    guard=lambda name: access.guard(policy_contract, [directory / name]))
+                raise
+            finally:
+                os.close(descriptors[1])
+                descriptors[1] = None
+        env["SHIP_CONTROLLER_BINDING_FD"] = str(read_fd)
+        try:
+            return launch((read_fd,), send_binding)
+        finally:
+            for descriptor in descriptors:
+                if descriptor is not None:
+                    os.close(descriptor)
+    return launch()
 
 
 def validate_lock_fds(locks, descriptors):
@@ -580,6 +861,15 @@ def start_worker(directory, identifier, argv, cwd, stdin=None, locks=None, *, po
               "locks": locks, "policy_contract": policy_contract}
     request = {"directory": str(directory), "identifier": identifier, "argv": argv,
                "cwd": str(cwd), "stdin": stdin, "locks": locks, "policy_contract": policy_contract}
+    access_spec = importlib.util.spec_from_file_location("ship_worker_binding_access", Path(__file__).with_name("runtime_access.py"))
+    access = importlib.util.module_from_spec(access_spec)
+    access_spec.loader.exec_module(access)
+    binding = access.state.controller_binding.current()
+    if binding is not None:
+        require(policy_contract == binding["contract_path"] and binding["contract_sha256"] is not None,
+                "Worker requires the selected controller contract")
+        request["controller_binding"] = binding
+        launch["worker_binding_sha256"] = worker_binding_record_hash(worker_binding_record(identifier, binding))
     if deadline is not None:
         launch["deadline"] = deadline
         request["deadline"] = deadline
@@ -593,14 +883,37 @@ def start_worker(directory, identifier, argv, cwd, stdin=None, locks=None, *, po
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if exists_at(parent, launch_path.name):
-                    existing, _ = read_at(parent, launch_path.name)
-                    if existing != launch:
-                        raise ValueError("Operation ID already belongs to a different worker request")
+                if not exists_at(parent, launch_path.name):
+                    # The lock owner has not yet published its request.  Do not
+                    # guess its identity or start a second worker; the next
+                    # observation will reconcile the published request.
+                    return None
+                require(verify_worker_binding(parent, identifier, binding),
+                        "Existing worker has no verifiable controller binding")
+                existing, _ = read_at(parent, launch_path.name)
+                if existing != launch:
+                    raise ValueError("Operation ID already belongs to a different worker request")
                 return None
+            binding_name = identifier + "-worker-binding.json"
+            bound = verify_worker_binding(parent, identifier, binding)
             existing = _inspect_at(parent, identifier)
+            if not bound:
+                historical = ("-worker-request.json", "-intent.json", "-result.json", "-process.json",
+                              "-process-end.json", "-stdout", "-stderr", "-worker-stderr")
+                require(existing["status"] == "absent" and not any(exists_at(parent, identifier + suffix)
+                                                                    for suffix in historical),
+                        "Existing worker has no verifiable controller binding")
+                require_not_retired(parent, identifier)
+                publish_at(parent, binding_name, worker_binding_record(identifier, binding),
+                           guard=lambda name: access.guard(binding["contract_path"], [directory / name]))
             if existing["status"] != "absent":
                 require_same_request(existing["intent"], argv, cwd, stdin, locks, policy_contract, deadline)
+                if binding is not None:
+                    require(exists_at(parent, launch_path.name), "Existing worker request is missing")
+                    recorded_launch, _ = read_at(parent, launch_path.name)
+                    require(recorded_launch == launch and existing["intent"].get("worker_binding_sha256")
+                            == launch["worker_binding_sha256"],
+                            "Existing worker has no verifiable controller binding")
                 return None
             require_not_retired(parent, identifier)
             try:
@@ -638,9 +951,28 @@ def start_worker(directory, identifier, argv, cwd, stdin=None, locks=None, *, po
 
 def main():
     request = json.load(sys.stdin)
-    execute(request["directory"], request["identifier"], request["argv"], request["cwd"], request.get("stdin"),
-            request.get("locks"), request.get("policy_contract"), inherited_lock=request.get("inherited_lock"),
-            deadline=request.get("deadline"))
+    binding = request.get("controller_binding")
+    if binding is None:
+        return execute(request["directory"], request["identifier"], request["argv"], request["cwd"], request.get("stdin"),
+                       request.get("locks"), request.get("policy_contract"), inherited_lock=request.get("inherited_lock"),
+                       deadline=request.get("deadline"))
+    access_spec = importlib.util.spec_from_file_location("ship_worker_binding_access", Path(__file__).with_name("runtime_access.py"))
+    access = importlib.util.module_from_spec(access_spec)
+    access_spec.loader.exec_module(access)
+    require(isinstance(binding, dict) and set(binding) == {"contract_path", "contract_sha256", "inherited_policy"}
+            and binding["contract_path"] == request.get("policy_contract")
+            and isinstance(binding["contract_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", binding["contract_sha256"]), "Invalid worker controller binding")
+    policies = access.normalize_policy(binding["inherited_policy"])
+    with access.state.controller_binding.scope(binding["contract_path"], policies, binding["contract_sha256"]):
+        directory = Path(request["directory"])
+        access.guard(binding["contract_path"], [directory / (request["identifier"] + "-worker-binding.json")])
+        with open_directory(directory) as parent:
+            require(verify_worker_binding(parent, request["identifier"], access.state.controller_binding.current()),
+                    "Worker controller binding is missing")
+        return execute(request["directory"], request["identifier"], request["argv"], request["cwd"], request.get("stdin"),
+                       request.get("locks"), request.get("policy_contract"), inherited_lock=request.get("inherited_lock"),
+                       deadline=request.get("deadline"))
 
 
 if __name__ == "__main__":

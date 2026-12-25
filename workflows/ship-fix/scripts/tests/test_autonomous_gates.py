@@ -119,6 +119,36 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("passed", json.loads(Path(result["evidence_paths"][0]).read_text())["status"])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
+    def test_recovered_preflight_seals_autonomous_prerequisite_recovery(self):
+        marker = self.project / "environment-ready"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "preflight_recovery_retries": 1, "deadline_seconds": 86400}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "environment is ready", "argv": [sys.executable, "-c",
+            "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 1)"]}
+        self.c["prerequisites"] = [{"id": "prereq.safe", "repo": "api", "kind": "empirical",
+            "verification": "independent check", "autonomous_check": True,
+            "argv": [sys.executable, "-c", "print('ok')"]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        self.assertEqual("blocked", self.finish_preflight()["status"])
+        marker.touch()
+        recovery = gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment")
+        with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
+            self.assertEqual("ready", self.finish_preflight()["status"])
+        record = Path(recovery["recovery_path"])
+        original = record.read_bytes()
+        changed = json.loads(original)
+        changed["reason"] = "Different correction"
+        record.write_text(json.dumps(changed))
+        try:
+            with self.assertRaises(ValueError):
+                workflow.validate_history(self.contract, "api")
+        finally:
+            record.write_bytes(original)
+
     def test_preflight_executes_and_binds_autonomous_prerequisite(self):
         dependency = self.project / "preflight-input.txt"
         dependency.write_text("original")
@@ -462,7 +492,21 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("recorded", recovery["status"])
         rejoined = gates.record_preflight_recovery(self.project, self.contract, "api", "Repeated without a new attempt")
         self.assertEqual((recovery["recovery_path"], True), (rejoined["recovery_path"], rejoined["rejoined"]))
-        self.assertEqual("ready", self.finish_preflight()["status"])
+        recovery_record = Path(recovery["recovery_path"])
+        original_recovery = recovery_record.read_bytes()
+        altered_recovery = json.loads(original_recovery)
+        altered_recovery["state_sha256"] = "0" * 64
+        recovery_record.write_text(json.dumps(altered_recovery))
+        try:
+            with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
+                with self.assertRaisesRegex(ValueError, "recovery evidence changed"):
+                    gates.advance(self.project, self.contract, "api", kind="preflight")
+        finally:
+            recovery_record.write_bytes(original_recovery)
+        # A legacy recover-preflight record must remain usable when the
+        # supervising controller resumes with a selected contract hash.
+        with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
+            self.assertEqual("ready", self.finish_preflight()["status"])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
         self.source.write_text("later implementation\n")
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
@@ -475,6 +519,11 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         first_stdout.write_bytes(original_stdout)
         recovery_path = Path(recovery["recovery_path"])
         original = recovery_path.read_bytes()
+        altered = json.loads(original)
+        altered["reason"] = "A different correction"
+        recovery_path.write_text(json.dumps(altered))
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
         altered = json.loads(original)
         altered["state_sha256"] = "0" * 64
         recovery_path.write_text(json.dumps(altered))
@@ -622,6 +671,44 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("x", counter.read_text())
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
+    def test_legacy_worker_is_not_repeated_while_binding_is_unverified(self):
+        marker, release, counter = (self.project / name for name in ("legacy-started", "legacy-release", "legacy-count"))
+        self.addCleanup(release.touch)
+        code = ("import pathlib,time; marker=pathlib.Path(" + repr(str(marker)) + "); "
+                "release=pathlib.Path(" + repr(str(release)) + "); counter=pathlib.Path(" + repr(str(counter)) + "); "
+                "counter.write_text(counter.read_text()+'x' if counter.exists() else 'x'); marker.touch(); "
+                "exec('while not release.exists():\\n time.sleep(.02)')")
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "runtime probe succeeds", "argv": [sys.executable, "-I", "-B", "-c", code]}
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        started = gates.advance(self.project, self.contract, "api", kind="preflight")
+        deadline = time.monotonic() + 20
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(marker.exists())
+        with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
+            live = gates.advance(self.project, self.contract, "api", kind="preflight")
+            self.assertEqual("running", live["status"])
+            os.kill(started["worker_pid"], signal.SIGKILL)
+            release.touch()
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                result = gates.advance(self.project, self.contract, "api", kind="preflight")
+                if result["status"] == "blocked":
+                    break
+                time.sleep(.02)
+            self.assertEqual("blocked", result["status"], result)
+            self.assertIn("binding", result["reason"])
+            while time.monotonic() < deadline:
+                observed = gates.journal.inspect(self.run / "operations", started["phase_id"])
+                if observed.get("status") == "finished" or observed.get("process", {}).get("status") == "exited":
+                    break
+                time.sleep(.02)
+            self.assertTrue(observed.get("status") == "finished" or observed.get("process", {}).get("status") == "exited", observed)
+        self.assertEqual("x", counter.read_text())
+        self.assertFalse(any((self.run / "operations").glob(started["phase_id"] + "-retry-*-intent.json")))
+
     def test_preflight_resumes_after_phase_end_without_repeating_probe(self):
         counter = self.project / "preflight-count"
         code = "import pathlib; p=pathlib.Path(" + repr(str(counter)) + "); p.write_text(p.read_text()+'x' if p.exists() else 'x')"
@@ -761,6 +848,66 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("x", counter.read_text())
         self.assertEqual("passed", json.loads(Path(result["evidence_paths"][0]).read_text())["status"])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_bound_gate_carries_policy_to_runner_and_evidence_helper(self):
+        self.reviewed("import os; assert 'SHIP_CONTROLLER_BINDING_FD' not in os.environ")
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        args = (self.project, self.contract, "api")
+        outcome, deadline = {"status": "running"}, time.monotonic() + 60
+        while outcome["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
+            with gates.runtime.state.controller_binding.scope(self.contract, policy, selected):
+                outcome = gates.advance(*args)
+            if outcome["status"] in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("gates-passed", outcome["status"], outcome)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api", inherited_policy=policy,
+                                                            expected_sha256=selected)["status"])
+
+    def test_failed_bound_handoff_stops_gate_without_starting_another_attempt(self):
+        self.reviewed("print('gate')")
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        operations = self.run / "operations"
+        with gates.runtime.state.controller_binding.scope(self.contract, policy, selected):
+            with patch.object(gates.journal, "start_worker", return_value=None):
+                started = gates.advance(self.project, self.contract, "api")
+            identifier = started["phase_id"]
+            task = json.loads((operations / (identifier + "-gate-task.json")).read_text())
+            with patch.object(gates.journal, "write_handoff", side_effect=BrokenPipeError("forced handoff failure")):
+                with self.assertRaisesRegex(BrokenPipeError, "forced handoff failure"):
+                    gates.journal.execute(operations, identifier, task["argv"], self.project,
+                                          locks=task["locks"], policy_contract=self.contract)
+            observed = gates.advance(self.project, self.contract, "api")
+        self.assertEqual("blocked", observed["status"], observed)
+        self.assertIn("handoff failed", observed["reason"])
+        self.assertEqual(1, len(list(operations.glob("auto-gates-*-intent.json"))))
+        self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_failed_handoff_marker_publication_still_prevents_gate_retry(self):
+        self.reviewed("print('gate')")
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        operations = self.run / "operations"
+        publish = gates.journal.publish_at
+        def fail_marker(directory, name, value, **kwargs):
+            if name.endswith(("-handoff-failure.json", "-handoff-complete.json")):
+                raise OSError("marker publication failed")
+            return publish(directory, name, value, **kwargs)
+        with gates.runtime.state.controller_binding.scope(self.contract, policy, selected):
+            with patch.object(gates.journal, "start_worker", return_value=None):
+                started = gates.advance(self.project, self.contract, "api")
+            identifier = started["phase_id"]
+            task = json.loads((operations / (identifier + "-gate-task.json")).read_text())
+            with patch.object(gates.journal, "write_handoff", side_effect=BrokenPipeError("closed")), \
+                 patch.object(gates.journal, "publish_at", side_effect=fail_marker):
+                with self.assertRaisesRegex(OSError, "marker publication failed"):
+                    gates.journal.execute(operations, identifier, task["argv"], self.project,
+                                          locks=task["locks"], policy_contract=self.contract)
+            observed = gates.advance(self.project, self.contract, "api")
+        self.assertEqual("blocked", observed["status"], observed)
+        self.assertIn("handoff was not confirmed", observed["reason"])
+        self.assertEqual(1, len(list(operations.glob("auto-gates-*-intent.json"))))
 
     def test_failed_gate_is_preserved_and_does_not_advance(self):
         self.reviewed("import sys; sys.exit(1)")

@@ -5,6 +5,19 @@ import os
 from pathlib import Path
 
 
+def binding_paths(contract, value, identifier, *, workflow, journal):
+    """Return the binding referenced by a validated launch, if it has one."""
+    directory = Path(contract).parent / "operations"
+    launch_path = directory / (identifier + "-worker-request.json")
+    workflow.guard_path(launch_path, value)
+    launch, _ = journal.read(launch_path)
+    if not isinstance(launch, dict) or "worker_binding_sha256" not in launch:
+        return []
+    binding = directory / (identifier + "-worker-binding.json")
+    workflow.guard_path(binding, value)
+    return [str(binding)]
+
+
 def record(contract, value, identifier, marker, make_decision, *, workflow, journal):
     """Publish the failure evidence while holding the same lock as dispatch."""
     marker = Path(marker)

@@ -59,6 +59,9 @@ def verify_prior_attempts(contract, value, repo, slice_id, previous_path, previo
             last_end = workflow.timestamp(start["at"])
             continue
         task, intent, start, end = [workflow.guarded_load(path, value) for path in (task_path, intent_path, start_path, end_path)]
+        handoff = checks.load("check_handoff_evidence").paths(contract, value, identifier, workflow=workflow)
+        workflow.require(all(path in seals and workflow.guarded_sha(path, value) == seals[path] for path in handoff),
+                         "Prior slice check handoff is not sealed")
         workflow.require(all(isinstance(item, dict) for item in (task, intent, start, end)),
                          "Invalid prior slice check operation")
         workflow.require(task.get("schema_version") == 1 and task.get("id") == identifier
@@ -147,6 +150,7 @@ def prepare(project, contract, value, repo, slice_id, *, workflow, checks):
              operations / (phase_id + "-intent.json"),
              operations / (phase_id + "-stdout"), operations / (phase_id + "-stderr"),
              telemetry / (phase_id + "-start.json"), telemetry / (phase_id + "-end.json")]
+    paths.extend(map(Path, checks.load("check_handoff_evidence").paths(contract, value, phase_id, workflow=workflow)))
     if dependency:
         paths.append(Path(integration_path))
         paths.append(Path(dependency["record"]["start_manifest"]))
@@ -176,6 +180,7 @@ def prepare(project, contract, value, repo, slice_id, *, workflow, checks):
         paths.extend([contract.parent / "tasks" / (prior + "-scope.json"),
                       *(operations / (prior + suffix) for suffix in ("-gate-task.json", "-intent.json", "-stdout", "-stderr")),
                       *(telemetry / (prior + suffix) for suffix in ("-start.json", "-end.json"))])
+        paths.extend(map(Path, checks.load("check_handoff_evidence").paths(contract, value, prior, workflow=workflow)))
         observed = checks.journal.inspect(operations, prior)
         if observed.get("status") == "finished":
             paths.append(operations / (prior + "-result.json"))
@@ -320,6 +325,9 @@ def verify_historical(contract, value, repo, slice_id, path, expected_sha, previ
     workflow.require(all(str(item) in seals for item in (task_path, intent_path, start_path, end_path, stdout_path, stderr_path)),
                      "Slice failure operation is not sealed")
     task, intent = workflow.guarded_load(task_path, value), workflow.guarded_load(intent_path, value)
+    handoff = checks.load("check_handoff_evidence").paths(contract, value, phase_id, workflow=workflow)
+    workflow.require(all(item in seals and workflow.guarded_sha(item, value) == seals[item] for item in handoff),
+                     "Slice failure handoff is not sealed")
     start, end = workflow.guarded_load(start_path, value), workflow.guarded_load(end_path, value)
     workflow.require(all(isinstance(item, dict) for item in (task, intent, start, end)),
                      "Invalid slice failure operation records")

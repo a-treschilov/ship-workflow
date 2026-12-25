@@ -227,4 +227,7 @@ def build_parser(description, end_reasons):
     mode.add_argument("--repo")
     mode.add_argument("--all-repos", action="store_true")
     sub.add_argument("--verbose", action="store_true")
+    for name in ("validate-run", "validate-submission", "record-evidence", "review-fix-next", "phase", "transition", "slice-transition", "slice-gate",
+                 "snapshot-deliverables", "packet", "review-budget", "complete"):
+        commands.choices[name].add_argument("--access-binding-stdin", action="store_true", help=argparse.SUPPRESS)
     return parser

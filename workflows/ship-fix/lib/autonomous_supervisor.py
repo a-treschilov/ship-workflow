@@ -34,14 +34,15 @@ runtime = schedule.runtime
 workflow = schedule.workflow
 
 
-def paths(contract):
+def paths(contract, *, inherited_policy=(), expected_sha256=None):
     contract = Path(contract)
     if not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Supervisor requires an absolute contract.json path")
     directory = contract.parent / "operations"
     names = ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock", "supervisor-guard-binding.json", "supervisor-stop.json", "supervisor-status.json",
              "supervisor-config.json", "supervisor-stderr", "scheduler-start.json")
-    runtime.guard(contract, [directory, *(directory / name for name in names)])
+    runtime.guard(contract, [directory, *(directory / name for name in names)], inherited_policy=inherited_policy,
+                  expected_sha256=expected_sha256)
     return directory
 
 
@@ -135,9 +136,10 @@ def publish_stop(parent, directory, contract):
             raise ValueError("Invalid supervisor stop request")
 
 
-def atomic_status(directory, directory_path, contract, value):
+def atomic_status(directory, directory_path, contract, value, *, inherited_policy=(), expected_sha256=None):
     name = ".supervisor-" + secrets.token_hex(16) + ".tmp"
-    runtime.guard(contract, [directory_path / name])
+    runtime.guard(contract, [directory_path / name, directory_path / "supervisor-status.json"],
+                  inherited_policy=inherited_policy, expected_sha256=expected_sha256)
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -154,20 +156,24 @@ def atomic_status(directory, directory_path, contract, value):
             pass
 
 
-def start(project_root, contract_path, host, executable, *, expected_status=None):
+def start(project_root, contract_path, host, executable, *, expected_status=None, expected_contract_sha256=None,
+          inherited_policy=()):
     """Start one detached controller for an already prepared autonomous contract."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or host not in {"codex", "claude"} or not Path(executable).is_absolute():
         raise ValueError("Supervisor requires an absolute project and executable and an identified host")
-    directory = paths(contract)
+    directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     guard = Path(__file__).resolve().with_name("supervisor_guard.py")
     emergency = Path(__file__).resolve().with_name("supervisor_emergency_guard.py")
     recovery = Path(__file__).resolve().with_name("supervisor_guard_recovery.py")
     anchor = Path(__file__).resolve().with_name("supervisor_anchor.py")
-    runtime.guard(contract, [project, Path(executable), Path(__file__).resolve(), Path(sys.executable), guard, emergency, recovery, anchor])
+    runtime.guard(contract, [project, Path(executable), Path(__file__).resolve(), Path(sys.executable), guard, emergency, recovery, anchor],
+                  inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     if not guard.is_file() or not emergency.is_file() or not recovery.is_file() or not anchor.is_file():
         raise ValueError("Supervisor deadline guard is missing")
-    value = workflow.contract(str(contract))
+    if expected_contract_sha256 is not None and journal.file_sha256(contract) != expected_contract_sha256:
+        raise ValueError("Bootstrap target contract changed before controller validation")
+    value = workflow.contract(str(contract), inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     if value.get("autonomy") is not None:
         schedule.require_review_policy(value)
     with workflow.state.open_directory(directory, create=True) as parent:
@@ -192,6 +198,11 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as error:
                         raise ValueError("Supervisor is already running") from error
+                    if journal.exists_at(parent, "supervisor-status.json"):
+                        saved, _ = journal.read_at(parent, "supervisor-status.json")
+                        if isinstance(saved, dict) and saved.get("reconciliation_required") is True:
+                            os.close(lock)
+                            return saved
                     if expected_status is not None:
                         previous = (expected_status.get("last_result") if expected_status.get("status") == "interrupted"
                                     else None if expected_status.get("status") == "not-started" else expected_status)
@@ -203,6 +214,9 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                 return current
                             return {"status": "uncertain", "reason": "Controller status changed before start",
                                     "last_result": current}
+                    if (expected_contract_sha256 is not None
+                            and workflow.guarded_sha(contract, value) != expected_contract_sha256):
+                        raise ValueError("Bootstrap target contract changed before controller start")
                     guard_lock = lock_file(parent, "supervisor-guard.lock")
                     try:
                         try:
@@ -214,7 +228,8 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         try:
                             journal.publish_at(parent, "supervisor-guard-binding.json",
                                 {"schema_version": 1, "device": guard_info.st_dev, "inode": guard_info.st_ino},
-                                guard=lambda name: runtime.guard(contract, [directory / name]))
+                                guard=lambda name: runtime.guard(contract, [directory / name], inherited_policy=inherited_policy,
+                                                                 expected_sha256=expected_contract_sha256))
                         except FileExistsError:
                             verify_guard_lock(parent, guard_lock)
                     finally:
@@ -229,32 +244,39 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                 os.close(request)
                 request = None
             try:
-                history = load("supervisor_guard_recovery").inspect(contract, workflow.guarded_sha(contract, value),
-                            workflow=workflow, journal=journal, runtime=runtime)
+                history = load("supervisor_guard_recovery").inspect(contract, expected_contract_sha256 or workflow.guarded_sha(contract, value),
+                            workflow=workflow, journal=journal, runtime=runtime, inherited_policy=inherited_policy)
                 if history["attempts"] > history["limit"]:
                     raise ValueError("Supervisor deadline guard retries exhausted")
-                deadline = schedule.binding(contract, value, datetime.now(timezone.utc))
+                deadline = schedule.binding(contract, value, datetime.now(timezone.utc), inherited_policy=inherited_policy,
+                                            expected_contract_sha256=expected_contract_sha256)
                 if datetime.now(timezone.utc) >= deadline:
                     raise ValueError("Autonomous deadline reached")
                 if not journal.exists_at(parent, "supervisor-config.json"):
                     if not Path(executable).is_file() or not os.access(executable, os.X_OK):
                         raise ValueError("Selected host executable is missing or not executable")
-                    schedule.review.ensure_models(project, contract, host)
+                    schedule.review.ensure_models(project, contract, host, inherited_policy=inherited_policy,
+                                                  expected_contract_sha256=expected_contract_sha256)
                 config = {"schema_version": 1, "project_root": str(project), "contract_path": str(contract),
                           "contract_sha256": workflow.guarded_sha(contract, value), "host": host,
                           "executable": executable, "lock_device": os.fstat(lock).st_dev,
                           "lock_inode": os.fstat(lock).st_ino, "control_device": os.fstat(control).st_dev,
                           "control_inode": os.fstat(control).st_ino, "guard_device": guard_info.st_dev,
                           "guard_inode": guard_info.st_ino}
+                if expected_contract_sha256 is not None and config["contract_sha256"] != expected_contract_sha256:
+                    raise ValueError("Bootstrap target contract changed before controller start")
                 try:
                     journal.publish_at(parent, "supervisor-config.json", config,
-                                       guard=lambda name: runtime.guard(contract, [directory / name]))
+                                       guard=lambda name: runtime.guard(contract, [directory / name], inherited_policy=inherited_policy,
+                                                                        expected_sha256=expected_contract_sha256))
                 except FileExistsError:
                     existing, _ = journal.read_at(parent, "supervisor-config.json")
                     legacy = {key: item for key, item in config.items() if key not in {"guard_device", "guard_inode"}}
                     if existing not in (config, legacy):
                         raise ValueError("Supervisor configuration differs from the original run")
                     config = existing
+                runtime.guard(contract, [directory / "supervisor-stderr"], inherited_policy=inherited_policy,
+                              expected_sha256=expected_contract_sha256)
                 log = lock_file(parent, "supervisor-stderr")
                 try:
                     os.lseek(log, 0, os.SEEK_END)
@@ -265,13 +287,21 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                 finally:
                     os.close(log)
                 try:
-                    process.stdin.write(json.dumps(config).encode())
+                    payload = {"config": config, "inherited_policy": inherited_policy} if inherited_policy else config
+                    process.stdin.write(json.dumps(payload).encode())
                     process.stdin.close()
                     threading.Thread(target=process.wait, daemon=True).start()
                 except BaseException:
                     process.terminate()
                     process.wait()
                     raise
+                if expected_contract_sha256 is not None:
+                    try:
+                        runtime.guard(contract, [], inherited_policy=inherited_policy,
+                                      expected_sha256=expected_contract_sha256)
+                    except (OSError, ValueError) as error:
+                        return {"status": "uncertain", "pid": process.pid,
+                                "reason": "Controller was launched but its contract binding needs reconciliation: " + str(error)}
                 return {"status": "running", "pid": process.pid, "deadline_at": deadline.isoformat()}
             finally:
                 os.close(lock)
@@ -337,10 +367,10 @@ def control_in_progress(parent):
         os.close(control)
 
 
-def status(contract_path):
+def status(contract_path, *, inherited_policy=()):
     """Report actual lock ownership and the last durable controller result."""
     contract = Path(contract_path)
-    directory = paths(contract)
+    directory = paths(contract, inherited_policy=inherited_policy)
     opened = False
     try:
         parent_context = workflow.state.open_directory(directory)
@@ -387,6 +417,8 @@ def status(contract_path):
                                 "last_result": record}
                     if record and record.get("status") in {"blocked", "stopped", "completed"}:
                         return record
+                    if record and record.get("reconciliation_required") is True:
+                        return record
                     if record is None and not journal.exists_at(parent, "supervisor-config.json"):
                         return {"status": "not-started"}
                     return {"status": "interrupted", "last_result": record}
@@ -404,10 +436,10 @@ def status(contract_path):
         return {"status": "not-started"}
 
 
-def worker(config, lock):
+def worker(config, lock, *, inherited_policy=()):
     """Hold the inherited controller lock and reconcile steps until stopped."""
     contract = Path(config["contract_path"])
-    directory = paths(contract)
+    directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
     with workflow.state.open_directory(directory) as parent:
         lock_stat = os.stat("supervisor.lock", dir_fd=parent, follow_symlinks=False)
         if not stat.S_ISREG(lock_stat.st_mode) or not os.path.samestat(lock_stat, os.fstat(lock)):
@@ -434,10 +466,15 @@ def worker(config, lock):
                                 previous = previous["last_result"]
                             if isinstance(previous, dict):
                                 stopped["last_result"] = previous
-                    atomic_status(parent, directory, contract, stopped)
+                    atomic_status(parent, directory, contract, stopped, inherited_policy=inherited_policy,
+                                  expected_sha256=config["contract_sha256"])
                     return
                 try:
-                    result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"])
+                    result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"],
+                                           inherited_policy=inherited_policy,
+                                           expected_contract_sha256=config["contract_sha256"])
+                except BlockingIOError as error:
+                    result = {"status": "uncertain", "reason": str(error), "next_action": "observe"}
                 except Exception as error:
                     traceback.print_exc()
                     if (isinstance(error, FileNotFoundError) and error.filename == config["executable"]
@@ -450,7 +487,8 @@ def worker(config, lock):
                         try:
                             recovery = load("controller_recovery")
                             result = recovery.record(contract, config["contract_sha256"], error,
-                                                     workflow=workflow, journal=journal, runtime=runtime)
+                                                     workflow=workflow, journal=journal, runtime=runtime,
+                                                     inherited_policy=inherited_policy)
                         except Exception as recovery_error:
                             traceback.print_exc()
                             result = {"status": "blocked", "reason": str(error),
@@ -468,24 +506,26 @@ def worker(config, lock):
                                                     "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",
                                                     "check_id", "blocker", "dependency_observation", "failed_phase_status",
                                                     "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
-                                                    "reservation_path", "authorization_path",
+                                                    "reservation_path", "authorization_path", "authorization_sha256",
                                                     "preparation_path", "preview_path", "destination_path",
                                                     "indexes_path", "index_candidates", "unresolved_indexes",
                                                     "selection_path", "index_update_paths", "archive_status", "archive_path",
-                                                    "publication_path")
+                                                    "publication_path", "reconciliation_required", "next_action")
                       if key in result}
             record["at"] = datetime.now(timezone.utc).isoformat()
-            atomic_status(parent, directory, contract, record)
-            if result["status"] in {"blocked", "completed"}:
+            atomic_status(parent, directory, contract, record, inherited_policy=inherited_policy,
+                          expected_sha256=config["contract_sha256"])
+            if result["status"] in {"blocked", "completed"} or result.get("reconciliation_required") is True:
                 return
             if result["status"] in {"running", "uncertain"}:
                 time.sleep(.5)
 
 
-def start_anchor(config):
+def start_anchor(config, *, inherited_policy=()):
     contract = Path(config["contract_path"])
     anchor = Path(__file__).resolve().with_name("supervisor_anchor.py")
-    runtime.guard(contract, [anchor, Path(sys.executable)])
+    runtime.guard(contract, [anchor, Path(sys.executable)], inherited_policy=inherited_policy,
+                  expected_sha256=config["contract_sha256"])
     lifetime_read, lifetime_write = os.pipe()
     ready_read, ready_write = os.pipe()
     process = None
@@ -514,11 +554,12 @@ def start_anchor(config):
                 os.close(descriptor)
 
 
-def start_deadline_guard(config, lock, anchor, anchor_lifetime, *, recovered_exit=None, controller_restart=None):
+def start_deadline_guard(config, lock, anchor, anchor_lifetime, *, recovered_exit=None, controller_restart=None, inherited_policy=()):
     """Start a separate observer before executing any controller step."""
     contract = Path(config["contract_path"])
-    directory = paths(contract)
-    deadline = journal.autonomous_deadline(str(contract))
+    directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
+    deadline = journal.autonomous_deadline(str(contract), inherited_policy=inherited_policy,
+                                           expected_contract_sha256=config["contract_sha256"])
     if deadline is None:
         raise ValueError("Detached supervisor requires a bound autonomous deadline")
     if datetime.now(timezone.utc) >= deadline:
@@ -526,7 +567,8 @@ def start_deadline_guard(config, lock, anchor, anchor_lifetime, *, recovered_exi
     if os.getpgrp() != os.getpid():
         raise ValueError("Detached supervisor must own its process group")
     guard = Path(__file__).resolve().with_name("supervisor_guard.py")
-    runtime.guard(contract, [guard, Path(sys.executable)])
+    runtime.guard(contract, [guard, Path(sys.executable)], inherited_policy=inherited_policy,
+                  expected_sha256=config["contract_sha256"])
     lifetime_read, lifetime_write = os.pipe()
     ready_read, ready_write = os.pipe()
     process = None
@@ -534,8 +576,11 @@ def start_deadline_guard(config, lock, anchor, anchor_lifetime, *, recovered_exi
         with workflow.state.open_directory(directory) as parent:
             arguments = {"parent": os.getpid(), "group": os.getpgrp(), "directory_fd": parent, "lock_fd": lock,
                          "lifetime_fd": lifetime_read, "ready_fd": ready_write, "contract": str(contract),
+                         "contract_sha256": config["contract_sha256"],
                          "deadline_at": deadline.isoformat(), "started_at": datetime.now(timezone.utc).isoformat(),
                          "anchor": anchor, "anchor_fd": anchor_lifetime}
+            if inherited_policy:
+                arguments["inherited_policy"] = inherited_policy
             if recovered_exit is not None:
                 arguments["recovered_exit"] = recovered_exit
             if controller_restart is not None:
@@ -566,19 +611,23 @@ def start_deadline_guard(config, lock, anchor, anchor_lifetime, *, recovered_exi
                 os.close(descriptor)
 
 
-def start_emergency_guard(config, lock, started_at, anchor, anchor_lifetime, *, reason="Supervisor deadline guard recovery failed"):
+def start_emergency_guard(config, lock, started_at, anchor, anchor_lifetime, *, reason="Supervisor deadline guard recovery failed", inherited_policy=()):
     """Retain the run lock while stopping the controller if the normal guard cannot restart."""
     contract = Path(config["contract_path"])
-    directory = paths(contract)
+    directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
     guard = Path(__file__).resolve().with_name("supervisor_emergency_guard.py")
-    runtime.guard(contract, [guard, Path(sys.executable)])
+    runtime.guard(contract, [guard, Path(sys.executable)], inherited_policy=inherited_policy,
+                  expected_sha256=config["contract_sha256"])
     ready_read, ready_write = os.pipe()
     process = None
     try:
         with workflow.state.open_directory(directory) as parent:
             args = {"parent": os.getpid(), "group": os.getpgrp(), "directory_fd": parent, "lock_fd": lock,
                     "ready_fd": ready_write, "contract": str(contract), "started_at": started_at,
+                    "contract_sha256": config["contract_sha256"],
                     "anchor": anchor, "anchor_fd": anchor_lifetime, "reason": reason}
+            if inherited_policy:
+                args["inherited_policy"] = inherited_policy
             process = subprocess.Popen([sys.executable, "-I", "-B", str(guard), "guard"], stdin=subprocess.PIPE,
                                        stdout=subprocess.DEVNULL, stderr=None, start_new_session=True,
                                        pass_fds=(parent, lock, ready_write, anchor_lifetime))
@@ -604,23 +653,26 @@ def start_emergency_guard(config, lock, started_at, anchor, anchor_lifetime, *, 
 class GuardMonitor:
     """Restart an unexpectedly exited guard within a durable run-wide budget."""
 
-    def __init__(self, config, lock, *, restart=None):
+    def __init__(self, config, lock, *, restart=None, inherited_policy=()):
         self.config, self.lock = config, lock
+        self.inherited_policy = inherited_policy
         self.mutex = threading.Lock()
         self.closing = False
         self.closing_at = None
         self.forced = False
         self.started_at = datetime.now(timezone.utc).isoformat()
-        self.directory = paths(Path(config["contract_path"]))
-        self.deadline = journal.autonomous_deadline(config["contract_path"])
+        self.directory = paths(Path(config["contract_path"]), inherited_policy=inherited_policy,
+                               expected_sha256=config["contract_sha256"])
+        self.deadline = journal.autonomous_deadline(config["contract_path"], inherited_policy=inherited_policy,
+                                                    expected_contract_sha256=config["contract_sha256"])
         history = load("supervisor_guard_recovery").inspect(config["contract_path"], config["contract_sha256"],
-                    workflow=workflow, journal=journal, runtime=runtime)
+                    workflow=workflow, journal=journal, runtime=runtime, inherited_policy=inherited_policy)
         if history["attempts"] > history["limit"]:
             raise ValueError("Supervisor deadline guard retries exhausted")
-        self.anchor_lifetime, self.anchor = start_anchor(config)
+        self.anchor_lifetime, self.anchor = start_anchor(config, inherited_policy=inherited_policy)
         try:
             self.lifetime, self.guard = start_deadline_guard(config, lock, self.anchor.pid, self.anchor_lifetime,
-                                                              controller_restart=restart)
+                                                              controller_restart=restart, inherited_policy=inherited_policy)
         except BaseException:
             os.close(self.anchor_lifetime)
             self.anchor.wait()
@@ -658,7 +710,7 @@ class GuardMonitor:
                         reason = "Autonomous deadline reached" if expired else "Stop requested"
                         try:
                             start_emergency_guard(self.config, self.lock, self.started_at, self.anchor.pid,
-                                                  self.anchor_lifetime, reason=reason)
+                                                  self.anchor_lifetime, reason=reason, inherited_policy=self.inherited_policy)
                         except Exception:
                             traceback.print_exc()
                         return
@@ -670,7 +722,8 @@ class GuardMonitor:
                 self.lifetime = None
                 try:
                     self.lifetime, self.guard = start_deadline_guard(self.config, self.lock, self.anchor.pid,
-                                                                      self.anchor_lifetime, recovered_exit=code)
+                                                                      self.anchor_lifetime, recovered_exit=code,
+                                                                      inherited_policy=self.inherited_policy)
                 except Exception as error:
                     traceback.print_exc()
                     self.forced = True
@@ -683,7 +736,7 @@ class GuardMonitor:
                     try:
                         reason = "Autonomous deadline reached" if str(error) == "Autonomous deadline reached" else "Supervisor deadline guard recovery failed"
                         start_emergency_guard(self.config, self.lock, self.started_at, self.anchor.pid, self.anchor_lifetime,
-                                              reason=reason)
+                                              reason=reason, inherited_policy=self.inherited_policy)
                     except Exception:
                         traceback.print_exc()
                     return
@@ -704,16 +757,16 @@ class GuardMonitor:
         self.anchor.wait()
 
 
-def reconcile_controller_restart(config, reference):
+def reconcile_controller_restart(config, reference, *, inherited_policy=()):
     """Record an observed controller exit before re-entering the scheduler."""
     if not isinstance(reference, dict) or set(reference) != {"path", "sha256"}:
         raise ValueError("Invalid controller restart reference")
     contract = Path(config["contract_path"])
     path = Path(reference["path"])
-    if path.parent != paths(contract) or not re.fullmatch(r"supervisor-restart-[0-9a-f]{32}\.json", path.name):
+    if path.parent != paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"]) or not re.fullmatch(r"supervisor-restart-[0-9a-f]{32}\.json", path.name):
         raise ValueError("Controller restart reference is outside its run")
     decision = path.with_name(path.stem + "-decision.json")
-    runtime.guard(contract, [decision])
+    runtime.guard(contract, [decision], inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
     saved, _ = journal.read(decision)
     if (not isinstance(saved, dict) or set(saved) != {"schema_version", "restart_sha256", "result"}
             or saved.get("schema_version") != 1 or saved.get("restart_sha256") != reference["sha256"]
@@ -723,7 +776,8 @@ def reconcile_controller_restart(config, reference):
     if result.get("status") == "blocked" and result.get("reason") == "Controller restart recovery failed":
         return result
     recovery = load("controller_recovery")
-    result = recovery.record_restart(config, reference, os.getpid(), workflow=workflow, journal=journal, runtime=runtime)
+    result = recovery.record_restart(config, reference, os.getpid(), workflow=workflow, journal=journal, runtime=runtime,
+                                     inherited_policy=inherited_policy)
     if saved != {"schema_version": 1, "restart_sha256": reference["sha256"], "result": result}:
         raise ValueError("Controller restart decision changed")
     return result
@@ -733,37 +787,42 @@ if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] != "--worker":
         raise SystemExit("Supervisor worker is internal")
     payload, lock = json.load(sys.stdin), int(sys.argv[2])
-    if isinstance(payload, dict) and set(payload) == {"config", "restart"}:
-        config, restart = payload["config"], payload["restart"]
+    if isinstance(payload, dict) and set(payload) in ({"config", "restart"}, {"config", "inherited_policy"},
+                                                       {"config", "restart", "inherited_policy"}):
+        config, restart = payload["config"], payload.get("restart")
+        inherited_policy = runtime.normalize_policy(payload.get("inherited_policy", ()))
     else:
         config, restart = payload, None
+        inherited_policy = ()
     try:
-        monitor = GuardMonitor(config, lock, restart=restart)
+        monitor = GuardMonitor(config, lock, restart=restart, inherited_policy=inherited_policy)
     except Exception as error:
         try:
             contract = Path(config["contract_path"])
-            directory = paths(contract)
+            directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
             with workflow.state.open_directory(directory) as parent:
                 reason = "Autonomous deadline reached" if str(error) == "Autonomous deadline reached" else "Supervisor deadline guard failed to start: " + str(error)
                 atomic_status(parent, directory, contract, {"status": "blocked", "reason": reason,
-                    "at": datetime.now(timezone.utc).isoformat()})
+                    "at": datetime.now(timezone.utc).isoformat()}, inherited_policy=inherited_policy,
+                    expected_sha256=config["contract_sha256"])
         except Exception:
             traceback.print_exc()
         raise
     completed = False
     try:
         try:
-            result = reconcile_controller_restart(config, restart) if restart is not None else None
+            result = reconcile_controller_restart(config, restart, inherited_policy=inherited_policy) if restart is not None else None
         except Exception as error:
             traceback.print_exc()
             result = {"status": "blocked", "reason": "Controller restart recovery failed", "recovery_error": str(error)}
         if result is not None:
             contract = Path(config["contract_path"])
-            directory = paths(contract)
+            directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
             with workflow.state.open_directory(directory) as parent:
-                atomic_status(parent, directory, contract, {**result, "at": datetime.now(timezone.utc).isoformat()})
+                atomic_status(parent, directory, contract, {**result, "at": datetime.now(timezone.utc).isoformat()},
+                              inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
         if result is None or result["status"] != "blocked":
-            worker(config, lock)
+            worker(config, lock, inherited_policy=inherited_policy)
         completed = True
     finally:
         monitor.close(completed)

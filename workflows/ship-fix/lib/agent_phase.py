@@ -196,7 +196,14 @@ def helper(project_root, contract, identifier, event, fields):
     env = os.environ.copy()
     env.pop("CODEX_SESSION_ID", None)
     env.pop("CODEX_THREAD_ID", None)
-    completed = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, errors="replace")
+    options = {}
+    active = agent_operation.runtime_access.state.controller_binding.current()
+    if active is not None:
+        if active["contract_sha256"] is None:
+            raise ValueError("Phase helper needs a selected contract hash")
+        argv.append("--access-binding-stdin")
+        options["input"] = json.dumps(active)
+    completed = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, errors="replace", **options)
     if completed.returncode:
         already_exists = (f"[Errno {errno.EEXIST}] {os.strerror(errno.EEXIST)}" in completed.stderr
                           and (" -> " + repr(output.name)) in completed.stderr)

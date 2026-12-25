@@ -28,16 +28,25 @@ ARTIFACTS = ".agents/workflows/ship-fix/scripts/ship_artifacts.py"
 
 
 def artifact_helper(project, *args):
-    completed = subprocess.run([sys.executable, "-I", "-B", ARTIFACTS, *map(str, args)], cwd=project,
-                               capture_output=True, text=True, errors="replace")
+    argv = [sys.executable, "-I", "-B", ARTIFACTS]
+    options = {}
+    active = runtime.state.controller_binding.current()
+    if active is not None:
+        if active["contract_sha256"] is None:
+            raise ValueError("Artifact helper needs a selected contract hash")
+        argv.append("--access-binding-stdin")
+        options["input"] = json.dumps(active)
+    completed = subprocess.run([*argv, *map(str, args)], cwd=project,
+                               capture_output=True, text=True, errors="replace", **options)
     if completed.returncode:
         raise ValueError("Implementation artifact helper failed: " + (completed.stderr or completed.stdout).strip())
     return completed.stdout
 
 
-def publish_once(contract, path, value):
+def publish_once(contract, path, value, *, inherited_policy=(), expected_contract_sha256=None):
     try:
-        journal.publish(path, value, policy_contract=str(contract))
+        journal.publish(path, value, policy_contract=str(contract), inherited_policy=inherited_policy,
+                        expected_contract_sha256=expected_contract_sha256)
     except FileExistsError:
         existing, _ = journal.read(path)
         if existing != value:
@@ -453,7 +462,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observation["status"] in {"running", "uncertain"}:
-            return {"status": observation["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observation.get("binding_status") == "unverified"
+                               and observation["status"] == "uncertain" else observation["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observation["binding_reason"], "observation": observation}
+                       if observation.get("binding_status") == "unverified" else {})}
         try:
             artifact_helper(project, "--task", task_path, "scope-check")
         except ValueError as error:

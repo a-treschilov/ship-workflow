@@ -86,6 +86,56 @@ class AutonomousImplementationTests(LifecycleFixture, unittest.TestCase):
             result = implementation.advance(*args, verify_models=False)
         return result
 
+    def test_artifact_helper_retains_active_policy_for_task_and_scope_check(self):
+        self.ready()
+        private = self.repo / "private"
+        private.mkdir()
+        (private / "secret").write_text("excluded")
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        selected = workflow.sha(self.contract)
+        contract = Path(self.contract)
+        binding = implementation.runtime.state.controller_binding
+        with binding.scope(contract, policy, selected):
+            value = implementation.workflow.contract(contract)
+            previous = implementation.workflow.history(self.run / "api", value)[-1][2]
+            task, _ = implementation.prepare_task(self.project, contract, value, "api", previous, "bound-author")
+            report = implementation.artifact_helper(self.project, "--task", task, "scope-check")
+        self.assertNotIn("private", report)
+        self.assertTrue(task.exists())
+
+    def test_artifact_helper_rejects_replaced_selected_contract(self):
+        self.ready()
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        selected = workflow.sha(self.contract)
+        contract = Path(self.contract)
+        with implementation.runtime.state.controller_binding.scope(contract, policy, selected):
+            contract.write_bytes(contract.read_bytes() + b" ")
+            with self.assertRaisesRegex(ValueError, "Helper contract changed"):
+                implementation.artifact_helper(self.project, "--task", self.run / "missing.json", "scope-check")
+
+    def test_bound_author_phase_seals_worker_binding_with_its_intent(self):
+        self.ready()
+        contract = Path(self.contract)
+        expected = workflow.sha(contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        result, until = {"status": "running"}, time.monotonic() + 90
+        while result["status"] in {"running", "uncertain"} and time.monotonic() < until:
+            with implementation.runtime.state.controller_binding.scope(contract, policy, expected):
+                result = implementation.advance(*args, verify_models=False)
+            if result["status"] in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("implemented", result["status"], result)
+        identifier = result["phase_id"]
+        end = json.loads((self.run / "telemetry" / (identifier + "-end.json")).read_text())
+        binding = self.run / "operations" / (identifier + "-worker-binding.json")
+        launch = self.run / "operations" / (identifier + "-worker-request.json")
+        self.assertEqual(workflow.sha(binding), end["agent_operation_artifact_hashes"][str(binding)])
+        self.assertEqual(workflow.sha(launch), end["agent_operation_artifact_hashes"][str(launch)])
+        binding.write_bytes(binding.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
+
     def test_author_handoff_advances_and_is_audited(self):
         self.ready()
         result = self.finish()

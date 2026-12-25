@@ -6,6 +6,7 @@ never treats an unsupported stage or a deadline as a successful run.
 
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -74,14 +75,14 @@ def require_review_policy(value):
         raise ValueError("Autonomous scheduling requires repair telemetry and operation-bound independent review")
 
 
-def binding(contract, value, now):
+def binding(contract, value, now, *, inherited_policy=(), expected_contract_sha256=None):
     """Freeze run metadata and calculate the deadline without resetting on resume."""
     policy = value.get("autonomy")
     if not isinstance(policy, dict):
         raise ValueError("Autonomous scheduling requires the user's autonomy authorization")
     run = contract.parent / "run.json"
     control = contract.parent / "operations" / "scheduler-start.json"
-    runtime.guard(contract, [run, control])
+    runtime.guard(contract, [run, control], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     metadata, run_sha256 = journal.read(run)
     started = implementation.response.validate_run_metadata(metadata, value, require=workflow.require,
                                                              timestamp=workflow.timestamp)
@@ -95,7 +96,8 @@ def binding(contract, value, now):
               "contract_sha256": workflow.guarded_sha(contract, value), "run_sha256": run_sha256,
               "started_at": metadata["started_at"], "deadline_at": deadline.isoformat()}
     try:
-        journal.publish(control, record, policy_contract=str(contract))
+        journal.publish(control, record, policy_contract=str(contract), inherited_policy=inherited_policy,
+                        expected_contract_sha256=expected_contract_sha256)
     except FileExistsError:
         existing, _ = journal.read(control)
         if existing != record:
@@ -103,8 +105,31 @@ def binding(contract, value, now):
     return deadline
 
 
-def step(project_root, contract_path, host, executable, *, now=None):
+def step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(), expected_contract_sha256=None):
     """Reconcile one eligible repository step; callers control the outer loop."""
+    policies = runtime.normalize_policy(inherited_policy)
+    policies, expected_contract_sha256 = runtime.state.controller_binding.merge(
+        contract_path, policies, expected_contract_sha256)
+    if not policies and expected_contract_sha256 is None:
+        path = Path(contract_path)
+        if not path.is_absolute():
+            raise ValueError("Scheduler needs absolute project and contract paths")
+        with runtime.state.capture_open(path.resolve()) as handle:
+            expected_contract_sha256 = hashlib.sha256(handle.read()).hexdigest()
+        # Validate and select the protocol from the exact captured bytes before
+        # following any contract-controlled paths or reading related artifacts.
+        workflow.contract(str(contract_path), expected_sha256=expected_contract_sha256)
+    if expected_contract_sha256 is None:
+        guarded = runtime.state.guard_excluded_paths(Path(contract_path), policies, pinned=True)
+        with runtime.state.capture_open(guarded) as handle:
+            expected_contract_sha256 = hashlib.sha256(handle.read()).hexdigest()
+    with runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
+        return _bound_step(project_root, contract_path, host, executable, now=now, inherited_policy=policies,
+                           expected_contract_sha256=expected_contract_sha256)
+
+
+def _bound_step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(),
+                expected_contract_sha256=None):
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Scheduler needs absolute project and contract paths")
@@ -113,40 +138,46 @@ def step(project_root, contract_path, host, executable, *, now=None):
     current_time = now if now is not None else datetime.now(timezone.utc)
     if not isinstance(current_time, datetime) or current_time.tzinfo is None:
         raise ValueError("Scheduler time requires a timezone")
-    value = workflow.contract(str(contract))
+    value = workflow.contract(str(contract), inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     if value.get("autonomy") is not None:
         require_review_policy(value)
     operations = contract.parent / "operations"
-    runtime.guard(contract, [project, Path(executable), operations, operations / "scheduler.lock"])
+    runtime.guard(contract, [project, Path(executable), operations, operations / "scheduler.lock"],
+                  inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     with workflow.state.open_directory(operations, create=True) as directory:
         fd = journal.descriptor_paths.open_shared_file("scheduler.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                                                        0o600, dir_fd=directory)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            deadline = binding(contract, value, current_time)
+            deadline = binding(contract, value, current_time, inherited_policy=inherited_policy,
+                               expected_contract_sha256=expected_contract_sha256)
             completion = contract.parent / "completion.json"
-            runtime.guard(contract, [completion])
+            runtime.guard(contract, [completion], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
             if review.phase.artifact_exists(completion):
-                return completion_step(project, contract, value, host, executable)
+                return completion_step(project, contract, value, host, executable, inherited_policy=inherited_policy,
+                                       expected_contract_sha256=expected_contract_sha256)
             if current_time >= deadline:
                 return {"status": "blocked", "reason": "Autonomous deadline reached",
                         "deadline_at": deadline.isoformat()}
             scenario_before = (value.get("workflow") == "fix"
                                and value.get("acceptance", {}).get("mode") == "scenario-probe")
             if value.get("initialize_all_repos") or scenario_before:
-                result = initialize_missing(project, contract, value, host, executable, deadline)
+                result = initialize_missing(project, contract, value, host, executable, deadline,
+                                            inherited_policy=inherited_policy,
+                                            expected_contract_sha256=expected_contract_sha256)
                 if result is not None:
                     return result
             if scenario_before:
                 result = load("autonomous_scenario_operation").advance_initial(project, contract, value, deadline)
                 if result is not None:
                     return {**result, "deadline_at": deadline.isoformat()}
-            return _step(project, contract, value, host, executable, deadline)
+            return _step(project, contract, value, host, executable, deadline, inherited_policy=inherited_policy,
+                         expected_contract_sha256=expected_contract_sha256)
         finally:
             os.close(fd)
 
 
-def initialize_missing(project, contract, value, host, executable, deadline):
+def initialize_missing(project, contract, value, host, executable, deadline, *, inherited_policy=(), expected_contract_sha256=None):
     """Capture every initial repository state before any implementation begins."""
     histories = {repo: workflow.history(contract.parent / repo, value) for repo in value["repos"]}
     missing = [repo for repo, events in histories.items() if not events]
@@ -157,8 +188,10 @@ def initialize_missing(project, contract, value, host, executable, deadline):
                 "reason": "Cannot initialize remaining repositories after lifecycle work started"}
     for repo, events in histories.items():
         if events:
-            workflow.validate_history(str(contract), repo)
-    result = setup.advance(project, contract, missing[0], host, executable)
+            workflow.validate_history(str(contract), repo, inherited_policy=inherited_policy,
+                                      expected_sha256=expected_contract_sha256)
+    result = setup.advance(project, contract, missing[0], host, executable, inherited_policy=inherited_policy,
+                           expected_contract_sha256=expected_contract_sha256)
     return {**result, "repo": missing[0], "deadline_at": deadline.isoformat()}
 
 
@@ -173,17 +206,34 @@ def attribute_sliced_failure(project, contract, value, repo, host, executable, k
             or value.get("from_review") or not value.get("slice_schedules", {}).get(repo)
             or not value.get("telemetry_policy", {}).get("agent_slice_implementation_required")):
         return result
-    observed = load("slice_failed_check_attribution").advance(project, contract, repo, host, executable, kind=kind)
+    attribution = load("slice_failed_check_attribution")
+    observed = attribution.advance(project, contract, repo, host, executable, kind=kind)
     if observed.get("status") == "attributed":
+        # Preserve the independently checked routing and original-author scopes
+        # before attempting any budget reservation or writer dispatch.
+        authorizer = load("slice_failed_check_authorization")
+        try:
+            authorized = authorizer.publish(
+                project, contract, repo, observed["attribution_path"], observed["attribution_sha256"],
+                attribution=attribution)
+        except authorizer.PublicationUncertain as error:
+            return {**result, "failed_phase_id": result.get("phase_id"), **observed, "status": "uncertain",
+                    "reason": str(error), "authorization_path": error.path, "reconciliation_required": True,
+                    "next_action": "inspect-evidence"}
+        except (ValueError, KeyError, TimeoutError) as error:
+            return {**result, "failed_phase_id": result.get("phase_id"), **observed, "status": "blocked",
+                    "reason": "Failed-check authorization could not be verified: " + str(error)}
         observed = {**observed, "status": "blocked",
+                    "authorization_path": authorized["path"], "authorization_sha256": authorized["sha256"],
                     "reason": "Scoped slice author dispatch is unavailable; process-group exit does not confirm "
                               "that all descendants of earlier writers and checks have exited"}
     return {**result, "failed_phase_id": result.get("phase_id"), **observed}
 
 
-def _step(project, contract, value, host, executable, deadline):
+def _step(project, contract, value, host, executable, deadline, *, inherited_policy=(), expected_contract_sha256=None):
     for index, repo in enumerate(value["repos"]):
-        summary = workflow.digest(str(contract), repo)
+        summary = workflow.digest(str(contract), repo, inherited_policy=inherited_policy,
+                                  expected_sha256=expected_contract_sha256)
         stale_assessment = (summary.get("status") == "failed" and value.get("workflow") == "fix"
                             and bool(value.get("_fix_amendments")) and summary.get("current_status") == "verified"
                             and summary.get("errors") == {"evidence": "Checker assessment is not current"})
@@ -191,7 +241,8 @@ def _step(project, contract, value, host, executable, deadline):
             return {"status": "blocked", "repo": repo, "reason": "Lifecycle digest failed", "digest": summary}
         events = workflow.history(contract.parent / repo, value)
         if events:
-            workflow.validate_history(str(contract), repo)
+            workflow.validate_history(str(contract), repo, inherited_policy=inherited_policy,
+                                      expected_sha256=expected_contract_sha256)
             latest = events[-1][2]
             reference = next((row[2].get("slice_failed_check_reservation") for row in reversed(events)
                               if row[2].get("slice_failed_check_reservation") is not None), None)
@@ -217,7 +268,8 @@ def _step(project, contract, value, host, executable, deadline):
                     key = workflow.state.digest({"state_sha256": workflow.guarded_sha(state_path, value),
                                                  "amendment_sha256s": gap["amendment_sha256s"]})
                     request_path = contract.parent / repo / "amendment-recheck" / (key + ".json")
-                    runtime.guard(contract, [request_path])
+                    runtime.guard(contract, [request_path], inherited_policy=inherited_policy,
+                                  expected_sha256=expected_contract_sha256)
                     with workflow.state.open_directory(request_path.parent, create=True):
                         pass
                     implementation.publish_once(contract, request_path, {"status": "edited-unverified",
@@ -236,7 +288,8 @@ def _step(project, contract, value, host, executable, deadline):
                 if current == "ready":
                     state_path, previous = events[-1][1:]
                     capture = contract.parent / repo / "handoffs" / (workflow.guarded_sha(state_path, value) + ".json")
-                    runtime.guard(contract, [capture])
+                    runtime.guard(contract, [capture], inherited_policy=inherited_policy,
+                                  expected_sha256=expected_contract_sha256)
                     if not review.phase.artifact_exists(capture):
                         workflow.repo_handoffs.capture(value, repo, state_path, previous, workflow=workflow,
                                                        journal=journal, deadline=deadline.isoformat())
@@ -249,7 +302,8 @@ def _step(project, contract, value, host, executable, deadline):
                 return {"status": "blocked", "repo": repo, "stage": current,
                         "reason": "Cross-repository build and sync scheduling is not implemented"}
         if current == "uninitialized":
-            result = setup.advance(project, contract, repo, host, executable)
+            result = setup.advance(project, contract, repo, host, executable, inherited_policy=inherited_policy,
+                                   expected_contract_sha256=expected_contract_sha256)
         elif current == "initialized":
             if ((any(item.get("kind") == "static" for item in value["preflight_checks"][repo])
                  or any(item.get("repo") == repo and item.get("kind") == "static"
@@ -396,32 +450,43 @@ def _step(project, contract, value, host, executable, deadline):
         return {"stage": stages.get(current, current), "lifecycle_status": current, **result,
                 "repo": repo, "deadline_at": deadline.isoformat()}
     completion = contract.parent / "completion.json"
-    runtime.guard(contract, [completion])
+    runtime.guard(contract, [completion], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     review.helper(project, "complete", "--contract", contract, "--out", completion)
-    return completion_step(project, contract, value, host, executable)
+    return completion_step(project, contract, value, host, executable, inherited_policy=inherited_policy,
+                           expected_contract_sha256=expected_contract_sha256)
 
 
-def completion_step(project, contract, value, host, executable):
-    result = completion_status(contract, value)
+def completion_step(project, contract, value, host, executable, *, inherited_policy=(), expected_contract_sha256=None):
+    verify_completion = completion_status
+    if inherited_policy or expected_contract_sha256 is not None:
+        def verify_completion(target, selected):
+            authenticated = workflow.contract(str(target), inherited_policy=inherited_policy,
+                                              expected_sha256=expected_contract_sha256)
+            return completion_status(target, authenticated, inherited_policy=inherited_policy,
+                                     expected_contract_sha256=expected_contract_sha256)
+    result = verify_completion(contract, value)
     active = contract.parent / "archive/active-transaction.json"
-    runtime.guard(contract, [active])
+    runtime.guard(contract, [active], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     if result.get("status") != "completed" and review.phase.artifact_exists(active):
-        return archive_publication.advance(project, contract, value, verify_completion=completion_status)
+        return archive_publication.advance(project, contract, value, verify_completion=verify_completion,
+                                           inherited_policy=inherited_policy, expected_contract_sha256=expected_contract_sha256)
     if result.get("status") == "blocked" and result.get("stage") == "archive":
-        reviewed = archive_review.advance(project, contract, host, executable, verify_completion=completion_status)
+        reviewed = archive_review.advance(project, contract, host, executable, verify_completion=verify_completion,
+                                          inherited_policy=inherited_policy, expected_contract_sha256=expected_contract_sha256)
         if (reviewed.get("status") == "blocked" and reviewed.get("stage") == "archive"
                 and reviewed.get("selection_path") and not reviewed.get("unresolved_indexes")):
-            return archive_publication.advance(project, contract, value, verify_completion=completion_status,
+            return archive_publication.advance(project, contract, value, verify_completion=verify_completion,
+                inherited_policy=inherited_policy, expected_contract_sha256=expected_contract_sha256,
                 preparation_path=reviewed["preparation_path"], inventory_path=reviewed["indexes_path"],
                 selection_path=reviewed["selection_path"])
         return reviewed
     return result
 
 
-def completion_status(contract, value):
+def completion_status(contract, value, *, inherited_policy=(), expected_contract_sha256=None):
     """Reconcile a published certificate with current source and sealed history."""
     path = contract.parent / "completion.json"
-    runtime.guard(contract, [path])
+    runtime.guard(contract, [path], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     certificate = workflow.guarded_load(path, value)
     if (not isinstance(certificate, dict) or certificate.get("schema_version") != 2
             or certificate.get("run_id") != value["run_id"] or certificate.get("workflow") != value["workflow"]
@@ -434,14 +499,15 @@ def completion_status(contract, value):
         artifact = Path(name)
         if not artifact.is_absolute() or not isinstance(digest, str):
             raise ValueError("Invalid completion artifact seal")
-        runtime.guard(contract, [artifact])
+        runtime.guard(contract, [artifact], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
         if workflow.guarded_sha(artifact, value) != digest:
             raise ValueError("Completion artifact changed after certification")
     if seals.get(str(contract)) != workflow.guarded_sha(contract, value):
         raise ValueError("Completion certificate does not bind the contract")
     pending_archive_reconciliation = False
     for repo in value["repos"]:
-        audit = workflow.validate_history(str(contract), repo)
+        audit = workflow.validate_history(str(contract), repo, inherited_policy=inherited_policy,
+                                          expected_sha256=expected_contract_sha256)
         events = workflow.history(contract.parent / repo, value)
         if not events or events[-1][2].get("status") != "verified":
             raise ValueError("Completion repository is not verified")

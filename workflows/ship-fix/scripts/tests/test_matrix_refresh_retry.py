@@ -50,6 +50,8 @@ class MatrixRefreshRetryTests(unittest.TestCase):
             agent.inspect = lambda directory, identifier: {"status": "running"}
             with self.assertRaises(BlockingIOError):
                 retry.validate(contract, {}, "attempt", "state-hash", workflow=workflow, journal=journal, agent=agent)
+            self.assertEqual(5, len(retry.validate(contract, {}, "attempt", "state-hash", workflow=workflow,
+                                                   journal=journal, agent=agent, live=False)))
             agent.inspect = lambda directory, identifier: {"status": "uncertain"}
             with self.assertRaisesRegex(ValueError, "confirmed absent"):
                 retry.validate(contract, {}, "attempt", "state-hash", workflow=workflow, journal=journal, agent=agent)

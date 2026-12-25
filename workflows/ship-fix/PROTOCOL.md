@@ -135,6 +135,29 @@ Status does not itself retire or retry the worker.
 A completed fix is revalidated against its certificate, current source and sealed history before reporting it.
 A bootstrap process that exits unsuccessfully after its operation started may already have launched a controller.
 It remains uncertain until its effects are reconciled; do not start another bootstrap attempt solely from that exit.
+New bootstraps record a request-bound target receipt in their captured output after preparing or adopting a run
+and before controller control. After a confirmed worker exit, a complete, authenticated receipt can identify the
+selected contract even when the final response is missing; the controller is then independently observed. The
+receipt itself does not prove a controller started or completed. Changed contracts, conflicting or incomplete
+evidence require reconciliation. Historical bootstraps without a receipt retain their original response format.
+An adopted contract must retain the bootstrap request's read exclusions before controller control is attempted.
+During autonomous setup, the supervising controller passes its selected contract hash and inherited read policy
+privately to lifecycle helpers. The helpers apply that policy to nested validation and recheck the selected hash
+before publishing setup or transition evidence. A failed binding does not authorize another run or operation.
+The controller also carries its binding through the current scheduler step, lifecycle and artifact helpers it
+invokes, and the request pipe of a newly dispatched operation worker. A new bound worker has an immutable
+`<operation>-worker-binding.json`, recording the contract path and hash and a digest of the complete binding.
+For a validated autonomous check or scenario task, the worker also passes the binding privately to the installed
+check runner. The runner closes that handoff before starting a declared command and forwards the binding to its
+evidence helper; the handoff does not change the command's stdin.
+The handoff is bounded. A new bound check intent requires a confirmation tied to that intent and the binding,
+published before the runner receives the end of the handoff stream. If transfer or confirmation fails, the worker
+stops the observed process group and leaves the operation for reconciliation, recording a diagnostic when possible.
+Neither a failed handoff nor a missing confirmation proves that the recipient performed no work.
+New bound requests and intents reference that record; historical requests and results retain their original format.
+A concurrent start waits for request publication and compares the recorded binding before joining. A historical
+worker without the record remains observable but cannot be assumed to have run under a later binding. A worker
+without a reliable result must still be reconciled before any retry.
 Confirmed pre-intent launch failures remain eligible for the bounded retry described above. The bootstrap does not
 yet cover every lifecycle stage.
 When a detached controller step raises an unexpected exception, it records a chained, immutable diagnostic under
@@ -467,10 +490,10 @@ review's source state and original executable; a busy lock or changed source mak
 The live observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
 executable caused the launch failure and does not authorize a retry.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
-stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
-reconciled against that controller. A response without a controller remains diagnostic when the process exit code
-is unavailable. An incomplete response is uncertain because the bootstrap may already have started a controller;
-inspect the evidence to reconcile it. This uncertainty cannot authorize another bootstrap operation.
+stdout and stderr hashes. A complete legacy response naming a controller or a complete request-bound target receipt
+is reconciled against that controller. A response without a controller remains diagnostic when the process exit code
+is unavailable. Without a valid locator, incomplete output is uncertain because the bootstrap may already have
+started a controller; inspect the evidence to reconcile it. This uncertainty cannot authorize another bootstrap operation.
 An existing controller may resume while its saved host executable is unavailable so that it can reconcile an
 already-dispatched operation. A new agent dispatch checks that executable before publishing its phase; if it is
 unavailable, the controller reports a blocker without consuming an exception retry.
@@ -548,8 +571,13 @@ check's log and each attributed source path. Routing derives owners only from th
 their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
 attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
 available; retain the run and its budgets until that capability is available. Internal failed-check repair
-authorization binds the original user authorization, exact attributed paths, authors and dependency order. A
-reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
+authorization binds the original user authorization, exact attributed paths, authors and dependency order. The
+scheduler publishes this authorization when its evidence can be safely verified, and reports its path and hash;
+an unverifiable authorization remains blocked. Publishing it does not reserve a repair attempt. A new
+authorization publication records a write-once intent first. If that intent exists but the authorization
+cannot be confirmed, the controller reports an uncertain outcome and does not repeat the publication. An existing
+authorization must be revalidated and its containing directory synchronized before it is treated as durable.
+A reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
 the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event. While such a
 reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check
 or author operation; direct lifecycle transitions, new phases and edit preparation also reject competing work.
@@ -725,6 +753,14 @@ For an empirical addition, save the command as a JSON argv array and run
 The runner captures the relevant source and dependency states before and after execution, records the actual
 command, exit status and log, and binds its output to the phase. Feed its `evidence_input_path` to
 `record-evidence` with a unique output path. A failed or interrupted check cannot certify the requirement.
+For a controller-bound autonomous amendment check, the evidence selection also seals its worker task, intent,
+result, output and controller handoff. The checker receives those recorded paths along with the check evidence;
+the selection also retains earlier retry records and their protected baselines. Historical selections created
+before this binding retain their existing format. A bound check also records the binding requirement in its
+phase-end checkpoint; missing worker journal files do not turn that checkpoint into a historical unbound check.
+New autonomous proposals set `autonomy.amendment_operation_binding` to true in the approved contract before
+execution, requiring an operation reference for each autonomous amendment check even if its journal and phase
+checkpoint are later damaged. Contracts without this field retain their historical selection rules.
 
 For a static addition, dispatch an independent checker with the criterion, amendment and source manifest.
 Record a checker phase before dispatch. Save its returned inspection as run-local JSON containing the normal

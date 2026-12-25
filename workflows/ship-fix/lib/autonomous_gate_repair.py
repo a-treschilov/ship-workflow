@@ -434,7 +434,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models, ki
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observation["status"] in {"running", "uncertain"}:
-            return {"status": observation["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observation.get("binding_status") == "unverified"
+                               and observation["status"] == "uncertain" else observation["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observation["binding_reason"], "observation": observation}
+                       if observation.get("binding_status") == "unverified" else {})}
         try:
             implementation.artifact_helper(project, "--task", task_path, "scope-check")
         except ValueError as error:

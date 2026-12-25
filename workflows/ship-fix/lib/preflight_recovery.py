@@ -94,6 +94,9 @@ def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *,
     checks = (entry.get("checks") if isinstance(entry, dict) and entry.get("repo") == repo
               and entry.get("group") == "preflight_checks" else None)
     declared = {item["id"] for item in value["preflight_checks"][repo]}
+    declared.update(item["id"] for item in value.get("prerequisites", [])
+                    if item.get("repo") == repo and item.get("autonomous_check") is True
+                    and not item.get("evidence_paths"))
     if not isinstance(checks, dict) or set(checks) != declared:
         raise ValueError("Preflight recovery check summary differs from its contract")
     failed = [key for key, item in checks.items() if isinstance(item, dict) and item.get("status") == "failed"]

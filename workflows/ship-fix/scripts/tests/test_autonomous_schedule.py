@@ -27,6 +27,128 @@ HERE = Path(__file__).resolve().parents[2] / "lib"
 
 
 class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
+    def test_controller_start_does_not_replace_reconciliation_stop(self):
+        directory = self.run / "operations"
+        directory.mkdir(exist_ok=True)
+        record = {"status": "uncertain", "reconciliation_required": True,
+                  "authorization_path": str(self.run / "authorization.json"), "reason": "Publication outcome uncertain"}
+        status_path = directory / "supervisor-status.json"
+        status_path.write_text(json.dumps(record))
+        with patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("unexpected controller launch")):
+            for expected in (None, record):
+                result = supervisor.start(self.project, self.contract, "codex", str(self.executable), expected_status=expected)
+                self.assertEqual(record, result)
+        self.assertEqual(record, json.loads(status_path.read_text()))
+        for command in ("status", "resume", "start"):
+            argv = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                    command, "--contract", self.contract]
+            if command == "start":
+                argv.extend(["--host", "codex", "--executable", str(self.executable)])
+            completed = subprocess.run(argv, cwd=self.project, capture_output=True, text=True)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            observed = json.loads(completed.stdout)
+            self.assertEqual("uncertain", observed["status"], observed)
+            self.assertTrue(observed["reconciliation_required"])
+        self.assertEqual(record, json.loads(status_path.read_text()))
+
+    def test_bound_scheduler_carries_policy_through_real_preflight_helpers(self):
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "import os; assert 'SHIP_CONTROLLER_BINDING_FD' not in os.environ; print('ready')"],
+            "verification": "runtime works without exposing the controller handoff"}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        private = self.repo / "private"
+        private.mkdir()
+        (private / "secret").write_text("excluded")
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        selected = workflow.sha(self.contract)
+        result, deadline = {"status": "running"}, time.monotonic() + 60
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step(inherited_policy=policy, expected_contract_sha256=selected)
+            time.sleep(.05)
+        self.assertEqual("ready", result.get("status"), result)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api", inherited_policy=policy,
+                                                              expected_sha256=selected)["status"])
+
+    def test_bound_check_rejects_contract_replacement_before_after_capture(self):
+        code = "from pathlib import Path; p=Path(%r); p.write_bytes(p.read_bytes()+b' ')" % self.contract
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", code], "verification": "fixture"}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        first = self.step(inherited_policy=policy, expected_contract_sha256=selected)
+        self.assertEqual("running", first["status"], first)
+        deadline = time.monotonic() + 60
+        results = []
+        while time.monotonic() < deadline:
+            results = list((self.run / "operations").glob("auto-preflight-*-result.json"))
+            if results:
+                break
+            time.sleep(.05)
+        self.assertEqual(1, len(results))
+        result = json.loads(results[0].read_text())
+        self.assertNotEqual(0, result["exit_code"])
+        self.assertFalse(list((self.run / "preflight").rglob("*-after.json")))
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_bound_prerequisite_seals_handoff_records_in_ready_history(self):
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('ready')"], "verification": "environment ready"}]
+        self.c["prerequisites"] = [{"id": "prereq.exec", "repo": "api", "kind": "empirical",
+            "verification": "fixture ready", "autonomous_check": True,
+            "argv": [sys.executable, "-c", "print('fixture ready')"]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        result, deadline = {"status": "running"}, time.monotonic() + 60
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step(inherited_policy=policy, expected_contract_sha256=selected)
+            if result.get("status") in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("ready", result.get("status"), result)
+        ready = workflow.history(self.run / "api")[-1][2]
+        markers = list((self.run / "operations").glob("auto-preflight-*-handoff-complete.json"))
+        self.assertEqual(1, len(markers))
+        self.assertEqual(workflow.sha(markers[0]), ready["artifact_hashes"][str(markers[0])])
+        markers[0].write_bytes(markers[0].read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api", inherited_policy=policy, expected_sha256=selected)
+
+    def test_bound_prerequisite_retry_preserves_prior_handoff_history(self):
+        counter = self.project / "preflight-count"
+        code = ("from pathlib import Path; import sys; p=Path(%r); "
+                "n=int(p.read_text())+1 if p.exists() else 1; p.write_text(str(n)); sys.exit(1 if n == 1 else 0)" % str(counter))
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", code], "verification": "environment ready"}]
+        self.c["prerequisites"] = [{"id": "prereq.exec", "repo": "api", "kind": "empirical",
+            "verification": "fixture ready", "autonomous_check": True,
+            "argv": [sys.executable, "-c", "print('fixture ready')"]}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        selected = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        result, deadline = {"status": "running"}, time.monotonic() + 90
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step(inherited_policy=policy, expected_contract_sha256=selected)
+            if result.get("status") in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("ready", result.get("status"), result)
+        self.assertEqual("2", counter.read_text())
+        ready = workflow.history(self.run / "api")[-1][2]
+        markers = list((self.run / "operations").glob("auto-preflight-*-handoff-complete.json"))
+        self.assertEqual(2, len(markers))
+        for marker in markers:
+            self.assertEqual(workflow.sha(marker), ready["artifact_hashes"][str(marker)])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api", inherited_policy=policy,
+                                                              expected_sha256=selected)["status"])
+        prior = next(marker for marker in markers if "-retry-" not in marker.name)
+        prior.write_bytes(prior.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api", inherited_policy=policy, expected_sha256=selected)
+
     def test_scheduler_blocks_unverified_static_prerequisite(self):
         self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
             "argv": [sys.executable, "-c", "print('ready')"], "verification": "runtime works"}]
@@ -89,6 +211,41 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         resumed = self.step()
         self.assertEqual(("blocked", "ready"), (resumed["status"], resumed["stage"]))
         self.assertIn("operation-bound implementation policy", resumed["reason"])
+
+    def test_bound_scenario_observation_retains_controller_policy(self):
+        self.c["acceptance"]["mode"] = "scenario-probe"
+        self.c["acceptance"]["scenario_probes"] = {"api": {
+            "argv": [sys.executable, "-c", "import os,sys; assert 'SHIP_CONTROLLER_BINDING_FD' not in os.environ; print('symptom'); sys.exit(2)"],
+            "failure": {"exit_code": 2, "stream": "stdout", "contains": "symptom"}}}
+        self.c["preflight_checks"]["api"] = [{"id": "env.exec", "kind": "empirical",
+            "argv": [sys.executable, "-c", "print('ready')"], "verification": "environment ready"}]
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        selected = workflow.sha(self.contract)
+        result, deadline = {"status": "running"}, time.monotonic() + 60
+        while result.get("status") in {"running", "uncertain"} and time.monotonic() < deadline:
+            result = self.step(inherited_policy=policy, expected_contract_sha256=selected)
+            if result.get("status") in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("ready", result.get("status"), result)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api", inherited_policy=policy,
+                                                              expected_sha256=selected)["status"])
+        markers = list((self.run / "operations").glob("auto-scenario-*-handoff-complete.json"))
+        self.assertEqual(1, len(markers))
+        stricter = ((str(self.repo.resolve()), ("private", "other-private")),)
+        with schedule.runtime.state.controller_binding.scope(self.contract, stricter, selected):
+            value = workflow.contract(self.contract, inherited_policy=stricter, expected_sha256=selected)
+            self.assertTrue(workflow._load_internal("autonomous_scenario_operation").validate_contract_selection(value))
+        failure = markers[0].with_name(markers[0].name.replace("-handoff-complete.json", "-handoff-failure.json"))
+        failure.write_text("{}")
+        value = workflow.contract(self.contract, inherited_policy=policy, expected_sha256=selected)
+        with self.assertRaises(ValueError):
+            workflow._load_internal("autonomous_scenario_operation").validate_contract_selection(value)
+        failure.unlink()
+        markers[0].write_bytes(markers[0].read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api", inherited_policy=policy, expected_sha256=selected)
 
     def test_scheduler_seals_independent_static_and_empirical_preflight(self):
         marker = self.root / "static-command-must-not-run"
@@ -1053,6 +1210,75 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.assertEqual("correct behavior", contract["criteria"][0]["requirement"])
         self.assertEqual("Run autonomously", contract["autonomy"]["user_authorization"])
 
+    def test_auto_rejoins_controller_after_bootstrap_is_killed_before_final_output(self):
+        installed = self.project / ".agents/workflows/ship-fix"
+        source = installed.resolve()
+        installed.unlink()
+        shutil.copytree(source, installed, ignore=shutil.ignore_patterns("__pycache__"))
+        script = installed / "scripts/ship_run.py"
+        content = script.read_text()
+        target = '        return {**running, "contract_path": str(contract), "preparation_status": prepared["status"]}'
+        self.assertEqual(1, content.count(target))
+        script.write_text(content.replace(target, '        import os, signal\n        os.kill(os.getpid(), signal.SIGKILL)\n' + target))
+        original = "Fix original scenario"
+        run = self.project / "plans/.fix-runs/killed-bootstrap"
+        check = lambda name: {"id": name, "kind": "empirical", "verification": "command passes",
+                              "argv": [sys.executable, "-I", "-B", "-c", "import time; time.sleep(10)"]}
+        proposal = {"schema_version": 1, "source_sha256": hashlib.sha256(original.encode()).hexdigest(),
+            "contract": {"criteria": [{"id": "fix.ac-1", "mandatory": True, "repos": ["api"], "kind": "static",
+                "requirement": "correct behavior", "source": "user request", "verification": "inspect source",
+                "environment": "fixture", "data_scope": "null"}],
+                "required_gates": {"api": [check("gate.tests")]}, "pre_review_checks": {"api": [check("early.tests")]},
+                "preflight_checks": {"api": [check("env.tests")]}, "prerequisites": [], "cross_repo_contracts": [],
+                "budget_work_items": {"api": "killed-bootstrap-fix"}, "acceptance": {"original_scenario": "null input",
+                "expected_behavior": "correct output", "non_goals": "no unrelated changes", "mode": "improvement",
+                "criterion_ids": ["fix.ac-1"]}},
+            "scopes": {"api": {"scope": ["source.txt"], "source_scope": ["source.txt"], "excludes": []}}}
+        self.executable.write_text('#!' + sys.executable + '\nimport json,sys\nsys.stdin.read()\n'
+            'for e in [{"type":"thread.started","thread_id":"agent-id"},'
+            '{"type":"item.completed","item":{"type":"agent_message","text":' + repr(json.dumps(proposal)) + '}},'
+            '{"type":"turn.completed"}]: print(json.dumps(e))\n')
+        repositories = json.dumps([{"id": "api", "path": str(self.repo)}])
+        exclusions = {"api": ["private"]} if getattr(self, "bootstrap_read_exclusion", False) else {}
+        policy = json.dumps({"read_excludes": exclusions, "inherited_read_policy": None})
+        args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "auto",
+                "--workflow", "fix", "--run-dir", str(run), "--request", original,
+                "--authorization", "Run autonomously", "--approved-at", (self.now - timedelta(minutes=1)).isoformat(),
+                "--repositories", repositories, "--read-policy", policy, "--host", "codex", "--executable", str(self.executable)]
+        initial = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, initial.returncode, initial.stderr)
+        bootstrap_dir = Path(json.loads(initial.stdout)["bootstrap_dir"])
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and not (bootstrap_dir / "bootstrap-1-result.json").exists():
+            time.sleep(.05)
+        result_path = bootstrap_dir / "bootstrap-1-result.json"
+        self.assertTrue(result_path.exists(), "killed bootstrap did not publish its result")
+        self.assertEqual(-signal.SIGKILL, json.loads(result_path.read_text())["exit_code"])
+        self.addCleanup(supervisor.stop, str(run / "contract.json"))
+        status_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "auto-status",
+                       "--bootstrap-dir", str(bootstrap_dir), "--repositories", repositories, "--read-policy", policy]
+        for command in (status_args, args):
+            observed = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, observed.returncode, observed.stderr)
+            value = json.loads(observed.stdout)
+            controllers = [item["controller"] for item in value.get("controller_observations", [])]
+            self.assertTrue(value.get("contract_path") == str(run / "contract.json") or any(
+                item.get("contract_path") == str(run / "contract.json") for item in controllers), value)
+            self.assertTrue(value.get("unresolved_operations"), value)
+        self.assertFalse((bootstrap_dir / "bootstrap-2-intent.json").exists())
+        if exclusions:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                controller = supervisor.status(str(run / "contract.json"))
+                if controller.get("status") in {"running", "blocked", "completed"}:
+                    break
+                time.sleep(.05)
+            self.assertEqual("running", controller.get("status"), controller)
+
+    def test_auto_rejoins_killed_bootstrap_with_inherited_read_exclusion(self):
+        self.bootstrap_read_exclusion = True
+        self.test_auto_rejoins_controller_after_bootstrap_is_killed_before_final_output()
+
     def test_auto_detaches_planning_and_starts_controller_after_caller_exits(self):
         original = "Fix original scenario"
         run = self.project / "plans/.fix-runs/detached-auto"
@@ -1131,6 +1357,33 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         recovered = subprocess.run(status_args, cwd=self.project, capture_output=True, text=True, timeout=30)
         self.assertEqual(0, recovered.returncode, recovered.stderr)
         self.assertEqual(str(run / "contract.json"), json.loads(recovered.stdout).get("contract_path"))
+        directory = Path(starts[0]["bootstrap_dir"])
+        stdout_path, end_path = directory / "bootstrap-1-stdout", directory / "bootstrap-1-process-end.json"
+        receipt_line = stdout_path.read_bytes().splitlines(keepends=True)[0]
+        self.assertEqual("bootstrap-target", json.loads(receipt_line)["event"])
+        truncated = receipt_line + b'{"status":"run'
+        stdout_path.write_bytes(truncated)
+        end = json.loads(end_path.read_text())
+        end["stdout_sha256"] = hashlib.sha256(truncated).hexdigest()
+        end_path.write_text(json.dumps(end))
+        for command in (status_args, args):
+            recovered = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, recovered.returncode, recovered.stderr)
+            value = json.loads(recovered.stdout)
+            self.assertEqual(str(run / "contract.json"), value.get("contract_path"), value)
+            self.assertEqual("bootstrap-target", value["bootstrap_target_receipt"]["event"])
+        self.assertFalse((directory / "bootstrap-2-intent.json").exists())
+        damaged = json.loads(receipt_line)
+        damaged["contract_sha256"] = "0" * 64
+        bad_output = (json.dumps(damaged) + "\n").encode()
+        stdout_path.write_bytes(bad_output)
+        end["stdout_sha256"] = hashlib.sha256(bad_output).hexdigest()
+        end_path.write_text(json.dumps(end))
+        rejected = subprocess.run(status_args, cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, rejected.returncode, rejected.stderr)
+        rejected_value = json.loads(rejected.stdout)
+        self.assertEqual("uncertain", rejected_value["status"], rejected_value)
+        self.assertNotIn("contract_path", rejected_value)
         self.assertEqual("xxx", counter.read_text())
         self.assertEqual("static", contract["preflight_checks"]["api"][0]["kind"])
         validations = list((self.project / "plans/.proposal-operations").glob("*/contract-validation.json"))

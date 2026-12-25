@@ -33,7 +33,14 @@ def prepare_plan(project, contract, value, repo, previous_path, previous, path, 
         argv = [sys.executable, "-I", "-B", review.HELPER, "review-fix-next", "--contract", str(contract), "--repo", repo]
         if prior_capsule:
             argv += ["--capsule-path", prior_capsule]
-        completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace")
+        options = {}
+        binding = runtime.state.controller_binding.current()
+        if binding is not None:
+            if binding["contract_sha256"] is None:
+                raise ValueError("Review repair precheck needs a selected contract hash")
+            argv.append("--access-binding-stdin")
+            options["input"] = json.dumps(binding)
+        completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace", **options)
         try:
             plan = json.loads(completed.stdout)
         except ValueError as error:
@@ -391,7 +398,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observation["status"] in {"running", "uncertain"}:
-            return {"status": observation["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observation.get("binding_status") == "unverified"
+                               and observation["status"] == "uncertain" else observation["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observation["binding_reason"], "observation": observation}
+                       if observation.get("binding_status") == "unverified" else {})}
         try:
             implementation.artifact_helper(project, "--task", task_path, "scope-check")
         except ValueError as error:

@@ -14,11 +14,52 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from autonomous_schedule_fixtures import AutonomousScheduleFixture, supervisor, workflow
 
 
 class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase):
+    def test_hash_is_sent_to_guards_without_inherited_exclusions(self):
+        operations = self.run / "operations"
+        operations.mkdir(exist_ok=True)
+        expected = workflow.sha(self.contract)
+        config = {"contract_path": self.contract, "contract_sha256": expected}
+        payloads = []
+        class Input:
+            def write(self, data):
+                payloads.append(json.loads(data))
+            def close(self):
+                pass
+        def spawn(*args, **kwargs):
+            return SimpleNamespace(stdin=Input())
+        with patch.object(supervisor, "paths", return_value=operations), \
+             patch.object(supervisor.runtime, "guard"), \
+             patch.object(supervisor.journal, "autonomous_deadline", return_value=datetime.now(timezone.utc) + timedelta(minutes=5)), \
+             patch.object(supervisor.os, "getpid", return_value=100), \
+             patch.object(supervisor.os, "getpgrp", return_value=100), \
+             patch.object(supervisor.os, "read", return_value=b"1"), \
+             patch.object(supervisor.select, "select", side_effect=lambda ready, *_: (ready, [], [])), \
+             patch.object(supervisor.subprocess, "Popen", side_effect=spawn):
+            lifetime, _ = supervisor.start_deadline_guard(config, 7, 8, 9)
+            os.close(lifetime)
+            supervisor.start_emergency_guard(config, 7, datetime.now(timezone.utc).isoformat(), 8, 9)
+        self.assertEqual(2, len(payloads))
+        self.assertTrue(all(payload["contract_sha256"] == expected for payload in payloads))
+        self.assertTrue(all("inherited_policy" not in payload for payload in payloads))
+
+    def test_controller_start_rejects_changed_receipt_contract(self):
+        self.ready()
+        operations = self.run / "operations"
+        operations.mkdir(exist_ok=True)
+        stop = operations / "supervisor-stop.json"
+        stop.write_text('{"requested_at":"earlier"}')
+        with self.assertRaisesRegex(ValueError, "contract changed"):
+            supervisor.start(self.project, self.contract, "codex", str(self.executable),
+                             expected_contract_sha256="0" * 64)
+        self.assertFalse((self.run / "operations/supervisor-config.json").exists())
+        self.assertEqual('{"requested_at":"earlier"}', stop.read_text())
+
     def exercise_stuck_helper(self, action):
         seconds = 30 if action.startswith("deadline") or action in {"guard-crash", "guard-freeze-deadline"} else 120
         self.c["autonomy_deadline_at"] = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
@@ -52,6 +93,20 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
         helper.write_text(shim + original)
         controller = supervisor
         guard_path = None
+        policy_observations = self.project / "controller-inherited-policies.jsonl"
+        if getattr(self, "inherited_guard_test", False):
+            isolated = self.root / "isolated-policy-workflow"
+            shutil.copytree(source, isolated, ignore=shutil.ignore_patterns("__pycache__"))
+            module_path = isolated / "lib/autonomous_supervisor.py"
+            content = module_path.read_text()
+            marker = "    try:\n        monitor = GuardMonitor(config, lock, restart=restart, inherited_policy=inherited_policy)"
+            self.assertEqual(1, content.count(marker))
+            record = ("    with open(" + repr(str(policy_observations)) + ", 'a') as observed:\n"
+                      "        observed.write(json.dumps(inherited_policy) + '\\n')\n")
+            module_path.write_text(content.replace(marker, record + marker))
+            spec = importlib.util.spec_from_file_location("ship_test_policy_supervisor", module_path)
+            controller = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(controller)
         if action == "guard-rearm-fail":
             isolated = self.root / "isolated-workflow"
             shutil.copytree(source, isolated, ignore=shutil.ignore_patterns("__pycache__"))
@@ -66,7 +121,10 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
                 unrelated.terminate()
             unrelated.wait(timeout=10)
         self.addCleanup(cleanup_unrelated)
-        launched = controller.start(self.project, self.contract, "codex", str(self.executable))
+        binding = ({"inherited_policy": ((str(self.repo), ("private",)),),
+                    "expected_contract_sha256": workflow.sha(self.contract)}
+                   if getattr(self, "inherited_guard_test", False) else {})
+        launched = controller.start(self.project, self.contract, "codex", str(self.executable), **binding)
         self.assertEqual("running", launched["status"])
         def cleanup_controller():
             try:
@@ -217,6 +275,10 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
             self.assertEqual("Supervisor deadline guard failed", status.get("reason"))
         if action in {"crash", "crash-kill"}:
             self.assertEqual("Detached controller exited unexpectedly", status.get("reason"))
+        if getattr(self, "inherited_guard_test", False):
+            observations = [json.loads(line) for line in policy_observations.read_text().splitlines()]
+            self.assertGreaterEqual(len(observations), 2)
+            self.assertTrue(all(item == [[str(self.repo), ["private"]]] for item in observations), observations)
         self.assertIsNone(unrelated.poll())
         self.assertEqual(before, workflow.history(self.run / "api"))
         self.assertFalse(any((self.run / "telemetry").glob("auto-review-*-start.json")))
@@ -231,6 +293,10 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
         self.exercise_stuck_helper("stop")
 
     def test_controller_crash_cleans_up_its_stuck_helper(self):
+        self.exercise_stuck_helper("crash")
+
+    def test_controller_restart_keeps_inherited_policy(self):
+        self.inherited_guard_test = True
         self.exercise_stuck_helper("crash")
 
     def test_deadline_kills_helper_that_ignores_termination(self):
@@ -433,6 +499,9 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(loader.loadTestsFromName(name, SupervisorDeadlineGuardTests) for name in (
+        "test_hash_is_sent_to_guards_without_inherited_exclusions",
+        "test_controller_restart_keeps_inherited_policy",
+        "test_controller_start_rejects_changed_receipt_contract",
         "test_deadline_terminates_stuck_controller_and_helper", "test_stop_interrupts_stuck_helper_without_waiting",
         "test_controller_crash_cleans_up_its_stuck_helper", "test_deadline_kills_helper_that_ignores_termination",
         "test_controller_crash_kills_helper_that_ignores_termination", "test_stop_during_startup_is_not_lost",

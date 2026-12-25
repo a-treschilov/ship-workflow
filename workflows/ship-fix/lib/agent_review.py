@@ -51,7 +51,14 @@ def publish_once(path, value):
 def record_evidence(project, contract, repo, source, output):
     argv = [sys.executable, "-I", "-B", HELPER, "record-evidence", "--contract", str(contract), "--repo", repo,
             "--from-file", str(source), "--out", str(output)]
-    completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace")
+    options = {}
+    binding = agent.runtime_access.state.controller_binding.current()
+    if binding is not None:
+        if binding["contract_sha256"] is None:
+            raise ValueError("Evidence helper needs a selected contract hash")
+        argv.append("--access-binding-stdin")
+        options["input"] = json.dumps(binding)
+    completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace", **options)
     if completed.returncode:
         existing = (f"[Errno {errno.EEXIST}] {os.strerror(errno.EEXIST)}" in completed.stderr
                     and (" -> " + repr(output.name)) in completed.stderr)

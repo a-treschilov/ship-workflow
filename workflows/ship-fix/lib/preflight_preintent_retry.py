@@ -17,13 +17,13 @@ def paths(contract, identifier):
             root / "telemetry" / (identifier + "-start.json"))
 
 
-def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, slice_id=None):
+def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, slice_id=None, live=True):
     phase = "pre-review" if identifier.startswith(("auto-pre-review-", "auto-slice-pre-review-")) else "preflight"
     return decision_for(contract, value, repo, identifier, state_hash, paths(contract, identifier), phase,
-                        workflow=workflow, journal=journal, slice_id=slice_id)
+                        workflow=workflow, journal=journal, slice_id=slice_id, live=live)
 
 
-def decision_for(contract, value, repo, identifier, state_hash, artifact_paths, phase, *, workflow, journal, slice_id=None):
+def decision_for(contract, value, repo, identifier, state_hash, artifact_paths, phase, *, workflow, journal, slice_id=None, live=True):
     marker, diagnostic, task_path, launch_path, *start_paths = artifact_paths
     for path in artifact_paths:
         workflow.guard_path(path, value)
@@ -57,7 +57,8 @@ def decision_for(contract, value, repo, identifier, state_hash, artifact_paths, 
         raise ValueError("Check retry state changed")
     expected = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
                 "stdin_sha256": None, "locks": task["locks"], "policy_contract": str(contract)}
-    if launch != expected:
+    if not journal.worker_launch_matches(launch, expected, launch_path, inherited_policy=value.get("_read_policy", ()),
+                                         expected_sha256=value.get("_expected_contract_sha256"), live=live):
         raise ValueError("Check worker launch differs from its task")
     with journal.open_regular(diagnostic) as handle:
         if not handle.read():
@@ -83,7 +84,7 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
     workflow.guard_path(marker, value)
     stored, _ = journal.read(marker)
     if stored != decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal,
-                          slice_id=slice_id):
+                          slice_id=slice_id, live=live):
         raise ValueError("Preflight worker retry evidence changed")
     if live:
         status = journal.inspect(Path(contract).parent / "operations", identifier).get("status")
@@ -91,4 +92,11 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
             raise BlockingIOError("Preflight worker lock is busy")
         if status != "absent":
             raise ValueError("Preflight worker is not confirmed absent")
-    return list(map(str, paths(contract, identifier)))
+    result = list(map(str, paths(contract, identifier)))
+    launch_path = paths(contract, identifier)[3]
+    launch = workflow.guarded_load(launch_path, value)
+    if isinstance(launch, dict) and "worker_binding_sha256" in launch:
+        binding = Path(contract).parent / "operations" / (identifier + "-worker-binding.json")
+        workflow.guard_path(binding, value)
+        result.append(str(binding))
+    return result

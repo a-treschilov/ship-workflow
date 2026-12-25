@@ -18,6 +18,18 @@ from unittest.mock import patch
 from lifecycle_fixtures import LifecycleFixture, SCRIPT, state, workflow
 
 class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
+    def test_usage_publication_can_finish_during_guarded_directory_listing(self):
+        temporary = self.run / (".usage-" + "a" * 32 + ".tmp")
+        temporary.write_text("pending")
+        original_stat = os.stat
+        def finish_publication(path, *args, **kwargs):
+            if path == temporary.name and kwargs.get("dir_fd") is not None:
+                temporary.unlink()
+            return original_stat(path, *args, **kwargs)
+        with patch.object(os, "stat", side_effect=finish_publication):
+            names = workflow.guarded_names(self.run, None)
+        self.assertNotIn(temporary.name, names)
+
     def test_historical_prerequisite_metadata_remains_evidence_backed(self):
         evidence = self.evidence("legacy.runtime", "static")
         self.c["prerequisites"] = [{"id": "legacy.runtime", "repo": "api", "kind": "static",

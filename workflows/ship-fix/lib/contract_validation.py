@@ -55,7 +55,7 @@ class ContractAccess(NamedTuple):
     with_read_policy: Any
 
 
-def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(), excluded_related_runs=(), related_inputs=None, lineage_cache=None, slicer_draft=False, bootstrap_source=None, access):
+def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(), excluded_related_runs=(), related_inputs=None, lineage_cache=None, slicer_draft=False, bootstrap_source=None, expected_sha256=None, access):
     GateFixLineage = access.GateFixLineage
     VERSION = access.VERSION
     absolute_file = access.absolute_file
@@ -87,15 +87,23 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
     unique_ids = access.unique_ids
     validate_store_declarations = access.validate_store_declarations
     with_read_policy = access.with_read_policy
-    if draft is None and inherited_policy:
+    require(expected_sha256 is None or (draft is None and isinstance(expected_sha256, str)
+            and len(expected_sha256) == 64 and all(char in "0123456789abcdef" for char in expected_sha256)),
+            "Invalid expected contract hash")
+    if draft is None and (inherited_policy or expected_sha256 is not None):
         require(isinstance(path, (str, Path)) and Path(path).is_absolute(), f"Missing absolute file: {path}")
         path = Path(path)
-        guarded = state.guard_excluded_paths(path, inherited_policy, pinned=True)
+        guarded = state.guard_excluded_paths(path, inherited_policy, pinned=bool(inherited_policy))
+        if not inherited_policy:
+            guarded = guarded.resolve()
         try:
             with state.capture_open(guarded) as handle:
-                value = json.loads(handle.read().decode("utf-8"))
+                contract_bytes = handle.read()
         except OSError as error:
             raise ValueError(f"Missing absolute file: {path}") from error
+        require(expected_sha256 is None or hashlib.sha256(contract_bytes).hexdigest() == expected_sha256,
+                "Contract changed before validation")
+        value = json.loads(contract_bytes.decode("utf-8"))
     else:
         path = absolute_file(path) if draft is None else Path(path).absolute()
         value = state.load(path) if draft is None else copy.deepcopy(draft)
@@ -105,10 +113,12 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
             and isinstance(bootstrap_source, bytes)), "Bootstrap source is only valid for a ship draft")
     require("slicer_draft" not in value or (slicer_draft and draft is not None and value["slicer_draft"] is True),
             "Slicer draft is not a lifecycle contract")
-    require(not {"_amendment", "_fix_amendments", "_contract_path", "_read_policy", "_setup_replacements", "_pending_replacement", "_archive"} & value.keys(),
+    require(not {"_amendment", "_fix_amendments", "_contract_path", "_read_policy", "_setup_replacements", "_pending_replacement", "_archive", "_expected_contract_sha256"} & value.keys(),
             "Contract cannot define internal state")
     if inherited_policy:
         value = with_read_policy(value, inherited_policy)
+    if expected_sha256 is not None:
+        value["_expected_contract_sha256"] = expected_sha256
     repos = contract_rules.validate_contract_header(value, path, state=state, require=require, version=VERSION)
     guard_path(path, value)
     closure_path = guard_path(path.parent / "setup-replacement.json", value)

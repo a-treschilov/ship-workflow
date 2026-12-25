@@ -286,7 +286,11 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observed["status"] in {"running", "uncertain"}:
-            return {"status": observed["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observed.get("binding_status") == "unverified"
+                               and observed["status"] == "uncertain" else observed["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observed["binding_reason"], "observation": observed}
+                       if observed.get("binding_status") == "unverified" else {})}
         scope_ok = False
         reconciliation_ref = None
         try:

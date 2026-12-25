@@ -51,9 +51,8 @@ def observe(contract, value, repo, state_path, phase_id, *, workflow, journal, r
             workflow.require(rows and rows[-1][1] == state_path and rows[-1][2].get("status") == expected_status,
                              "Agent state changed before host observation")
             if readonly:
-                preintent.validate(contract, value, repo, phase_id, workflow.guarded_sha(state_path, value),
-                                   workflow=workflow, journal=journal, agent=agent)
-                paths = list(map(str, preintent.paths(contract, phase_id)))
+                paths = preintent.validate(contract, value, repo, phase_id, workflow.guarded_sha(state_path, value),
+                                           workflow=workflow, journal=journal, agent=agent)
             else:
                 paths = preintent.validate(contract, value, repo, phase_id, state_path, workflow=workflow,
                                            journal=journal, agent=agent)

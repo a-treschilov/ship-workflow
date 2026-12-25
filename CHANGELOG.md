@@ -18,7 +18,7 @@
 - Require evidence inspection instead of suggesting new work after an expired or invalid recorded deadline.
 - Reconcile bootstrap attempt history before reporting completion or restarting, and expose unresolved recovery
   requests and unconfirmed workers in status guidance.
-- Report an incomplete response from an exited bootstrap as uncertain, since its controller may already have started.
+- Report an incomplete response without a verified target receipt as uncertain, since its controller may already have started.
 - Preserve uncertainty after a bootstrap process failure recorded after intent, instead of automatically starting a
   second attempt that could race a controller already launched by the first.
 - Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
@@ -29,6 +29,11 @@
   allowance, retaining prior retry categories and the original run evidence. Bind each observation's interpreter
   to the current helper or the recorded recovery request before execution.
 - Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
+- Record the selected run before controller control so authenticated output can locate it after a bootstrap worker
+  exits without its final response, while retaining historical output compatibility and unresolved evidence.
+- Seal controller-bound amendment checks, their handoffs, retry history and protected baselines alongside the
+  selected evidence. New autonomous contracts require their operation binding; historical contracts retain
+  their prior selection format.
 - Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.
 - Report a concurrent controller start as uncertain while its status is being published, instead of failing a
   simultaneous resume or starting another controller.

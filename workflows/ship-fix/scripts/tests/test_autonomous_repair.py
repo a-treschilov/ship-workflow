@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import unittest
@@ -81,6 +82,21 @@ class AutonomousRepairTests(LifecycleFixture, unittest.TestCase):
         self.save("contract.json", self.c)
         self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix", "repos": ["api"],
                                "started_at": "2026-01-01T00:00:00Z", "description": "Fix the original scenario"})
+
+    def test_review_repair_precheck_rejects_replaced_controller_contract(self):
+        contract = Path(self.contract)
+        expected = workflow.sha(contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        output = self.run / "repair-plan.json"
+        real_run = subprocess.run
+        def replace_before_child(*args, **kwargs):
+            contract.write_bytes(contract.read_bytes() + b" ")
+            return real_run(*args, **kwargs)
+        with repair.runtime.state.controller_binding.scope(contract, policy, expected), \
+             patch.object(repair.subprocess, "run", side_effect=replace_before_child):
+            with self.assertRaisesRegex(ValueError, "Helper contract changed"):
+                repair.prepare_plan(self.project, contract, self.c, "api", self.run / "state.json", {}, output, None)
+        self.assertFalse(output.exists())
 
     def finish_step(self, module):
         args = (self.project, self.contract, "api", "codex", str(self.executable))

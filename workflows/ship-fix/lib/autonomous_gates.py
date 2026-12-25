@@ -505,10 +505,18 @@ def validate_prerequisite_operation(value, repo, report_path, report):
     expected_id, _, _, expected_dir, _ = parameters(contract, value, repo, previous, state_hash, "preflight", attempt)
     workflow.require(identifier == expected_id and directory == expected_dir,
                      "Autonomous prerequisite report is outside its preflight attempt")
-    workflow.require(preflight_attempt(contract, value, repo, state_hash) == attempt,
+    workflow.require(preflight_attempt(contract, value, repo, state_hash, historical=True) == attempt,
                      "Autonomous prerequisite attempt does not follow the preflight retry history")
     operations = root / "operations"
     prior_paths = []
+    recovery_count = max(0, attempt - value.get("autonomy", {}).get("technical_retries", 0))
+    if recovery_count:
+        workflow.require(report.get("recovery_retry") == {"state_path": str(previous_path), "state_sha256": state_hash,
+                         "successful_phase": identifier, "count": recovery_count},
+                         "Autonomous prerequisite lacks its recovery binding")
+        for number in range(1, recovery_count + 1):
+            prior_paths.extend(Path(path) for path in preflight_recovery.validate(
+                contract, value, repo, previous_path, state_hash, number, workflow=workflow, journal=journal))
     for number in range(attempt):
         prior = base if number == 0 else base + "-retry-" + str(number)
         candidates = [root / "telemetry" / (prior + suffix) for suffix in ("-start.json", "-end.json")]
@@ -517,6 +525,14 @@ def validate_prerequisite_operation(value, repo, report_path, report):
                         "-process-end.json", "-stdout", "-stderr")]
         runtime.guard(contract, candidates)
         prior_paths.extend(path for path in candidates if workflow.guarded_exists(path, value))
+        retired_marker, *_ = preintent_retry.paths(contract, prior)
+        if workflow.guarded_exists(retired_marker, value):
+            prior_paths.extend(Path(path) for path in preintent_retry.validate(contract, value, repo, prior, state_hash,
+                workflow=workflow, journal=journal, live=False))
+        prior_intent = operations / (prior + "-intent.json")
+        if workflow.guarded_exists(prior_intent, value):
+            prior_paths.extend(Path(path) for path in load("check_handoff_evidence").paths(contract, value, prior,
+                                                                                           workflow=workflow))
         output = operations / (prior + "-stdout")
         if not workflow.guarded_exists(output, value):
             continue  # A retired pre-intent launch has no worker result.
@@ -577,6 +593,8 @@ def validate_prerequisite_operation(value, repo, report_path, report):
                      and intent.get("locks") == task["locks"] and intent.get("stdin_sha256") is None
                      and intent.get("policy_contract") == str(contract),
                      "Autonomous prerequisite worker differs from its task")
+    paths.extend(Path(path) for path in load("check_handoff_evidence").paths(contract, value, identifier,
+                                                                             workflow=workflow))
     if observation.get("status") == "finished":
         workflow.require(observation.get("result", {}).get("exit_code") == 0,
                          "Autonomous prerequisite worker did not pass")
@@ -642,12 +660,17 @@ def preflight_limit(contract, value, repo, state_path, state_hash):
     return technical + len(numbers)
 
 
-def preflight_attempt(contract, value, repo, state_hash):
+def preflight_attempt(contract, value, repo, state_hash, *, historical=False):
     """Retry only a recorded failed probe, never an unsupported or unknown result."""
     events = workflow.history(contract.parent / repo, value)
     if not events or workflow.guarded_sha(events[-1][1], value) != state_hash:
         raise ValueError("Preflight retry state changed")
     limit = preflight_limit(contract, value, repo, events[-1][1], state_hash)
+    technical = value.get("autonomy", {}).get("technical_retries", 0)
+    # A validated legacy recovery record already seals and revalidates every
+    # failed operation before its authorized retry. Observe those attempts as
+    # history; they must never be relaunched or retroactively given a binding.
+    legacy_recovery_through = limit if limit > technical else 0
     operations = contract.parent / "operations"
     base = "auto-preflight-" + state_hash
     for attempt in range(limit + 1):
@@ -664,7 +687,16 @@ def preflight_attempt(contract, value, repo, state_hash):
         marker, *_ = preintent_retry.paths(contract, identifier)
         runtime.guard(contract, [start_path, end_path, operations, marker])
         if review.phase.artifact_exists(marker):
-            preintent_retry.validate(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal)
+            preintent_retry.validate(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal,
+                                     live=not (historical or attempt < legacy_recovery_through))
+            if not historical and attempt < legacy_recovery_through:
+                # Historical validation preserves the original launch binding;
+                # a live observation still has to rule out a late worker.
+                status = journal.inspect(operations, identifier).get("status")
+                if status == "running":
+                    raise BlockingIOError("Preflight worker lock is busy")
+                if status != "absent":
+                    raise ValueError("Preflight worker is not confirmed absent")
             if attempt == limit:
                 return attempt
             continue
@@ -690,9 +722,13 @@ def preflight_attempt(contract, value, repo, state_hash):
             return attempt
         runtime.guard(contract, [operations / (identifier + suffix) for suffix in
                                  (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr")])
-        observed = journal.inspect(operations, identifier)
-        if observed.get("status") == "running":
+        recorded_recovery = attempt < legacy_recovery_through
+        observed = (journal.inspect(operations, identifier) if historical or recorded_recovery
+                    else journal.inspect_current(operations, identifier))
+        if observed.get("status") == "running" or observed.get("binding_status") == "unverified":
             return attempt
+        if (historical or recorded_recovery) and observed.get("intent"):
+            load("check_handoff_evidence").paths(contract, value, identifier, workflow=workflow)
         intent = observed.get("intent")
         if (not isinstance(intent, dict) or intent.get("policy_contract") != str(contract)
                 or intent.get("stdin_sha256") is not None or not isinstance(intent.get("argv"), list)
@@ -901,7 +937,10 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
     if old is not None:
         return old
     review.review.publish_once(declaration, task)
-    observation = journal.inspect(operations, identifier)
+    observation = journal.inspect_current(operations, identifier)
+    if observation.get("binding_status") == "unverified":
+        return {"status": ("blocked" if observation["status"] == "uncertain" else observation["status"]), "phase_id": identifier,
+                "reason": observation["binding_reason"], "observation": observation}
     if observation["status"] == "absent":
         diagnostic = operations / (identifier + "-worker-stderr")
         runtime.guard(contract, [diagnostic])

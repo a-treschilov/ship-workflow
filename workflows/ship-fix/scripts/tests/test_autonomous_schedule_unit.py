@@ -1,7 +1,9 @@
 """Scheduler decisions with isolated collaborator doubles and no lifecycle setup."""
 
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
+import io
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -27,13 +29,63 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         self.executable = self.project / "codex"
         self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
+    def test_direct_new_policy_step_carries_selected_contract_binding(self):
+        value = {"autonomy": {"amendment_operation_binding": True}}
+        digest = hashlib.sha256(b"contract").hexdigest()
+        def observe(*args, **kwargs):
+            binding = schedule.runtime.state.controller_binding.current()
+            self.assertEqual(self.contract, binding["contract_path"])
+            self.assertEqual(digest, binding["contract_sha256"])
+            self.assertEqual(digest, kwargs["expected_contract_sha256"])
+            return {"status": "running"}
+        with patch.object(schedule.workflow, "contract", return_value=value), \
+             patch.object(schedule.runtime.state, "capture_open", return_value=io.BytesIO(b"contract")), \
+             patch.object(schedule, "_bound_step", side_effect=observe):
+            self.assertEqual("running", schedule.step(str(self.project), self.contract, "codex", str(self.executable))["status"])
+
+    def test_direct_step_selects_protocol_from_hash_checked_contract(self):
+        current = {"autonomy": {"amendment_operation_binding": True}}
+        digest = hashlib.sha256(b"contract").hexdigest()
+        def observe(*args, **kwargs):
+            self.assertEqual(digest, schedule.runtime.state.controller_binding.current()["contract_sha256"])
+            return {"status": "running"}
+        with patch.object(schedule.workflow, "contract", return_value=current) as contract, \
+             patch.object(schedule.runtime.state, "capture_open", return_value=io.BytesIO(b"contract")), \
+             patch.object(schedule, "_bound_step", side_effect=observe):
+            schedule.step(str(self.project), self.contract, "codex", str(self.executable))
+        self.assertEqual({"expected_sha256": digest}, contract.call_args.kwargs)
+
+    def test_direct_step_keeps_existing_controller_binding(self):
+        policy, digest = (("/project", ("private",)),), "a" * 64
+        def observe(*args, **kwargs):
+            self.assertEqual(policy, kwargs["inherited_policy"])
+            self.assertEqual(digest, kwargs["expected_contract_sha256"])
+            return {"status": "running"}
+        with schedule.runtime.state.controller_binding.scope(self.contract, policy, digest), \
+             patch.object(schedule.runtime.state, "capture_open", side_effect=AssertionError("unexpected unbound read")), \
+             patch.object(schedule, "_bound_step", side_effect=observe):
+            self.assertEqual("running", schedule.step(str(self.project), self.contract, "codex", str(self.executable))["status"])
+
+    def test_direct_legacy_step_also_propagates_contract_binding(self):
+        digest = hashlib.sha256(b"contract").hexdigest()
+        def observe(*args, **kwargs):
+            self.assertEqual(digest, schedule.runtime.state.controller_binding.current()["contract_sha256"])
+            return {"status": "running"}
+        with patch.object(schedule.workflow, "contract", return_value={"autonomy": {}}), \
+             patch.object(schedule.runtime.state, "capture_open", return_value=io.BytesIO(b"contract")), \
+             patch.object(schedule, "_bound_step", side_effect=observe):
+            self.assertEqual("running", schedule.step(str(self.project), self.contract, "codex", str(self.executable))["status"])
+
     def test_sliced_failed_checks_request_independent_attribution(self):
         value = {"slice_schedules": {"api": {"path": "schedule"}},
                  "telemetry_policy": {"agent_slice_implementation_required": True}}
         failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase"}
         checker = type("Checker", (), {"advance": lambda *args, **kwargs: {
-            "status": "attributed", "phase_id": "independent-checker", "attribution_path": "/run/attribution.json"}})()
-        with patch.object(schedule, "load", return_value=checker):
+            "status": "attributed", "phase_id": "independent-checker", "attribution_path": "/run/attribution.json",
+            "attribution_sha256": "a" * 64}})()
+        authorizer = type("Authorizer", (), {"PublicationUncertain": RuntimeError, "publish": lambda *args, **kwargs: {
+            "path": "/run/authorization.json", "sha256": "b" * 64}})()
+        with patch.object(schedule, "load", side_effect=lambda name: checker if name == "slice_failed_check_attribution" else authorizer):
             for kind in ("pre-review", "gates"):
                 result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
                                                            str(self.executable), kind, failed)
@@ -41,11 +93,28 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
                 self.assertEqual("check-phase", result["failed_phase_id"])
                 self.assertEqual("independent-checker", result["phase_id"])
                 self.assertEqual("/run/attribution.json", result["attribution_path"])
+                self.assertEqual("/run/authorization.json", result["authorization_path"])
             self.assertIs(failed, schedule.attribute_sliced_failure(self.project, Path(self.contract), {}, "api", "codex",
                                                                     str(self.executable), "gates", failed))
             unavailable = {**failed, "phase_status": "blocked"}
             self.assertIs(unavailable, schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api",
                                                                           "codex", str(self.executable), "gates", unavailable))
+
+    def test_uncertain_authorization_is_not_reported_as_a_clean_block(self):
+        value = {"slice_schedules": {"api": {"path": "schedule"}},
+                 "telemetry_policy": {"agent_slice_implementation_required": True}}
+        failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase"}
+        checker = type("Checker", (), {"advance": lambda *args, **kwargs: {
+            "status": "attributed", "phase_id": "checker", "attribution_path": "/run/attribution.json",
+            "attribution_sha256": "a" * 64}})()
+        authorizer = schedule.load("slice_failed_check_authorization")
+        with patch.object(schedule, "load", side_effect=lambda name: checker if name == "slice_failed_check_attribution" else authorizer), \
+             patch.object(authorizer, "publish", side_effect=authorizer.PublicationUncertain("/run/auth.json", "lost response")):
+            result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
+                                                       str(self.executable), "gates", failed)
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual("/run/auth.json", result["authorization_path"])
 
     def test_multi_repo_initialization_precedes_implementation_and_refuses_late_capture(self):
         value = {"repos": ["api", "service"], "initialize_all_repos": True}
@@ -62,6 +131,19 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
             result = schedule.initialize_missing(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
         self.assertEqual("blocked", result["status"])
         self.assertIn("after lifecycle work started", result["reason"])
+        setup_step.assert_not_called()
+
+    def test_partial_initialization_audits_with_original_policy_and_hash(self):
+        value = {"repos": ["api", "service"], "initialize_all_repos": True}
+        api_state = [(1, self.run / "api/state-1.json", {"status": "initialized"})]
+        policy, digest = ((str(self.project), ("private",)),), "a" * 64
+        with patch.object(schedule.workflow, "history", side_effect=[api_state, []]), \
+             patch.object(schedule.workflow, "validate_history", side_effect=ValueError("changed contract")) as audit, \
+             patch.object(schedule.setup, "advance") as setup_step:
+            with self.assertRaisesRegex(ValueError, "changed contract"):
+                schedule.initialize_missing(self.project, Path(self.contract), value, "codex", str(self.executable),
+                                            self.now, inherited_policy=policy, expected_contract_sha256=digest)
+        self.assertEqual({"inherited_policy": policy, "expected_sha256": digest}, audit.call_args.kwargs)
         setup_step.assert_not_called()
 
     def test_scheduler_advances_next_explicitly_independent_repository(self):
@@ -193,8 +275,10 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         self.assertEqual(("blocked", "A real gate failed", str(contract)),
                          (result["status"], result["reason"], result["contract_path"]))
         recorded["contract_path"] = str(self.root / "other/contract.json")
-        with self.assertRaisesRegex(ValueError, "invalid controller contract"):
-            bootstrap.controller_result(self.project, "fix", recorded, ())
+        invalid = bootstrap.controller_result(self.project, "fix", recorded, ())
+        self.assertEqual("uncertain", invalid["status"])
+        self.assertTrue(invalid["reconciliation_required"])
+        self.assertIn("invalid controller contract", invalid["reason"])
 
     def test_auto_does_not_report_completion_when_final_evidence_is_stale(self):
         contract = self.project / "plans/.fix-runs/automatic/contract.json"
@@ -215,8 +299,10 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
                     raise ValueError("Completion source changed after certification")
 
         with patch.object(bootstrap, "load", return_value=FakeSupervisor):
-            with self.assertRaisesRegex(ValueError, "source changed"):
-                bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+            result = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertIn("source changed", result["reason"])
 
 
 if __name__ == "__main__":

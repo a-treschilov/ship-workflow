@@ -474,15 +474,15 @@ the budget error alone does not change a completed run's action. Guard recovery 
 before importing them. Status must not suggest new work after an expired or invalid recorded deadline, even when
 an available recovery budget would otherwise suggest recovery. Active operations still require observation. The
 bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
-An incomplete bootstrap response cannot identify a controller, which may nevertheless have started. A future
-request-bound target receipt could close this gap: declare the receipt capability in the original operation
-binding, then durably publish the selected contract after preparation or adoption and before any controller
-start or resume. Recovery must authenticate the receipt against that exact request and the selected run's
-contract, authorization, scope and history; the selected run can differ from the requested path. The receipt is
-only a locator, not evidence that the controller started or completed. Preserve inherited exclusions, revalidate
-through pinned descriptors, serialize publication with controller control, and report conflicts, missing evidence
-or old workers without the capability as uncertain. Reconcile a nonzero bootstrap exit before retrying: the worker
-may already have started a controller. This receipt protocol is not implemented.
+New bootstrap requests declare target receipt protocol 1 in the bound configuration. The worker flushes a
+request- and contract-hash-bound receipt to captured stdout after preparation or adoption and before controller
+control. After confirmed exit the reader authenticates both captured streams and the original request, validates
+the receipt and contract, and independently observes the selected controller; adoption can select a different
+run from the requested path. A receipt is only a locator, never proof of start or completion. Conflicting or
+missing evidence remains uncertain. Historical workers retain their original single-response format. Reconcile a
+nonzero bootstrap exit before retrying: the worker may already have started a controller.
+Controller startup requires the selected contract to retain all request read exclusions; an adopted contract
+that does not retain them is blocked before publishing a receipt or controlling the run.
 New scheduler-bound recovery probe tasks keep the original run deadline across a controller restart; the operation
 guardian applies the separate ten-second execution limit after locked preflight. An existing worker request or
 uncertain operation must never be treated as an unstarted task. Previously recorded tasks with a shorter deadline
@@ -549,8 +549,8 @@ reviewer launch, bind every extra retry before phase publication and worker exec
 the independent review. Historical contracts without a recovery allowance retain their original retry limit.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
 attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
-retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet
-authorize an author operation from it. The internal `slice_failed_check_authorization.py` binds the original
+retry lineage after later source changes. The scheduler publishes the scoped authorization and then reports the
+routing as blocked; it does not yet dispatch an author operation from it. The internal `slice_failed_check_authorization.py` binds the original
 authorization, owner, narrow path scope and dependent order; `slice_failed_check_reservation.py` validates the
 proposed budget reservation but refuses new reservations until descendant containment is independently established.
 These helpers do not dispatch a writer or complete the repair.

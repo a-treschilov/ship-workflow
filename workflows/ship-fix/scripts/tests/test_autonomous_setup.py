@@ -83,6 +83,81 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             workflow.validate_history(self.contract, "api")
 
+    def test_non_git_initialization_preserves_inherited_exclusion(self):
+        self.c["telemetry_policy"]["non_git_inventory_required"] = True
+        self.save("contract.json", self.c)
+        private = self.repo / "private"
+        private.mkdir()
+        (private / "secret").write_text("excluded")
+        self.descriptor()
+        policy = ((str(self.repo), ("private",)),)
+        result = setup.advance(self.project, self.contract, "api", "codex", sys.executable, verify_models=False,
+                               inherited_policy=policy, expected_contract_sha256=workflow.sha(self.contract))
+        self.assertEqual("initialized", result["status"])
+        event = workflow.history(self.run / "api")[-1][2]
+        inventory = json.loads(Path(event["non_git_inventory_path"]).read_text())
+        self.assertNotIn("private/secret", json.dumps(inventory))
+        self.assertFalse((Path(event["baseline_dir"]) / "private").exists())
+
+    def test_setup_helper_preserves_active_controller_binding(self):
+        self.c["telemetry_policy"]["non_git_inventory_required"] = True
+        self.save("contract.json", self.c)
+        private = self.repo / "private"
+        private.mkdir()
+        (private / "secret").write_text("excluded")
+        self.descriptor()
+        policy = ((str(self.repo), ("private",)),)
+        expected = workflow.sha(self.contract)
+        with setup.runtime.state.controller_binding.scope(self.contract, policy, expected):
+            result = setup.advance(self.project, self.contract, "api", "codex", sys.executable,
+                                   verify_models=False, inherited_policy=policy,
+                                   expected_contract_sha256=expected)
+        self.assertEqual("initialized", result["status"])
+        event = workflow.history(self.run / "api")[-1][2]
+        self.assertFalse((Path(event["baseline_dir"]) / "private").exists())
+
+    def assert_helper_rejects_replaced_contract(self, command):
+        self.descriptor()
+        private = self.repo / "private"
+        private.mkdir()
+        (private / "secret").write_text("excluded")
+        policy = ((str(self.repo), ("private",)),)
+        selected_hash = workflow.sha(self.contract)
+        real_helper = setup.review.helper
+        reached = []
+
+        def replace_before_helper(project, *args, **kwargs):
+            if args[0] == command:
+                reached.append(command)
+                path = Path(self.contract)
+                path.write_bytes(path.read_bytes() + b" ")
+            return real_helper(project, *args, **kwargs)
+
+        with patch.object(setup.review, "helper", side_effect=replace_before_helper):
+            with self.assertRaisesRegex(ValueError, "Helper contract changed"):
+                setup.advance(self.project, self.contract, "api", "codex", sys.executable, verify_models=False,
+                              inherited_policy=policy, expected_contract_sha256=selected_hash)
+        self.assertEqual([command], reached)
+        self.assertFalse((self.run / "api" / "state-1.json").exists())
+        if command == "validate-run":
+            self.assertFalse((self.run / "telemetry").exists())
+
+    def test_setup_validation_rejects_contract_replaced_before_helper(self):
+        self.assert_helper_rejects_replaced_contract("validate-run")
+
+    def test_initial_transition_rejects_contract_replaced_before_helper(self):
+        self.assert_helper_rejects_replaced_contract("transition")
+
+    def test_model_sync_refuses_replaced_selected_contract(self):
+        expected = workflow.sha(self.contract)
+        Path(self.contract).write_bytes(Path(self.contract).read_bytes() + b" ")
+        with patch.object(setup.review.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "Runtime contract changed"):
+                setup.review.ensure_models(self.project, Path(self.contract), "codex",
+                                           inherited_policy=((str(self.repo), ("private",)),),
+                                           expected_contract_sha256=expected)
+        run.assert_not_called()
+
     def test_non_git_project_can_store_its_active_run_inside_the_repository(self):
         self.repo = self.project
         self.source = self.repo / "source.txt"

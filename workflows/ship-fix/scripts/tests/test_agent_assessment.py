@@ -39,6 +39,7 @@ class AgentAssessmentTests(LifecycleFixture, unittest.TestCase):
                               "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
                               "slice_review_fix_limit": 5, "gate_fix_limit": 3,
                               "technical_retries": 3, "deadline_seconds": 86400}
+        self.c["autonomy"].update(getattr(self, "autonomy_overrides", {}))
         self.c["telemetry_policy"] = {"repair_phase_required": True, "agent_checker_required": True}
         self.save("contract.json", self.c)
         self.ready()
@@ -56,6 +57,22 @@ class AgentAssessmentTests(LifecycleFixture, unittest.TestCase):
                                           {"type": "turn.completed", "usage": {}}]) + ': print(json.dumps(item))\n')
         self.executable.write_text(script)
         self.executable.chmod(0o755)
+
+    def test_direct_legacy_scheduler_helper_rejects_contract_swap(self):
+        schedule = auto.load("autonomous_schedule")
+        original_run = phase.subprocess.run
+        def swap_then_run(*args, **kwargs):
+            path = Path(self.contract)
+            path.write_bytes(path.read_bytes() + b" ")
+            return original_run(*args, **kwargs)
+        def attempt(*args, **kwargs):
+            with patch.object(phase.subprocess, "run", side_effect=swap_then_run):
+                phase.helper(self.project, self.contract, "contract-swap", "phase-start",
+                             {"phase": "checker", "repo": "api"})
+        with patch.object(schedule, "_bound_step", side_effect=attempt):
+            with self.assertRaisesRegex(ValueError, "contract changed|Contract changed"):
+                schedule.step(str(self.project), self.contract, "codex", str(self.project / "codex"))
+        self.assertFalse((self.run / "telemetry" / "contract-swap-start.json").exists())
 
     def dispatch(self, rows):
         self.set_response(rows)

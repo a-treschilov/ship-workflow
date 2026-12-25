@@ -120,13 +120,20 @@ def parser():
     return result
 
 
-def start_or_join(supervisor, project, contract, host, executable, *, previous=None):
+def start_or_join(supervisor, project, contract, host, executable, *, previous=None, expected_contract_sha256=None,
+                  inherited_policy=()):
     for attempt in range(2):
         try:
-            result = supervisor.start(project, str(contract), host, executable, expected_status=previous)
+            binding = ({"expected_contract_sha256": expected_contract_sha256}
+                       if expected_contract_sha256 is not None else {})
+            if inherited_policy:
+                binding["inherited_policy"] = inherited_policy
+            result = supervisor.start(project, str(contract), host, executable, expected_status=previous, **binding)
             if result.get("status") == "completed":
-                value = supervisor.workflow.contract(str(contract))
-                return supervisor.schedule.completion_status(contract, value)
+                value = supervisor.workflow.contract(str(contract), inherited_policy=inherited_policy,
+                                                     expected_sha256=expected_contract_sha256)
+                return supervisor.schedule.completion_status(contract, value, inherited_policy=inherited_policy,
+                                                               expected_contract_sha256=expected_contract_sha256)
             return result
         except TimeoutError as error:
             if str(error) != "Supervisor request lock is busy":
@@ -135,13 +142,16 @@ def start_or_join(supervisor, project, contract, host, executable, *, previous=N
         except ValueError as error:
             if str(error) != "Supervisor is already running":
                 raise
-            current = controller_status_or_uncertain(supervisor, contract)
+            current = controller_status_or_uncertain(supervisor, contract, expected_contract_sha256=expected_contract_sha256,
+                                                     inherited_policy=inherited_policy)
             if current.get("status") == "completed":
                 if previous is None or current == previous:
                     return {"status": "uncertain", "reason": "Concurrent controller request has no new observable result",
                             "last_result": current}
-                value = supervisor.workflow.contract(str(contract))
-                return supervisor.schedule.completion_status(contract, value)
+                value = supervisor.workflow.contract(str(contract), inherited_policy=inherited_policy,
+                                                     expected_sha256=expected_contract_sha256)
+                return supervisor.schedule.completion_status(contract, value, inherited_policy=inherited_policy,
+                                                               expected_contract_sha256=expected_contract_sha256)
             if current.get("status") in {"running", "stopping", "uncertain"}:
                 return current
             if current.get("status") != "not-started":
@@ -154,32 +164,46 @@ def start_or_join(supervisor, project, contract, host, executable, *, previous=N
                         "last_result": current}
 
 
-def controller_status_or_uncertain(supervisor, contract):
+def controller_status_or_uncertain(supervisor, contract, *, expected_contract_sha256=None, inherited_policy=()):
     try:
-        return supervisor.status(contract)
+        if inherited_policy:
+            supervisor.runtime.guard(contract, [], inherited_policy=inherited_policy)
+        if expected_contract_sha256 is not None and supervisor.journal.file_sha256(contract) != expected_contract_sha256:
+            raise ValueError("Bootstrap target contract changed before controller observation")
+        result = (supervisor.status(contract, inherited_policy=inherited_policy) if inherited_policy
+                  else supervisor.status(contract))
+        if expected_contract_sha256 is not None and supervisor.journal.file_sha256(contract) != expected_contract_sha256:
+            raise ValueError("Bootstrap target contract changed during controller observation")
+        return result
     except TimeoutError as error:
         if str(error) != "Supervisor request lock is busy":
             raise
         return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
 
 
-def resume(supervisor, contract):
-    state = controller_status_or_uncertain(supervisor, contract)
+def resume(supervisor, contract, *, expected_contract_sha256=None, inherited_policy=()):
+    state = controller_status_or_uncertain(supervisor, contract, expected_contract_sha256=expected_contract_sha256,
+                                           inherited_policy=inherited_policy)
     if state.get("status") in {"running", "stopping", "uncertain"}:
         return state
     if state.get("status") == "not-started":
         raise ValueError("No saved controller configuration; start this run first")
-    config_path = supervisor.paths(contract) / "supervisor-config.json"
-    supervisor.runtime.guard(contract, [config_path])
+    config_path = (supervisor.paths(contract, inherited_policy=inherited_policy) if inherited_policy
+                   else supervisor.paths(contract)) / "supervisor-config.json"
+    if inherited_policy:
+        supervisor.runtime.guard(contract, [config_path], inherited_policy=inherited_policy)
+    else:
+        supervisor.runtime.guard(contract, [config_path])
     config, _ = supervisor.journal.read(config_path)
     if (not isinstance(config, dict) or config.get("contract_path") != str(contract)
             or not isinstance(config.get("project_root"), str) or not isinstance(config.get("executable"), str)
             or config.get("host") not in {"codex", "claude"}):
         raise ValueError("Saved supervisor configuration is invalid")
-    return start_or_join(supervisor, config["project_root"], contract, config["host"], config["executable"], previous=state)
+    return start_or_join(supervisor, config["project_root"], contract, config["host"], config["executable"],
+                         previous=state, expected_contract_sha256=expected_contract_sha256, inherited_policy=inherited_policy)
 
 
-def main(argv=None):
+def main(argv=None, *, prepared_callback=None):
     args = parser().parse_args(argv)
     if args.command == "auto-status":
         result = bootstrap_module().status(Path.cwd().resolve(), args.bootstrap_dir,
@@ -285,12 +309,20 @@ def main(argv=None):
         if prepared.get("stage") == "slicer" and prepared.get("status") != "ready":
             return prepared
         contract = contract_path(prepared["contract_path"])
+        inherited_policy = ()
+        if prepared_callback is not None:
+            if args.command != "auto-step":
+                raise ValueError("A bootstrap target callback requires auto-step")
+            inherited_policy = prepared_callback(prepared) or ()
         supervisor = supervisor_module()
-        current = supervisor.status(contract)
+        expected_sha = prepared.get("contract_sha256") if prepared_callback is not None else None
+        current = controller_status_or_uncertain(supervisor, contract, expected_contract_sha256=expected_sha,
+                                                 inherited_policy=inherited_policy)
         if current.get("status") == "not-started":
-            running = start_or_join(supervisor, project, contract, args.host, str(executable), previous=current)
+            running = start_or_join(supervisor, project, contract, args.host, str(executable), previous=current,
+                                    expected_contract_sha256=expected_sha, inherited_policy=inherited_policy)
         else:
-            running = resume(supervisor, contract)
+            running = resume(supervisor, contract, expected_contract_sha256=expected_sha, inherited_policy=inherited_policy)
         return {**running, "contract_path": str(contract), "preparation_status": prepared["status"]}
     contract = contract_path(args.contract)
     if args.command == "recover":

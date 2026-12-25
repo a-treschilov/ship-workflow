@@ -3,11 +3,23 @@
 Publishing this evidence does not itself reserve budget or dispatch a writer.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import time
+
+
+class PublicationUncertain(RuntimeError):
+    def __init__(self, path, reason):
+        super().__init__(reason)
+        self.path = str(path)
+
+
+class PublicationDeadlineExpired(TimeoutError):
+    pass
 
 
 def load(name):
@@ -16,6 +28,22 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@contextmanager
+def run_lock(contract, repo, deadline, *, workflow):
+    with ExitStack() as stack:
+        while True:
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                raise TimeoutError("Autonomous deadline expired while waiting for authorization run lock")
+            try:
+                stack.enter_context(workflow.prepare_run_artifact(str(contract), repo, nonblocking=deadline is not None))
+                break
+            except BlockingIOError:
+                if deadline is None:
+                    raise
+                time.sleep(min(0.05, max(0, (deadline - datetime.now(timezone.utc)).total_seconds())))
+        yield
 
 
 def derive(contract, value, repo, path, digest, record, *, workflow):
@@ -91,6 +119,9 @@ def publish(project, contract_path, repo, attribution_path, attribution_sha, *, 
     attribution = attribution or load("slice_failed_check_attribution")
     workflow, journal = attribution.workflow, attribution.journal
     project, contract = Path(project), Path(contract_path)
+    binding = workflow.state.controller_binding.current()
+    if binding is not None and binding.get("inherited_policy"):
+        raise ValueError("Failed-check authorization cannot yet audit inherited read exclusions")
     workflow.require(project.is_absolute() and contract.is_absolute() and contract.name == "contract.json",
                      "Invalid failed-check authorization contract")
     value = workflow.contract(str(contract))
@@ -102,7 +133,7 @@ def publish(project, contract_path, repo, attribution_path, attribution_sha, *, 
     with ExitStack() as stack:
         for descriptor in journal.acquire_repository_locks(locks, deadline=deadline.isoformat() if deadline else None):
             stack.callback(os.close, descriptor)
-        with workflow.prepare_run_artifact(str(contract), repo):
+        with run_lock(contract, repo, deadline, workflow=workflow):
             value = workflow.contract(str(contract))
             record = load("slice_failed_check_proof").verify(contract, repo, attribution_path, attribution_sha,
                                                                attribution=attribution)
@@ -122,17 +153,72 @@ def publish(project, contract_path, repo, attribution_path, attribution_sha, *, 
             directory = workflow.guarded_resolve(contract.parent.absolute(), value) / repo / "failed-check-authorizations"
             path = directory / (record["state_sha256"] + "-" + attribution_sha + ".json")
             workflow.guard_path(path, value)
-            with workflow.state.open_directory(directory, create=True):
-                pass
-            if workflow.guarded_exists(path, value):
-                saved = workflow.guarded_load(path, value)
-                result["at"] = saved.get("at") if isinstance(saved, dict) else None
+            try:
+                workflow.guard_path(directory.parent, value)
+                with workflow.state.open_directory(directory, create=True):
+                    pass
+                # The containing directory entry also has to survive a crash.
+                with journal.open_directory(directory.parent) as parent:
+                    os.fsync(parent)
+                existing = workflow.guarded_exists(path, value)
+            except (ValueError, OSError, TypeError, KeyError) as error:
+                raise PublicationUncertain(path, "Authorization location could not be reconciled: " + str(error)) from error
+            if existing:
+                try:
+                    saved = workflow.guarded_load(path, value)
+                    workflow.require(isinstance(saved, dict) and isinstance(saved.get("at"), str),
+                                     "Invalid existing failed-check authorization")
+                    result["at"] = saved["at"]
+                except (ValueError, OSError, TypeError, KeyError) as error:
+                    raise PublicationUncertain(path, "Existing authorization could not be read: " + str(error)) from error
             else:
                 result["at"] = datetime.now(timezone.utc).isoformat()
+            def check_deadline():
+                if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                    raise PublicationDeadlineExpired("Autonomous deadline expired before failed-check authorization publication")
+            intent_path = operations / ("failed-check-authorization-" + hashlib.sha256(str(path).encode()).hexdigest() + "-intent.json")
+            workflow.guard_path(intent_path, value)
+            intended = {"schema_version": 1, "contract_sha256": workflow.guarded_sha(contract, value),
+                        "authorization_path": str(path), "attribution_sha256": attribution_sha}
             try:
-                journal.publish(path, result, policy_contract=str(contract))
-            except FileExistsError:
-                workflow.require(workflow.guarded_load(path, value) == result, "Failed-check authorization changed")
-            digest = workflow.guarded_sha(path, value)
-            verify_historical(contract, repo, path, digest, attribution=attribution)
+                if workflow.guarded_exists(intent_path, value):
+                    workflow.require(workflow.guarded_load(intent_path, value) == intended,
+                                     "Failed-check authorization intent changed")
+                    # The link may be visible even when the previous directory
+                    # sync failed. Confirm the intent before accepting the result.
+                    with journal.open_directory(intent_path.parent) as parent:
+                        os.fsync(parent)
+                    if not existing:
+                        raise PublicationUncertain(path, "Authorization intent exists but its publication is not confirmed")
+                elif not existing:
+                    journal.publish(intent_path, intended, policy_contract=str(contract), before_link=check_deadline)
+            except PublicationUncertain:
+                raise
+            except (ValueError, OSError, TypeError, KeyError) as error:
+                raise PublicationUncertain(path, "Authorization intent requires reconciliation: " + str(error)) from error
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                if existing:
+                    raise PublicationUncertain(path, "Existing authorization durability requires reconciliation after the deadline")
+                raise PublicationUncertain(path, "Authorization intent was recorded but the deadline expired before publication")
+            if existing:
+                try:
+                    workflow.require(workflow.guarded_load(path, value) == result, "Failed-check authorization changed")
+                    # A prior link may be visible even when its directory fsync
+                    # failed. Confirm durability before accepting the duplicate.
+                    with journal.open_directory(path.parent) as parent:
+                        os.fsync(parent)
+                except (ValueError, OSError, TypeError, KeyError) as error:
+                    raise PublicationUncertain(path, "Existing authorization could not be reconciled: " + str(error)) from error
+            else:
+                try:
+                    journal.publish(path, result, policy_contract=str(contract), before_link=check_deadline)
+                except PublicationDeadlineExpired as error:
+                    raise PublicationUncertain(path, "Authorization intent was recorded but publication missed the deadline") from error
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    raise PublicationUncertain(path, "Authorization publication outcome is uncertain: " + str(error)) from error
+            try:
+                digest = workflow.guarded_sha(path, value)
+                verify_historical(contract, repo, path, digest, attribution=attribution)
+            except (ValueError, OSError, TypeError, KeyError) as error:
+                raise PublicationUncertain(path, "Published authorization could not be verified: " + str(error)) from error
             return {"status": "authorized", "path": str(path), "sha256": digest, "record": result}

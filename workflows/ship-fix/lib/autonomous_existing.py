@@ -2,6 +2,7 @@
 
 import copy
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -127,7 +128,8 @@ def validate_existing(contract_path, raw, value, candidate, policies):
     with state.open_directory(contract_path.parent) as directory:
         fcntl.flock(directory, fcntl.LOCK_SH)
         try:
-            if json.loads(state.capture_bytes(contract_path)) != raw:
+            contract_bytes = state.capture_bytes(contract_path)
+            if json.loads(contract_bytes) != raw:
                 raise ValueError("Related contract changed during discovery")
             metadata_path = state.guard_excluded_paths(contract_path.parent / "run.json", policies, pinned=bool(policies))
             metadata = json.loads(state.capture_bytes(metadata_path))
@@ -163,7 +165,11 @@ def validate_existing(contract_path, raw, value, candidate, policies):
                     workflow.validate_history(str(contract_path), repo, inherited_policy=policies)
                 if marker is None and (not events or events[0][2].get("autonomy_scope_descriptor_path") != str(descriptors[repo][0])):
                     raise ValueError("Related run lacks a sealed comparable scope: " + str(contract_path))
+            contract_sha = hashlib.sha256(contract_bytes).hexdigest()
+            workflow.require(workflow.guarded_sha(contract_path, checked) == contract_sha,
+                             "Related contract changed during validation")
             return {"status": "existing-run", "contract_path": str(contract_path),
+                    "contract_sha256": contract_sha,
                     "reason": "Matching autonomous work already has a run; continue its existing history and budget"}
         finally:
             fcntl.flock(directory, fcntl.LOCK_UN)

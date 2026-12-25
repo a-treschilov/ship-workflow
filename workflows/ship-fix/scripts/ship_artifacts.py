@@ -16,6 +16,7 @@ import argparse
 import difflib
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -55,13 +56,40 @@ CAPSULE_FIELDS = capsule_rules.CAPSULE_FIELDS
 CAPSULE_LIMIT = capsule_rules.CAPSULE_LIMIT
 
 
+def load_task_input(path):
+    binding = state._helper_access_binding
+    if binding is None:
+        return state.load(path)
+    policies = state.contract_read_policy(binding["contract_path"])
+    guarded = state.guard_excluded_paths(Path(path).absolute(), policies, pinned=bool(policies))
+    if not policies:
+        guarded = guarded.resolve()
+    with state.capture_open(guarded) as handle:
+        value = json.load(handle)
+    require(isinstance(value, dict) and isinstance(value.get("contract"), str)
+            and Path(value["contract"]).absolute() == Path(binding["contract_path"]),
+            "Task contract differs from controller binding")
+    return value
+
+
 def task_file(path):
-    value = state.load(path)
+    value = load_task_input(path)
     require(isinstance(value, dict), "Task must be an object")
     for key in ("contract", "repo", "repo_path", "baseline_dir", "touched", "write_scope", "evidence_dir"):
         require(value.get(key), f"Task lacks {key}")
     require(Path(value["evidence_dir"]).is_absolute(), "evidence_dir must be absolute")
-    contract = state.load(value["contract"])
+    binding = state._helper_access_binding
+    if binding is None:
+        contract = state.load(value["contract"])
+    else:
+        policies = state.contract_read_policy(binding["contract_path"])
+        source = state.guard_excluded_paths(Path(binding["contract_path"]), policies, pinned=bool(policies))
+        if not policies:
+            source = source.resolve()
+        with state.capture_open(source) as handle:
+            content = handle.read()
+        require(hashlib.sha256(content).hexdigest() == binding["contract_sha256"], "Helper contract changed")
+        contract = workflow.with_read_policy(json.loads(content), policies)
     for field in ("baseline_dir", "touched", "evidence_dir"):
         value["_pinned_" + field] = workflow.guarded_resolve(Path(value[field]).absolute(), contract)
         workflow.require_writable_run(value["_pinned_" + field], value["contract"], contract)
@@ -825,9 +853,15 @@ def record(task, name, claims, environment, data_scope):
     request = evidence / "inputs" / f"{name}-record.json"
     state.write_once(pinned_evidence(task, request), body, pinned=True)
     target = evidence / "records" / f"{name}.json"
-    completed = subprocess.run([sys.executable, "-I", "-B", str(HELPER), "record-evidence",
-                                "--contract", task["contract"], "--repo", task["repo"],
-                                "--file", str(request), "--out", str(target)], capture_output=True, text=True)
+    argv = [sys.executable, "-I", "-B", str(HELPER), "record-evidence", "--contract", task["contract"],
+            "--repo", task["repo"], "--file", str(request), "--out", str(target)]
+    options = {}
+    binding = state.controller_binding.current()
+    if binding is not None:
+        require(binding["contract_sha256"] is not None, "Evidence helper needs a selected contract hash")
+        argv.append("--access-binding-stdin")
+        options["input"] = json.dumps(binding)
+    completed = subprocess.run(argv, capture_output=True, text=True, **options)
     require(completed.returncode == 0, "record-evidence refused: " + (completed.stdout + completed.stderr).strip())
     print(f"record {name}: {target}")
 
@@ -1396,6 +1430,7 @@ def init_task(args):
 def parser():
     main = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     main.add_argument("--task")
+    main.add_argument("--access-binding-stdin", action="store_true", help=argparse.SUPPRESS)
     commands = main.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("init-task")
     sub.add_argument("--contract", required=True)
@@ -1453,6 +1488,22 @@ def parser():
 
 def main(argv):
     args = parser().parse_args(argv)
+    if args.access_binding_stdin:
+        raw_binding = sys.stdin.read(1048577)
+        require(len(raw_binding) <= 1048576, "Helper access binding is too large")
+        state.configure_helper_binding(json.loads(raw_binding))
+        workflow.configure_helper_binding(state._helper_access_binding)
+        if args.command == "init-task":
+            require(Path(args.contract).absolute() == Path(state._helper_access_binding["contract_path"]),
+                    "Helper access binding names a different contract")
+        with state.controller_binding.scope(state._helper_access_binding["contract_path"],
+                                            state._helper_access_binding["inherited_policy"],
+                                            state._helper_access_binding["contract_sha256"]):
+            return main_dispatch(args)
+    return main_dispatch(args)
+
+
+def main_dispatch(args):
     if args.command == "init-task":
         policies = state.contract_read_policy(args.contract)
         source = state.guard_excluded_paths(Path(args.contract).absolute(), policies, pinned=bool(policies))
@@ -1473,7 +1524,7 @@ def main(argv):
         return
     require(args.task, "--task is required for this command")
     if args.command in {"record", "matrix", "applied", "capsule"}:
-        task = state.load(args.task)
+        task = load_task_input(args.task)
         workflow.mark_work_started(task["contract"], task["repo"])
     task = task_file(args.task)
     if args.command in {"begin-edit", "adopt-edit", "scope-check"}:

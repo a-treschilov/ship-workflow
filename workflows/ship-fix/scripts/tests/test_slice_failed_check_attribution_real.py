@@ -1,8 +1,10 @@
 """Bind independent whole-repository check attribution to real accepted slices."""
 
 import importlib.util
+import hashlib
 import json
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
@@ -38,6 +40,16 @@ schedule = load("autonomous_schedule")
 
 
 class SliceFailedAttributionTests(AutonomousSliceImplementationTests):
+    def test_authorization_run_lock_respects_original_deadline(self):
+        self.prepare_run()
+        deadline = datetime.now(timezone.utc) + timedelta(milliseconds=150)
+        def acquire():
+            with authorization.run_lock(self.contract, "api", deadline, workflow=workflow):
+                self.fail("Authorization acquired an already held run lock")
+        with workflow.prepare_run_artifact(self.contract, "api"), ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaisesRegex(TimeoutError, "deadline expired"):
+                pool.submit(acquire).result(timeout=5)
+
     def test_author_check_binds_real_guardian_until_process_group_exit(self):
         args, _ = self.prepare_run()
         script = self.executable.read_text().replace(
@@ -166,6 +178,58 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             proof.verify(self.contract, "api", result["attribution_path"], result["attribution_sha256"],
                          attribution=attribution, inherited_policy=inherited)
         self.assertFalse(opened, "Excluded attribution helper was opened")
+        value = workflow.contract(self.contract)
+        ordinary_load = schedule.load
+        def load_attribution(name):
+            return attribution if name == "slice_failed_check_attribution" else ordinary_load(name)
+        original_publish = attribution.journal.publish
+        def fail_before_authorization_link(path, *args, **kwargs):
+            if Path(path).parent.name == "failed-check-authorizations":
+                raise ValueError("contract guard failed before authorization link")
+            return original_publish(path, *args, **kwargs)
+        with patch.object(schedule, "load", side_effect=load_attribution), \
+             patch.object(attribution.review, "ensure_models"), \
+             patch.object(attribution.journal, "publish", side_effect=fail_before_authorization_link):
+            interrupted = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable),
+                                         datetime.now(timezone.utc) + timedelta(seconds=90))
+        self.assertEqual("uncertain", interrupted["status"], interrupted)
+        intent = self.run / "operations" / ("failed-check-authorization-" + hashlib.sha256(
+            interrupted["authorization_path"].encode()).hexdigest() + "-intent.json")
+        self.assertTrue(intent.exists())
+        self.assertFalse(Path(interrupted["authorization_path"]).exists())
+        with patch.object(schedule, "load", side_effect=load_attribution), \
+             patch.object(attribution.review, "ensure_models"):
+            still_uncertain = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable),
+                                             datetime.now(timezone.utc) + timedelta(seconds=90))
+        self.assertEqual("uncertain", still_uncertain["status"], still_uncertain)
+        self.assertFalse(Path(interrupted["authorization_path"]).exists())
+        intent.unlink()  # Reset this isolated fixture for the post-link failure case below.
+        def publish_then_fail(path, *args, **kwargs):
+            if Path(path).parent.name == "failed-check-authorizations":
+                original_fsync = os.fsync
+                def fail_after_link(fd):
+                    if (stat.S_ISDIR(os.fstat(fd).st_mode)
+                            and os.path.samestat(os.fstat(fd), os.stat(Path(path).parent))):
+                        raise OSError("publication response lost")
+                    return original_fsync(fd)
+                with patch.object(os, "fsync", side_effect=fail_after_link):
+                    return original_publish(path, *args, **kwargs)
+            return original_publish(path, *args, **kwargs)
+        with patch.object(schedule, "load", side_effect=load_attribution), \
+             patch.object(attribution.review, "ensure_models"), \
+             patch.object(attribution.journal, "publish", side_effect=publish_then_fail):
+            uncertain = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable),
+                                       datetime.now(timezone.utc) + timedelta(seconds=90))
+        self.assertEqual("uncertain", uncertain["status"], uncertain)
+        self.assertTrue(uncertain["reconciliation_required"])
+        self.assertTrue(Path(uncertain["authorization_path"]).exists())
+        with patch.object(schedule, "load", side_effect=load_attribution), \
+             patch.object(attribution.review, "ensure_models"):
+            first_scheduled = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable),
+                                             datetime.now(timezone.utc) + timedelta(seconds=90))
+        self.assertEqual("blocked", first_scheduled["status"], first_scheduled)
+        self.assertIn("authorization_path", first_scheduled)
+        self.assertEqual(uncertain["authorization_path"], first_scheduled["authorization_path"])
         def publish_authorization():
             return authorization.publish(self.project, self.contract, "api", result["attribution_path"],
                                          result["attribution_sha256"], attribution=attribution)
@@ -175,6 +239,45 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertEqual(first, second)
         granted = first
         self.assertEqual("authorized", granted["status"])
+        self.assertEqual(granted["path"], first_scheduled["authorization_path"])
+        original_fsync = os.fsync
+        def fail_intent_directory_sync(fd):
+            if (stat.S_ISDIR(os.fstat(fd).st_mode)
+                    and os.path.samestat(os.fstat(fd), os.stat(self.run / "operations"))):
+                raise OSError("intent durability unknown")
+            return original_fsync(fd)
+        with patch.object(authorization.os, "fsync", side_effect=fail_intent_directory_sync):
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "intent durability unknown"):
+                publish_authorization()
+        self.assertEqual(granted, publish_authorization())
+        original_load = attribution.workflow.guarded_load
+        def fail_existing_read(path, value):
+            if str(path) == granted["path"]:
+                raise OSError("authorization read unavailable")
+            return original_load(path, value)
+        with patch.object(attribution.workflow, "guarded_load", side_effect=fail_existing_read):
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "read unavailable"):
+                publish_authorization()
+        authorization_path = Path(granted["path"])
+        saved_authorization = authorization_path.read_bytes()
+        authorization_path.unlink()
+        authorization_path.symlink_to(self.run / "run.json")
+        try:
+            with self.assertRaises(authorization.PublicationUncertain):
+                publish_authorization()
+        finally:
+            authorization_path.unlink()
+            authorization_path.write_bytes(saved_authorization)
+        original_fsync = os.fsync
+        def fail_directory_sync(fd):
+            if (stat.S_ISDIR(os.fstat(fd).st_mode)
+                    and os.path.samestat(os.fstat(fd), os.stat(Path(granted["path"]).parent))):
+                raise OSError("directory durability unknown")
+            return original_fsync(fd)
+        with patch.object(authorization.os, "fsync", side_effect=fail_directory_sync):
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "durability unknown"):
+                publish_authorization()
+        self.assertEqual(granted, publish_authorization())
         self.assertEqual({"a": ["a.txt"]}, granted["record"]["write_scopes"])
         self.assertEqual(["a", "b"], granted["record"]["execution_order"])
         self.assertEqual("author-a", granted["record"]["starting_slices"]["a"]["author_agent_id"])
@@ -202,6 +305,8 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertEqual("blocked", scheduled["status"], scheduled)
         self.assertIn("descendants", scheduled["reason"])
         self.assertEqual(result["attribution_path"], scheduled["attribution_path"])
+        self.assertEqual(granted["path"], scheduled["authorization_path"])
+        self.assertEqual(granted["sha256"], scheduled["authorization_sha256"])
         self.assertEqual("slice-check-attribution", scheduled["stage"])
         self.assertEqual(result, self.run_attribution("gates"))
         direct_records = [(path, json.loads(path.read_text())) for path in (self.run / "operations").glob("direct-check-*-start.json")]
@@ -478,6 +583,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([SliceFailedAttributionTests("test_independent_gate_attribution_binds_failure_and_original_writer"),
+    return unittest.TestSuite([SliceFailedAttributionTests("test_authorization_run_lock_respects_original_deadline"),
+                               SliceFailedAttributionTests("test_independent_gate_attribution_binds_failure_and_original_writer"),
                                SliceFailedAttributionTests("test_independent_pre_review_attribution_binds_failure_and_original_writer"),
                                SliceFailedAttributionTests("test_author_check_binds_real_guardian_until_process_group_exit")])
