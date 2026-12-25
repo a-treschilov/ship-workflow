@@ -278,8 +278,11 @@ def reserve(project, contract_path, repo, attribution_path, attribution_sha, *, 
             budget["cumulative_used_attempts"] += 1
             budget["remaining_attempts"] = max(0, budget["limit"] - budget["cumulative_used_attempts"])
             proof = workflow.guarded_load(auth["attribution_path"], value)
+            boundary, intent = load("slice_failed_check_authorization").publication_paths(
+                contract.parent / "operations", Path(authorized["path"]))
             seals = workflow.extend_seals(value, previous, [str(previous_path), authorized["path"],
-                                          auth["attribution_path"], *proof["artifact_hashes"], *settled], None)
+                                          str(boundary), str(intent), auth["attribution_path"],
+                                          *proof["artifact_hashes"], *settled], None)
             event = {**previous, "sequence": len(events) + 1, "at": datetime.now(timezone.utc).isoformat(),
                      "gate_fix_count": count, "gate_fix_budget": budget, "slice_failed_check_reservation": reference,
                      "slice_failed_check_settlement_paths": settled,

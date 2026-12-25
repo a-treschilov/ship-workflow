@@ -3016,7 +3016,8 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         effective_policy = read_policy(lineage.value)
         require(not effective_policy, "Failed-check authorization cannot yet audit inherited read exclusions")
         guard_path(Path(__file__).resolve().parent.parent / "lib" / "slice_failed_check_authorization.py", lineage.value)
-        auth = _load_internal("slice_failed_check_authorization").verify_historical(
+        authorizer = _load_internal("slice_failed_check_authorization")
+        auth = authorizer.verify_historical(
             contract_seal[0], lineage.repo, reference["path"], reference["sha256"],
             inherited_policy=effective_policy)
         previous_path = events[index - 1][1]
@@ -3035,6 +3036,13 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
                 and seals.get(auth["attribution_path"]) == auth["attribution_sha256"]
                 and all(seals.get(name) == digest for name, digest in proof["artifact_hashes"].items()),
                 "Failed-check reservation does not seal its evidence")
+        if auth.get("kind") == "autonomous-slice-failed-check-v2":
+            boundary, intent = authorizer.publication_paths(Path(contract_seal[0]).parent / "operations", reference["path"])
+            guard_path(boundary, lineage.value)
+            guard_path(intent, lineage.value)
+            require(seals.get(str(boundary)) == guarded_sha(boundary, lineage.value)
+                    and seals.get(str(intent)) == guarded_sha(intent, lineage.value),
+                    "Failed-check reservation does not seal publication evidence")
         require(timestamp(previous["at"]) <= timestamp(auth["at"]) <= timestamp(event["at"]),
                 "Failed-check reservation predates its authorization")
         for slice_id, original in auth["starting_slices"].items():

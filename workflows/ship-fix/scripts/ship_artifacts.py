@@ -158,7 +158,7 @@ def integration_context(task, contract, *, started):
             and workflow.guarded_sha(authorization_path, contract) == authorization_sha,
             "Integration task authorization changed")
     authority = workflow.guarded_load(authorization_path, contract)
-    if isinstance(authority, dict) and authority.get("kind") == "autonomous-slice-failed-check-v1":
+    if isinstance(authority, dict) and authority.get("kind") in {"autonomous-slice-failed-check-v1", "autonomous-slice-failed-check-v2"}:
         require(task.get("slice_failed_check") is True and not task.get("repo_refresh_phase_id")
                 and not task.get("slice_plan_gap"), "Invalid slice failed-check task")
         require(not started, "Failed-check author execution is not yet supported")
@@ -1407,7 +1407,7 @@ def init_task(args):
         require(isinstance(checkpoint, dict) and isinstance(checkpoint.get("authorization_path"), str),
                 "Invalid integration task checkpoint")
         authorization = workflow.guarded_load(checkpoint["authorization_path"], contract)
-        if isinstance(authorization, dict) and authorization.get("kind") == "autonomous-slice-failed-check-v1":
+        if isinstance(authorization, dict) and authorization.get("kind") in {"autonomous-slice-failed-check-v1", "autonomous-slice-failed-check-v2"}:
             require(not args.findings and not args.integration_followup and not args.integration_final_refresh,
                     "Slice failed-check task cannot use review findings")
             scopes = authorization.get("write_scopes")

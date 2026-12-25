@@ -588,6 +588,13 @@ that does not honor the cooperative locks can still replace an artifact after an
 an uncertain publication, clear the supervisor's reconciliation requirement or authorize a worker. There is no
 CLI for it; do not connect it to resume until a replacement-excluding boundary and an auditable reconciliation
 record have been implemented and tested.
+The experimental publisher likewise depends on cooperative locks. Rechecking and syncing the named intent and
+authorization reduces observable races but does not prevent a non-cooperating process from replacing either file
+after the final check. It also cannot distinguish a first publication from loss of both publication artifacts
+without an independent durable marker. Do not treat its result as authority for writer dispatch until both gaps
+are closed and tested. A separate write-once publication boundary detects loss of the intent and authorization
+while that boundary survives; it is in the same run storage and does not prove that all three records could not be
+removed or lost together.
 That preliminary read must bind the exact validated contract bytes to every later contract hash and retain the
 identity of the run directory throughout validation. Reopening the contract for its hash can bind a different
 snapshot, and resolving a parent symlink only once does not prevent subsequent reads from entering another run.

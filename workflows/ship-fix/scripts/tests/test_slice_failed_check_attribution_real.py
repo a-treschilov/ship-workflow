@@ -12,6 +12,7 @@ import subprocess
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import ModuleType
 from unittest.mock import patch
 
 from test_autonomous_slice_implementation import (AutonomousSliceImplementationTests, auto, slice_accept,
@@ -23,6 +24,16 @@ def load(name):
                                                   Path(__file__).resolve().parents[2] / "lib" / (name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def load_v1_fixture(name, current_module, fixture="failed_check_v1"):
+    source = Path(__file__).parent / "fixtures" / fixture / (name + ".py")
+    module = ModuleType("ship_test_historical_failed_check_" + name)
+    # Historical code resolves its normal collaborators from the current lib;
+    # the fixture itself is the unchanged original publisher or reservation.
+    module.__file__ = current_module.__file__
+    exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
     return module
 
 
@@ -129,6 +140,74 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             time.sleep(.05)
         return result
 
+    def historical_authorization_and_reservation(self, fixture, *, binding):
+        if binding:
+            original_save = self.save
+            def save_bound_contract(name, value):
+                if name == "contract.json" and isinstance(value, dict) and isinstance(value.get("autonomy"), dict):
+                    value["autonomy"]["failed_check_intent_binding"] = True
+                return original_save(name, value)
+            with patch.object(self, "save", side_effect=save_bound_contract):
+                reviewer = self.prepare_integrated()
+        else:
+            reviewer = self.prepare_integrated()
+        self.assertEqual("pre-review-passed", self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")["status"])
+        body = json.loads(Path(self.repo_review(1)).read_text())
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        self.executable.write_text(reviewer)
+        self.assertEqual("reviewed", self.run_step(review, (self.project, self.contract, "api", "codex", str(self.executable)))["status"])
+        self.assertEqual("failed", self.run_step(gates, (self.project, self.contract, "api"))["phase_status"])
+        self.install_attributor("gate.tests")
+        observed = self.run_attribution("gates")
+        self.assertEqual("attributed", observed["status"], observed)
+        contract = Path(self.contract)
+        value = attribution.workflow.contract(str(contract))
+        self.assertEqual(binding, value["autonomy"].get("failed_check_intent_binding") is True)
+        legacy_authorizer = load_v1_fixture("authorization", authorization, fixture)
+        legacy_reservation = load_v1_fixture("reservation", reservation, fixture)
+        published = legacy_authorizer.publish(self.project, contract, "api", observed["attribution_path"],
+                                               observed["attribution_sha256"], attribution=attribution)
+        legacy, path, legacy_sha = published["record"], Path(published["path"]), published["sha256"]
+        events = workflow.history(self.run / "api")
+        previous_path, previous = events[-1][1:]
+        prior_bytes = previous_path.read_bytes()
+        original_load = legacy_reservation.load
+        def historical_load(name):
+            return legacy_authorizer if name == "slice_failed_check_authorization" else original_load(name)
+        # This constructs an isolated historical fixture; production still
+        # refuses to reserve without independently verified containment.
+        with patch.object(legacy_reservation, "load", side_effect=historical_load), \
+             patch.object(legacy_reservation, "require_descendant_containment"):
+            reserved = legacy_reservation.reserve(self.project, contract, "api", observed["attribution_path"],
+                                                   observed["attribution_sha256"], attribution=attribution)
+        state_path = Path(reserved["state_path"])
+        self.assertIn("slice_failed_check_settlement_paths", json.loads(state_path.read_text()))
+        state_sha = workflow.sha(state_path)
+        verified = reservation.verify_historical(contract, "api", state_path, state_sha, attribution=attribution)
+        self.assertEqual(legacy, verified["authorization"])
+        self.assertEqual(prior_bytes, previous_path.read_bytes())
+        self.assertEqual(legacy_sha, workflow.sha(path))
+        self.assertEqual(state_sha, workflow.sha(state_path))
+        if binding:
+            _, intent_path = authorization.publication_paths(contract.parent / "operations", path)
+            original_intent = intent_path.read_bytes()
+            try:
+                changed_intent = json.loads(original_intent)
+                changed_intent["authorization_sha256"] = "0" * 64
+                intent_path.write_text(json.dumps(changed_intent))
+                with self.assertRaisesRegex(ValueError, "conflicts with a versioned intent"):
+                    reservation.verify_historical(contract, "api", state_path, state_sha, attribution=attribution)
+            finally:
+                intent_path.write_bytes(original_intent)
+        with self.assertRaisesRegex(ValueError, "cannot authorize a new writer"):
+            checkpoint.publish(contract, "api", "a", attribution=attribution)
+
+    def test_historical_v1_authorization_and_reservation_remain_auditable(self):
+        self.historical_authorization_and_reservation("failed_check_v1", binding=False)
+
+    def test_historical_v1_authorization_with_exact_intent_remains_auditable(self):
+        self.historical_authorization_and_reservation("failed_check_b6a", binding=True)
+
     def test_independent_gate_attribution_binds_failure_and_original_writer(self):
         reviewer = self.prepare_integrated()
         self.assertEqual("pre-review-passed", self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")["status"])
@@ -203,7 +282,9 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                                              datetime.now(timezone.utc) + timedelta(seconds=90))
         self.assertEqual("uncertain", still_uncertain["status"], still_uncertain)
         self.assertFalse(Path(interrupted["authorization_path"]).exists())
+        boundary, _ = authorization.publication_paths(self.run / "operations", Path(interrupted["authorization_path"]))
         intent.unlink()  # Reset this isolated fixture for the post-link failure case below.
+        boundary.unlink()
         def publish_then_fail(path, *args, **kwargs):
             if Path(path).parent.name == "failed-check-authorizations":
                 original_fsync = os.fsync
@@ -250,6 +331,8 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             intent.write_text(json.dumps(legacy_intent))
             with self.assertRaisesRegex(authorization.PublicationUncertain, "version provenance"):
                 publish_authorization()
+            with self.assertRaisesRegex(ValueError, "exact-payload intent"):
+                authorization.verify_historical(self.contract, "api", granted["path"], granted["sha256"], attribution=attribution)
             intent.write_text(json.dumps({**bound_intent, "authorization_sha256": "0" * 64}))
             with self.assertRaises(authorization.PublicationUncertain):
                 publish_authorization()
@@ -271,6 +354,19 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         finally:
             if intent_backup.exists():
                 os.replace(intent_backup, intent)
+        published_backup = published_path.with_name("test-authorization-backup")
+        try:
+            os.replace(intent, intent_backup)
+            os.replace(published_path, published_backup)
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "intent is missing"):
+                publish_authorization()
+            self.assertFalse(intent.exists())
+            self.assertFalse(published_path.exists())
+        finally:
+            if intent_backup.exists():
+                os.replace(intent_backup, intent)
+            if published_backup.exists():
+                os.replace(published_backup, published_path)
         original_verify = authorization.verify_historical
         def replace_intent_during_final_validation(*args, **kwargs):
             os.replace(intent, intent_backup)
@@ -371,6 +467,8 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         with patch.object(authorization.os, "fsync", side_effect=fail_file_sync):
             with self.assertRaisesRegex(authorization.PublicationUncertain, "file durability unknown"):
                 inspect_authorization()
+            with self.assertRaisesRegex(authorization.PublicationUncertain, "file durability unknown"):
+                publish_authorization()
         authorization_path = Path(granted["path"])
         backup = authorization_path.with_name("test-authorization-backup")
         def replace_after_directory_sync(fd):
@@ -576,6 +674,42 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertEqual(granted["record"], pending["authorization"])
         self.assertEqual(pending, reservation.verify_historical(self.contract, "api", pending["path"],
                                                                 pending["sha256"], attribution=attribution))
+        # Reconstruct a pre-boundary authorization and its already sealed
+        # reservation in this isolated fixture. Historical audit must retain
+        # its original contract and must not require newly introduced files.
+        saved_authorization = published_path.read_bytes()
+        saved_reservation = Path(first["state_path"]).read_bytes()
+        legacy_authorization = {**granted["record"], "kind": "autonomous-slice-failed-check-v1"}
+        legacy_boundary = boundary.with_name("test-legacy-boundary-backup")
+        legacy_intent_path = intent.with_name("test-legacy-intent-backup")
+        try:
+            published_path.write_text(json.dumps(legacy_authorization, sort_keys=True) + "\n")
+            legacy_sha = workflow.sha(published_path)
+            legacy_event = dict(state)
+            legacy_event["slice_failed_check_reservation"] = {"path": str(published_path), "sha256": legacy_sha}
+            legacy_seals = dict(state["artifact_hashes"])
+            legacy_seals[str(published_path)] = legacy_sha
+            legacy_seals.pop(str(boundary), None)
+            legacy_seals.pop(str(intent), None)
+            legacy_event["artifact_hashes"] = legacy_seals
+            Path(first["state_path"]).write_text(json.dumps(legacy_event, sort_keys=True) + "\n")
+            with self.assertRaisesRegex(ValueError, "conflicts with a publication boundary"):
+                workflow.validate_history(self.contract, "api")
+            os.replace(boundary, legacy_boundary)
+            os.replace(intent, legacy_intent_path)
+            self.assertEqual(1, workflow.validate_history(self.contract, "api")["gate_fix_budget"]["current_used_attempts"])
+            historic = reservation.verify_historical(self.contract, "api", first["state_path"],
+                                                      workflow.sha(first["state_path"]), attribution=attribution)
+            self.assertEqual(legacy_authorization, historic["authorization"])
+            with self.assertRaisesRegex(ValueError, "cannot authorize a new writer"):
+                checkpoint.publish(self.contract, "api", "a", attribution=attribution)
+        finally:
+            published_path.write_bytes(saved_authorization)
+            Path(first["state_path"]).write_bytes(saved_reservation)
+            if legacy_boundary.exists():
+                os.replace(legacy_boundary, boundary)
+            if legacy_intent_path.exists():
+                os.replace(legacy_intent_path, intent)
         prepared = checkpoint.publish(self.contract, "api", "a", attribution=attribution)
         self.assertEqual("repair", prepared["record"]["mode"])
         self.assertEqual("author-a", prepared["record"]["author_agent_id"])
@@ -763,6 +897,8 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite([SliceFailedAttributionTests("test_authorization_run_lock_respects_original_deadline"),
+                               SliceFailedAttributionTests("test_historical_v1_authorization_and_reservation_remain_auditable"),
+                               SliceFailedAttributionTests("test_historical_v1_authorization_with_exact_intent_remains_auditable"),
                                SliceFailedAttributionTests("test_independent_gate_attribution_binds_failure_and_original_writer"),
                                SliceFailedAttributionTests("test_independent_pre_review_attribution_binds_failure_and_original_writer"),
                                SliceFailedAttributionTests("test_author_check_binds_real_guardian_until_process_group_exit")])

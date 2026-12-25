@@ -57,7 +57,7 @@ def contract_digest(contract, value, *, workflow):
     return actual
 
 
-def derive(contract, value, repo, path, digest, record, *, workflow):
+def derive(contract, value, repo, path, digest, record, *, workflow, kind="autonomous-slice-failed-check-v2"):
     policy = value.get("autonomy")
     workflow.require(isinstance(policy, dict) and policy.get("approved_by") == "user"
                      and isinstance(policy.get("user_authorization"), str) and policy["user_authorization"].strip(),
@@ -87,7 +87,7 @@ def derive(contract, value, repo, path, digest, record, *, workflow):
     starting = {identifier: {"state_path": ref["path"], "state_sha256": ref["sha256"],
                               "author_agent_id": ref["author_agent_id"]}
                 for identifier, ref in record["slice_states"].items()}
-    return {"schema_version": workflow.VERSION, "kind": "autonomous-slice-failed-check-v1",
+    return {"schema_version": workflow.VERSION, "kind": kind,
             "run_id": value["run_id"], "repo": repo, "contract_path": str(contract),
             "contract_sha256": contract_digest(contract, value, workflow=workflow), "stage": record["stage"],
             "failed_phase": record["failed_phase"], "attribution_path": str(path), "attribution_sha256": digest,
@@ -105,6 +105,16 @@ def intent_records(contract_sha, path, attribution_sha, authorization_sha):
               "authorization_path": str(path), "attribution_sha256": attribution_sha}
     bound = {**legacy, "schema_version": 2, "authorization_sha256": authorization_sha}
     return legacy, bound
+
+
+def publication_paths(operations, path):
+    stem = "failed-check-authorization-" + hashlib.sha256(str(path).encode()).hexdigest()
+    return operations / (stem + "-boundary.json"), operations / (stem + "-intent.json")
+
+
+def publication_boundary(contract_sha, path, attribution_sha, state_sha):
+    return {"schema_version": 1, "contract_sha256": contract_sha, "authorization_path": str(path),
+            "attribution_sha256": attribution_sha, "state_sha256": state_sha}
 
 
 def verify_historical(contract_path, repo, path, expected_sha, *, attribution=None, inherited_policy=()):
@@ -126,11 +136,38 @@ def verify_historical(contract_path, repo, path, expected_sha, *, attribution=No
     directory = workflow.guarded_resolve(contract.parent.absolute(), value) / repo / "failed-check-authorizations"
     workflow.require(path == directory / (record["state_sha256"] + "-" + saved["attribution_sha256"] + ".json"),
                      "Invalid failed-check authorization location")
-    expected = derive(contract, value, repo, saved["attribution_path"], saved["attribution_sha256"], record, workflow=workflow)
+    kind = saved.get("kind")
+    workflow.require(kind in {"autonomous-slice-failed-check-v1", "autonomous-slice-failed-check-v2"},
+                     "Failed-check authorization version differs from its contract")
+    expected = derive(contract, value, repo, saved["attribution_path"], saved["attribution_sha256"], record,
+                      workflow=workflow, kind=kind)
     expected["at"] = saved.get("at")
     previous = workflow.guarded_load(record["state_path"], value)
     workflow.require(saved == expected and workflow.timestamp(previous["at"]) <= workflow.timestamp(saved["at"])
                      <= datetime.now(timezone.utc), "Failed-check authorization differs")
+    operations = workflow.guarded_resolve(contract.parent.absolute(), value) / "operations"
+    boundary, intent = publication_paths(operations, path)
+    workflow.guard_path(boundary, value)
+    workflow.guard_path(intent, value)
+    legacy_intent, required_intent = intent_records(saved["contract_sha256"], path, saved["attribution_sha256"], expected_sha)
+    if kind == "autonomous-slice-failed-check-v1":
+        workflow.require(not workflow.guarded_exists(boundary, value),
+                         "Legacy authorization conflicts with a publication boundary")
+        binding_required = value.get("autonomy", {}).get("failed_check_intent_binding") is True
+        if workflow.guarded_exists(intent, value):
+            allowed = (required_intent,) if binding_required else (legacy_intent, required_intent)
+            workflow.require(workflow.guarded_load(intent, value) in allowed,
+                             "Legacy authorization conflicts with a versioned intent")
+        else:
+            workflow.require(not binding_required, "Legacy authorization lacks its required exact-payload intent")
+    else:
+        expected_boundary = publication_boundary(saved["contract_sha256"], path, saved["attribution_sha256"],
+                                                 saved["previous_state_sha256"])
+        workflow.require(workflow.guarded_exists(boundary, value)
+                         and workflow.guarded_load(boundary, value) == expected_boundary,
+                         "Failed-check authorization lacks its publication boundary")
+        workflow.require(workflow.guarded_exists(intent, value) and workflow.guarded_load(intent, value) == required_intent,
+                         "Failed-check authorization lacks its exact-payload intent")
     return saved
 
 
@@ -184,7 +221,7 @@ def inspect_existing(contract_path, repo, path, attribution_path, attribution_sh
                                      and record["attribution_sha256"] == attribution_sha,
                                      "Authorization does not bind the recorded attribution")
                     operations = workflow.guarded_resolve(contract.parent.absolute(), value) / "operations"
-                    intent = operations / ("failed-check-authorization-" + hashlib.sha256(str(path).encode()).hexdigest() + "-intent.json")
+                    _, intent = publication_paths(operations, path)
                     workflow.guard_path(intent, value)
                     intent_reference = None
                     workflow.require(workflow.guarded_exists(intent, value), "Authorization intent is missing")
@@ -338,14 +375,28 @@ def _publish(project, contract, repo, attribution_path, attribution_sha, *, attr
             def check_deadline():
                 if deadline is not None and datetime.now(timezone.utc) >= deadline:
                     raise PublicationDeadlineExpired("Autonomous deadline expired before failed-check authorization publication")
-            intent_path = operations / ("failed-check-authorization-" + hashlib.sha256(str(path).encode()).hexdigest() + "-intent.json")
+            boundary_path, intent_path = publication_paths(operations, path)
+            workflow.guard_path(boundary_path, value)
             workflow.guard_path(intent_path, value)
             payload = (json.dumps(result, sort_keys=True, ensure_ascii=True) + "\n").encode()
-            legacy, intended = intent_records(contract_digest(contract, value, workflow=workflow), path, attribution_sha,
+            selected_sha = contract_digest(contract, value, workflow=workflow)
+            legacy, intended = intent_records(selected_sha, path, attribution_sha,
                                                hashlib.sha256(payload).hexdigest())
+            boundary = publication_boundary(selected_sha, path, attribution_sha, record["state_sha256"])
             require_payload_hash = False
             try:
-                if workflow.guarded_exists(intent_path, value):
+                boundary_exists = workflow.guarded_exists(boundary_path, value)
+                intent_exists = workflow.guarded_exists(intent_path, value)
+                if boundary_exists:
+                    workflow.require(workflow.guarded_load(boundary_path, value) == boundary,
+                                     "Authorization publication boundary changed")
+                    if not intent_exists:
+                        raise PublicationUncertain(path, "Authorization publication boundary exists but its intent is missing")
+                elif existing or intent_exists:
+                    raise PublicationUncertain(path, "Authorization publication boundary is missing")
+                else:
+                    journal.publish(boundary_path, boundary, policy_contract=str(contract), before_link=check_deadline)
+                if intent_exists:
                     saved_intent = workflow.guarded_load(intent_path, value)
                     if not existing:
                         raise PublicationUncertain(path, "Authorization intent exists but its publication is not confirmed")
@@ -375,6 +426,15 @@ def _publish(project, contract, repo, attribution_path, attribution_sha, *, attr
                                  "Authorization intent changed before publication")
                 os.fsync(intent_file.fileno())
                 os.fsync(intent_dir)
+                boundary_file = stack.enter_context(journal.open_at(intent_dir, boundary_path.name))
+                boundary_info = os.fstat(boundary_file.fileno())
+                boundary_bytes = boundary_file.read()
+                boundary_sha = hashlib.sha256(boundary_bytes).hexdigest()
+                workflow.require(json.loads(boundary_bytes) == boundary
+                                 and workflow.guarded_sha(boundary_path, value) == boundary_sha,
+                                 "Authorization publication boundary changed")
+                os.fsync(boundary_file.fileno())
+                os.fsync(intent_dir)
             except PublicationUncertain:
                 raise
             except (ValueError, OSError, TypeError, KeyError) as error:
@@ -400,16 +460,34 @@ def _publish(project, contract, repo, attribution_path, attribution_sha, *, attr
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     raise PublicationUncertain(path, "Authorization publication outcome is uncertain: " + str(error)) from error
             try:
+                auth_dir = stack.enter_context(journal.open_directory(path.parent))
+                auth_file = stack.enter_context(journal.open_at(auth_dir, path.name))
+                auth_info = os.fstat(auth_file.fileno())
+                auth_bytes = auth_file.read()
+                workflow.require(hashlib.sha256(auth_bytes).hexdigest() == intended["authorization_sha256"],
+                                 "Authorization bytes differ from the recorded intent")
+                os.fsync(auth_file.fileno())
+                os.fsync(auth_dir)
                 digest = workflow.guarded_sha(path, value)
                 workflow.require(not require_payload_hash or digest == intended["authorization_sha256"],
                                  "Authorization bytes differ from the recorded intent")
                 verify_historical(contract, repo, path, digest, attribution=attribution)
+                auth_file.seek(0)
+                workflow.require(os.path.samestat(auth_info, os.stat(path.name, dir_fd=auth_dir, follow_symlinks=False))
+                                 and hashlib.sha256(auth_file.read()).hexdigest() == digest,
+                                 "Authorization was replaced during publication")
                 intent_file.seek(0)
                 workflow.require(os.path.samestat(intent_info,
                                  os.stat(intent_path.name, dir_fd=intent_dir, follow_symlinks=False))
                                  and hashlib.sha256(intent_file.read()).hexdigest() == intent_sha
                                  and workflow.guarded_sha(intent_path, value) == intent_sha,
                                  "Authorization intent was replaced during publication")
+                boundary_file.seek(0)
+                workflow.require(os.path.samestat(boundary_info,
+                                 os.stat(boundary_path.name, dir_fd=intent_dir, follow_symlinks=False))
+                                 and hashlib.sha256(boundary_file.read()).hexdigest() == boundary_sha
+                                 and workflow.guarded_sha(boundary_path, value) == boundary_sha,
+                                 "Authorization publication boundary was replaced")
             except (ValueError, OSError, TypeError, KeyError) as error:
                 raise PublicationUncertain(path, "Published authorization could not be verified: " + str(error)) from error
             return {"status": "authorized", "path": str(path), "sha256": digest, "record": result}
