@@ -994,7 +994,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                     if path.is_file() and not path.name.endswith(".lock")}
         bootstrap_dir = Path(json.loads(started.stdout)["bootstrap_dir"])
         operations_before_stale_request = operation_evidence(run / "operations")
-        bootstrap_before_stale_request = operation_evidence(bootstrap_dir)
+        bootstrap_before_stale_request = operation_evidence(bootstrap_dir.parent)
         if getattr(self, "gate_dependency_recovery", False):
             gate_before_stale_request = gate_counter.read_bytes()
             probe_before_stale_request = recovery_counter.read_bytes()
@@ -1008,7 +1008,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             reason = json.loads(stale.stderr)["reason"].lower()
         self.assertTrue("input" in reason or (self.repo == self.project and "source states differ" in reason), reason)
         self.assertEqual(operations_before_stale_request, operation_evidence(run / "operations"))
-        self.assertEqual(bootstrap_before_stale_request, operation_evidence(bootstrap_dir))
+        self.assertEqual(bootstrap_before_stale_request, operation_evidence(bootstrap_dir.parent))
         if getattr(self, "gate_dependency_recovery", False):
             self.assertEqual(gate_before_stale_request, gate_counter.read_bytes())
             self.assertEqual(probe_before_stale_request, recovery_counter.read_bytes())
