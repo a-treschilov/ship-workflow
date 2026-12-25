@@ -7,6 +7,7 @@ until normal contract validation and independent acceptance.
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -206,11 +207,60 @@ def resume(supervisor, contract, *, expected_contract_sha256=None, inherited_pol
 def main(argv=None, *, prepared_callback=None):
     args = parser().parse_args(argv)
     if args.command == "auto-status":
-        result = bootstrap_module().status(Path.cwd().resolve(), args.bootstrap_dir,
-                                           json.loads(args.repositories), json.loads(args.read_policy))
+        repositories, read_policy = json.loads(args.repositories), json.loads(args.read_policy)
+        bootstrap = bootstrap_module()
+        result = bootstrap.status(Path.cwd().resolve(), args.bootstrap_dir, repositories, read_policy)
         supervisor = supervisor_module()
-        return supervisor.load("status_diagnosis").attach_budget(result, result.get("contract_path"), supervisor.workflow,
-                                                                  supervisor.journal, supervisor.runtime)
+        diagnosis = supervisor.load("status_diagnosis")
+        contract = result.get("contract_path")
+        if contract is None:
+            return diagnosis.attach_budget(result, None, supervisor.workflow, supervisor.journal, supervisor.runtime)
+        def unverified(error):
+            current = {**result, "status": result.get("status") if result.get("status") in {"running", "stopping"} else "uncertain",
+                       "reconciliation_required": True,
+                       "reason": "Controller diagnosis requires reconciliation: " + str(error)}
+            diagnosed = diagnosis.attach(current)
+            diagnosed["diagnosis"]["budget_error"] = current["reason"]
+            if diagnosed["diagnosis"]["next_action"] not in {"observe", "none"}:
+                diagnosed["diagnosis"]["next_action"] = "inspect-evidence"
+            return diagnosed
+        try:
+            if result.get("controller_observation_error"):
+                return unverified(result["controller_observation_error"])
+            selected = Path(contract)
+            if not selected.is_absolute() or ".." in selected.parts or selected.name != "contract.json":
+                raise ValueError("Invalid controller contract in bootstrap status")
+            expected_sha = result.get("controller_contract_sha256")
+            if (not isinstance(expected_sha, str) or len(expected_sha) != 64
+                    or any(char not in "0123456789abcdef" for char in expected_sha)):
+                raise ValueError("Controller observation has no bound contract hash")
+            policy_input = {"repo_paths": {item["id"]: item["path"] for item in repositories},
+                            "read_excludes": read_policy["read_excludes"]}
+            if read_policy["inherited_read_policy"] is not None:
+                policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
+            policies = bootstrap.state.read_policy_input(policy_input)
+            guarded = bootstrap.state.guard_excluded_paths(selected, policies, pinned=bool(policies))
+            if not policies:
+                guarded = guarded.resolve()
+            with bootstrap.state.capture_open(guarded) as handle:
+                selected_sha = hashlib.file_digest(handle, "sha256").hexdigest()
+            if selected_sha != expected_sha:
+                raise ValueError("Controller contract changed before diagnosis")
+            receipt = result.get("bootstrap_target_receipt")
+            if receipt is not None and (not isinstance(receipt, dict) or receipt.get("contract_sha256") != selected_sha):
+                raise ValueError("Bootstrap target contract changed before diagnosis")
+            with bootstrap.state.controller_binding.scope(selected, policies, selected_sha):
+                diagnosed = diagnosis.attach_budget(result, str(selected), supervisor.workflow, supervisor.journal,
+                                                     supervisor.runtime)
+                with bootstrap.state.capture_open(guarded) as handle:
+                    if hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha:
+                        raise ValueError("Controller contract changed during diagnosis")
+                if (result.get("status") == "completed" and
+                        (diagnosed["diagnosis"].get("budget_error") or diagnosed["diagnosis"].get("deadline_audit_error"))):
+                    raise ValueError("Completed controller diagnosis could not be verified")
+                return diagnosed
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return unverified(error)
     if args.command in {"proposal-context", "propose"}:
         module = context_module()
         context = module.build(Path.cwd().resolve(), args.workflow, args.request,

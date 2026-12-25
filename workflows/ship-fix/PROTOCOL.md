@@ -471,7 +471,11 @@ and next action. Missing data remains null or absent. A running controller's dia
 result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
 if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
 status fields remain available. An unavailable budget audit also requires evidence inspection before resuming;
-running operations still require observation and that error alone does not change a completed result's `none` action.
+running operations still require observation and that error alone does not change a completed `status` result's
+`none` action. For `auto-status`, controller observation and budget diagnosis must use the same selected contract
+bytes and the caller's inherited read policy, including for historical bootstrap responses without a receipt.
+If the binding changes or a completed result's budget or deadline audit fails, report it as uncertain and require
+evidence inspection; do not select a replacement contract for diagnosis after an observation error.
 An expired or invalid recorded deadline requires evidence inspection instead of starting, resuming or requesting a
 new recovery. A live or unconfirmed operation remains an observation, and a completed result remains complete.
 The diagnosis identifies a deadline recovered from the original scheduler binding or, before binding, the run

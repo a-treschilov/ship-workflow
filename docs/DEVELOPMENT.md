@@ -470,13 +470,16 @@ review and supported repair steps carry it into status without changing their re
 malformed and interrupted observations as well as real blocked reviewer and author operations when changing it.
 `status_diagnosis.py` projects the recorded status and counters for the CLI without modifying run state. If budget
 auditing fails it reports the error and requires evidence inspection, retaining observation for active operations;
-the budget error alone does not change a completed run's action. Guard recovery adapters against read exclusions
+the budget error alone does not change a completed `status` result's action. `auto-status` binds controller
+observation and budget diagnosis to the same selected contract bytes and inherited policy, including legacy
+responses; failed binding or a failed completed-result audit requires reconciliation instead of completion.
+Guard recovery adapters against read exclusions
 before importing them. Status must not suggest new work after an expired or invalid recorded deadline, even when
 an available recovery budget would otherwise suggest recovery. Active operations still require observation. The
-retired slice-author evidence test exercises the public `status` command against a persisted supervisor result;
-its wrapped-result assertion does not exercise public `auto-status`. Add an actual bootstrap-to-auto-status case
-for this diagnostic before treating both public paths as fully covered. The bootstrap can locate and revalidate a
-recorded controller using hash-verified output after a confirmed worker exit.
+retired slice-author evidence test exercises public `status` against a persisted supervisor result and public
+`auto-status` against a journaled bootstrap response. The bootstrap response is simulated in this test; the
+separate end-to-end bootstrap tests cover actual workers. The bootstrap can locate and revalidate a recorded
+controller using hash-verified output after a confirmed worker exit.
 New bootstrap requests declare target receipt protocol 1 in the bound configuration. The worker flushes a
 request- and contract-hash-bound receipt to captured stdout after preparation or adoption and before controller
 control. After confirmed exit the reader authenticates both captured streams and the original request, validates
@@ -532,6 +535,12 @@ merge the experimental implementation until the runner and its transitive depend
 verified bytes and replacement races are covered by tests. A missing historical worker binding also cannot by itself
 distinguish an old operation from a stripped new binding; such an operation remains blocked pending trustworthy
 provenance and reconciliation.
+The experimental `auto-status` binding still imports the bootstrap, supervisor and diagnosis modules and their
+dependencies before checking every module path against both inherited and contract-declared exclusions. An
+exclusion covering those files can therefore be violated, including on an observation error. Do not merge this
+experiment until all transitive imports are guarded before they occur and tests cover both policy sources and
+the failure path. Hash checks before and after diagnosis also do not exclude an uncooperative transient
+replacement; the stronger replacement-excluding boundary described below is still required.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,

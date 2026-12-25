@@ -16,6 +16,59 @@ from autonomous_schedule_fixtures import AutonomousScheduleFixture, bootstrap, s
 
 
 class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase):
+    def test_auto_status_never_rebinds_after_observation_or_diagnosis_failure(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        expected = hashlib.sha256(contract.read_bytes()).hexdigest()
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        diagnosis = supervisor.load("status_diagnosis")
+        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+                "--read-policy", json.dumps({"read_excludes": {}, "inherited_read_policy": None})]
+        fake_supervisor = SimpleNamespace(load=lambda _: diagnosis, workflow=supervisor.workflow,
+                                          journal=supervisor.journal, runtime=supervisor.runtime)
+        def observe(result, attach):
+            with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+                 patch.object(bootstrap, "status", return_value=result), \
+                 patch.object(runner, "supervisor_module", return_value=fake_supervisor), \
+                 patch.object(diagnosis, "attach_budget", side_effect=attach) as budget:
+                return runner.main(args), budget.call_count
+
+        nested = {"status": "uncertain", "contract_path": str(contract), "controller_observation_error": "receipt mismatch",
+                  "bootstrap_observation": {"bootstrap_target_receipt": {"contract_sha256": expected}}}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("uncertain", True, 0), (result["status"], result["reconciliation_required"], calls))
+        self.assertEqual("inspect-evidence", result["diagnosis"]["next_action"])
+
+        completed = {"status": "completed", "contract_path": str(contract), "controller_contract_sha256": expected}
+        contract.write_text('{"replacement":true}')
+        result, calls = observe(completed, AssertionError("must not inspect replacement"))
+        self.assertEqual(("uncertain", True, 0), (result["status"], result["reconciliation_required"], calls))
+
+        contract.write_text("{}")
+        def replace_during_diagnosis(result, *_):
+            contract.write_text('{"replacement":true}')
+            return {**result, "diagnosis": {}}
+        result, calls = observe(completed, replace_during_diagnosis)
+        self.assertEqual(("uncertain", True, 1), (result["status"], result["reconciliation_required"], calls))
+
+        contract.write_text("{}")
+        result, _ = observe(completed, lambda result, *_: {**result, "diagnosis": {"budget_error": "unreadable"}})
+        self.assertEqual(("uncertain", True), (result["status"], result["reconciliation_required"]))
+
+    def test_legacy_contract_change_during_observation_requires_reconciliation(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        def changed(_):
+            contract.write_text('{"changed":true}')
+            return {"status": "running"}
+        with patch.object(bootstrap, "supervisor_module", return_value=SimpleNamespace(status=changed)):
+            result = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertNotIn("controller_contract_sha256", result)
+
     def test_receipt_honors_adopted_contract_policy_before_observing_controller(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
         contract.parent.mkdir(parents=True)

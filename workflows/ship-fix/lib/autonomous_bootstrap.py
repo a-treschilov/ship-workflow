@@ -44,36 +44,38 @@ def _controller_result(project, workflow, recorded, policies):
             or contract.parent.parent != project / "plans" / ("." + workflow + "-runs")):
         raise ValueError("Bootstrap returned an invalid controller contract")
     receipt = recorded.get("bootstrap_target_receipt")
-    if receipt is not None:
-        state.guard_excluded_paths(contract, policies, pinned=bool(policies))
-        with journal.open_regular(contract) as handle:
-            raw_contract = handle.read()
-        if hashlib.sha256(raw_contract).hexdigest() != receipt.get("contract_sha256"):
-            raise ValueError("Bootstrap target contract changed")
-        contract_value = json.loads(raw_contract)
-        if not isinstance(contract_value, dict):
-            raise ValueError("Invalid bootstrap target contract")
-        policies = (*policies, *state.read_policy_input(contract_value))
+    state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    with journal.open_regular(contract) as handle:
+        raw_contract = handle.read()
+    selected_sha = hashlib.sha256(raw_contract).hexdigest()
+    if receipt is not None and (not isinstance(receipt, dict) or selected_sha != receipt.get("contract_sha256")):
+        raise ValueError("Bootstrap target contract changed")
+    contract_value = json.loads(raw_contract)
+    if not isinstance(contract_value, dict):
+        raise ValueError("Invalid bootstrap target contract")
+    policies = (*policies, *state.read_policy_input(contract_value))
+    state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    with state.controller_binding.scope(contract, policies, selected_sha):
+        return _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha)
+
+
+def _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha):
     operations = contract.parent / "operations"
     names = ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock",
              "supervisor-guard-binding.json", "supervisor-stop.json", "supervisor-status.json",
              "supervisor-config.json", "supervisor-stderr", "scheduler-start.json")
     for path in (contract, operations, *(operations / name for name in names)):
         state.guard_excluded_paths(path, policies, pinned=bool(policies))
-    if receipt is not None and journal.file_sha256(contract) != receipt.get("contract_sha256"):
+    if journal.file_sha256(contract) != selected_sha:
         raise ValueError("Bootstrap target contract changed")
     supervisor = supervisor_module(load)
     current = supervisor.status(contract, inherited_policy=policies) if policies else supervisor.status(contract)
     if current.get("status") == "completed":
-        binding = {"inherited_policy": policies} if policies else {}
-        if receipt is not None:
-            binding["expected_sha256"] = receipt["contract_sha256"]
+        binding = {"inherited_policy": policies, "expected_sha256": selected_sha}
         value = supervisor.workflow.contract(str(contract), **binding)
-        completion_binding = {"inherited_policy": policies} if policies else {}
-        if receipt is not None:
-            completion_binding["expected_contract_sha256"] = receipt["contract_sha256"]
+        completion_binding = {"inherited_policy": policies, "expected_contract_sha256": selected_sha}
         current = supervisor.schedule.completion_status(contract, value, **completion_binding)
-    if receipt is not None and journal.file_sha256(contract) != receipt.get("contract_sha256"):
+    if journal.file_sha256(contract) != selected_sha:
         raise ValueError("Bootstrap target contract changed during observation")
     result = {**current, "contract_path": str(contract)}
     response = recorded.get("bootstrap_response")
@@ -98,6 +100,7 @@ def _controller_result(project, workflow, recorded, policies):
     for key in ("bootstrap_target_receipt", "bootstrap_response"):
         if key in recorded:
             result[key] = recorded[key]
+    result["controller_contract_sha256"] = selected_sha
     return result
 
 
@@ -107,7 +110,8 @@ def controller_result(project, workflow, recorded, policies):
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"status": "uncertain", "stage": "bootstrap", "contract_path": recorded.get("contract_path"),
                 "reason": "Controller observation requires reconciliation: " + str(error),
-                "reconciliation_required": True, "bootstrap_observation": recorded}
+                "reconciliation_required": True, "bootstrap_observation": recorded,
+                "controller_observation_error": str(error)}
 
 
 def decode_result(raw, config, policies):
