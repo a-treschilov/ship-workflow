@@ -1,8 +1,11 @@
 """A slice author should retry when its worker failed before recording intent."""
 
 import hashlib
+import importlib.util
 import json
+import os
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -51,7 +54,36 @@ class SliceAuthorPreintentTests(AutonomousSliceImplementationTests):
         result = self.run_step(auto, args)
         self.assertEqual("blocked", result["status"], result)
         self.assertEqual("Slice implementation technical retries exhausted", result["reason"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-worker-stderr")), result["diagnostic_path"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-slice-author-retired.json")),
+                         result["evidence_paths"]["retirement"])
+        self.assertIn(result["diagnostic_path"], result["evidence_paths"]["supporting"])
         self.assertFalse(list((self.run / "operations").glob(identifier + "-retry-*-task.json")))
+        source = self.project / ".agents/workflows/ship-fix/lib/autonomous_supervisor.py"
+        spec = importlib.util.spec_from_file_location("ship_test_retired_supervisor", source)
+        supervisor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervisor)
+        operations = self.run / "operations"
+        saved = {**result, "repo": "api", "slice_id": "a", "stage": "slice-implement"}
+        with workflow.state.open_directory(operations) as parent:
+            descriptor = supervisor.lock_file(parent, "supervisor.lock")
+            os.close(descriptor)
+            supervisor.atomic_status(parent, operations, self.contract, saved)
+        command = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                   "status", "--contract", self.contract]
+        observed = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, observed.returncode, observed.stderr)
+        status = json.loads(observed.stdout)
+        diagnostic = status["diagnosis"]
+        self.assertEqual(("slice-implement", "api", "a", identifier),
+                         tuple(diagnostic[key] for key in ("stage", "repo", "slice_id", "operation")))
+        self.assertEqual(result["diagnostic_path"], diagnostic["evidence"]["diagnostic_path"])
+        self.assertEqual(result["evidence_paths"], diagnostic["evidence"]["evidence_paths"])
+        self.assertEqual({"used": 0, "limit": 0, "remaining": 0}, diagnostic["budgets"]["technical_retries"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        wrapped = supervisor.load("status_diagnosis").attach({"status": "running", "last_result": saved})["diagnosis"]
+        self.assertEqual(result["evidence_paths"], wrapped["evidence"]["evidence_paths"])
+        self.assertEqual("observe", wrapped["next_action"])
 
     def test_user_source_change_after_retirement_stops_retry(self):
         args, identifier = self.failed_launch()

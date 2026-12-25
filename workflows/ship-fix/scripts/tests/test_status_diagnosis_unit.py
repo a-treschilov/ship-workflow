@@ -14,6 +14,20 @@ spec.loader.exec_module(diagnosis)
 
 
 class StatusDiagnosisTests(unittest.TestCase):
+    def test_retired_slice_author_exposes_diagnostic_and_budget(self):
+        evidence = {"retirement": "/run/retired.json", "supporting": ["/run/retired.json", "/run/stderr"]}
+        result = {"status": "blocked", "stage": "slice-implement", "repo": "api", "slice_id": "a",
+                  "phase_id": "author-1", "reason": "Slice implementation technical retries exhausted",
+                  "failure": "pre-intent", "diagnostic_path": "/run/stderr", "evidence_paths": evidence,
+                  "technical_retries_used": 2, "technical_retries_limit": 2}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual(("slice-implement", "api", "a", "author-1"),
+                         tuple(diagnostic[key] for key in ("stage", "repo", "slice_id", "operation")))
+        self.assertEqual("/run/stderr", diagnostic["evidence"]["diagnostic_path"])
+        self.assertEqual(evidence, diagnostic["evidence"]["evidence_paths"])
+        self.assertEqual({"used": 2, "limit": 2, "remaining": 0}, diagnostic["budgets"]["technical_retries"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+
     def test_scoped_authorization_reference_is_available_in_diagnosis(self):
         result = {"status": "blocked", "stage": "slice-check-attribution", "repo": "api",
                   "authorization_path": "/run/authorization.json", "authorization_sha256": "a" * 64}

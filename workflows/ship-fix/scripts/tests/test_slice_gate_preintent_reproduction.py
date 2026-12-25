@@ -98,6 +98,10 @@ class SliceGatePreintentTests(AutonomousSliceImplementationTests):
         result = gate.advance(*args, verify_models=False)
         self.assertEqual("blocked", result["status"], result)
         self.assertEqual("Slice gate repair technical retries exhausted", result["reason"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-worker-stderr")), result["diagnostic_path"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-slice-gate-retired.json")),
+                         result["evidence_paths"]["retirement"])
+        self.assertIn(result["diagnostic_path"], result["evidence_paths"]["supporting"])
         self.assertFalse(list((self.run / "operations").glob(identifier + "-retry-*-task.json")))
 
     def test_changed_source_after_retirement_prevents_dispatch(self):

@@ -37,13 +37,15 @@ def select_attempt(project, contract, value, repo, slice_id, base):
         runtime.guard(contract, [end_path, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, slice_id, identifier, workflow=workflow,
-                                   journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, slice_id, identifier, workflow=workflow,
+                                                         journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if technical_used >= limit:
                 return identifier, number, {"status": "blocked", "phase_id": identifier,
                     "reason": "Slice implementation technical retries exhausted", "failure": "pre-intent",
+                    "diagnostic_path": str(preintent.paths(contract, identifier)[1]),
+                    "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
                     "technical_retries_used": technical_used, "technical_retries_limit": limit,
                     "scope_reconciliation_retries_used": scope_used, "scope_reconciliation_retries_limit": scope_limit}
             technical_used += 1

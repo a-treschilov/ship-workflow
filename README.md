@@ -68,6 +68,8 @@ verify the inventory; special filesystem objects are observed by type and identi
 Slice scope enumeration excludes Git metadata and real workflow-history directories, while retaining symlinks at
 reserved history paths as observable source entries.
 Controller status retains the scope-reconciliation budget and any unregistered paths when a retry limit is reached.
+When a slice author or repair launch is retired before intent and its technical budget is exhausted, status also
+points to the recorded retirement and worker diagnostic, with the supporting evidence for that decision.
 When the setup planner requests slicing, the autonomous bootstrap consults an independent read-only slicer before
 creating the run. The controller validates a sequential schedule against every mandatory criterion, records the
 observed slicer operation and its exact inputs, and retries invalid recommendations within the proposal revision

@@ -79,13 +79,15 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
         runtime.guard(contract, [end_path, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, slice_id, identifier, previous_path, workflow=workflow,
-                                   journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, slice_id, identifier, previous_path,
+                                                         workflow=workflow, journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return {"status": "running", "phase_id": identifier}
             if attempt == limit:
                 return {"status": "blocked", "phase_id": identifier, "reason": "Slice repair technical retries exhausted",
-                        "failure": "pre-intent", "technical_retries_used": attempt, "technical_retries_limit": limit}
+                        "failure": "pre-intent", "diagnostic_path": str(preintent.paths(contract, identifier)[1]),
+                        "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
+                        "technical_retries_used": attempt, "technical_retries_limit": limit}
             continue
         if not phase.artifact_exists(end_path):
             if workflow.guarded_exists(operations, value):

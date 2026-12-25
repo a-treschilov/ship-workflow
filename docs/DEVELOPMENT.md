@@ -473,7 +473,10 @@ auditing fails it reports the error and requires evidence inspection, retaining 
 the budget error alone does not change a completed run's action. Guard recovery adapters against read exclusions
 before importing them. Status must not suggest new work after an expired or invalid recorded deadline, even when
 an available recovery budget would otherwise suggest recovery. Active operations still require observation. The
-bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
+retired slice-author evidence test exercises the public `status` command against a persisted supervisor result;
+its wrapped-result assertion does not exercise public `auto-status`. Add an actual bootstrap-to-auto-status case
+for this diagnostic before treating both public paths as fully covered. The bootstrap can locate and revalidate a
+recorded controller using hash-verified output after a confirmed worker exit.
 New bootstrap requests declare target receipt protocol 1 in the bound configuration. The worker flushes a
 request- and contract-hash-bound receipt to captured stdout after preparation or adoption and before controller
 control. After confirmed exit the reader authenticates both captured streams and the original request, validates

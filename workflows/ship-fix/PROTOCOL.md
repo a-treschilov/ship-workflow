@@ -406,6 +406,9 @@ sealed into the repair history; a live or uncertain worker cannot be replaced.
 An unstarted slice gate-repair launch follows the same locked retirement and technical-retry rule. Its replacement
 keeps the original gate reservation and failed-check evidence, original slice author and any partial or
 scope-reconciliation history; it does not consume another gate-fix attempt. Historical audit seals each launch.
+If the technical budget is exhausted after a retired pre-intent slice author, slice repair, slice gate repair or
+repository review-repair launch, the controller reports the worker diagnostic path, retirement record and
+supporting evidence paths with the used and remaining technical budget. These paths do not authorize a retry.
 An unstarted sliced plan-gap author is retired only after the scoped and full repository source still match its
 phase-start observations. Its replacement preserves the authorized checkpoint, assessment, original author and
 any earlier partial or scope-reconciliation attempts, and consumes a technical retry within the reserved pass.

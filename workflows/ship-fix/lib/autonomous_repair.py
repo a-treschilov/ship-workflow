@@ -196,13 +196,15 @@ def select_attempt(project, contract, value, repo, previous_path, previous):
         runtime.guard(contract, [end_path, decision_path, next_task, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, identifier, previous_path, workflow=workflow,
-                                   journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, identifier, previous_path,
+                                                         workflow=workflow, journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if number == limit:
                 return identifier, number, {"status": "blocked", "phase_id": identifier,
                     "reason": "Review repair technical retries exhausted", "failure": "pre-intent",
+                    "diagnostic_path": str(preintent.paths(contract, repo, identifier)[1]),
+                    "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
                     "technical_retries_used": number, "technical_retries_limit": limit}
             continue
         if not phase.artifact_exists(end_path):
