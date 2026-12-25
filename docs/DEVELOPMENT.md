@@ -571,6 +571,20 @@ CLI opens it. The fixture establishes the read itself, not a complete preceding 
 bootstrap target, its declared policy retains bootstrap restrictions, but it does not protect the initial contract
 read against this retargeting. The direct entry point needs the original authenticated policy before it opens any
 protected input or performs control side effects. Do not merge until this is enforced and tested end to end.
+One possible future direct-control interface accepts the original repository mapping, inline read policy and a
+bootstrap reference from the supervising host. The host must supply an authoritative original policy; a policy
+read from the run cannot authorize the reads used to discover it. The entry point must enforce that policy before
+resolving aliases or opening any run, bootstrap, helper or lock path. Only afterwards may it compare the supplied
+inputs with the guarded bootstrap configuration and operation evidence, establish the selected contract hash,
+and carry that exact policy and hash through status, resume and recovery. A record's hash can establish consistency
+with the supplied inputs; it is not an independent trust anchor against wholesale replacement of run evidence.
+Where legacy evidence does not unambiguously connect the caller's policy and bootstrap to the target, require
+reconciliation without fabricating a receipt or starting a replacement run. Preserve existing preflight markers,
+retry accounting and historical validation when threading this binding through `recover-preflight`.
+This interface is a design constraint, not an implemented command: in particular, the existing early bootstrap
+import must first be made policy-safe, and path identity must remain pinned across validation and use. Test caller
+policy mismatch, aliases and symlink swaps, multiple matching histories, missing receipts, contract replacement,
+live workers, old preflight records and exhausted budgets before enabling it.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,
