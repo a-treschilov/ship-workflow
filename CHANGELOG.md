@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Require a confirmed, bound failed-check result before starting new independent attribution after slice integration;
+  keep historical attribution auditable.
 - Refuse new repository-check recovery observations and fresh retries while the failed check operation lacks a
   confirmed result; report possible active correction work as uncertain and preserve historical recovery audit.
 - Report recovery history as being updated while its writer holds the lock, including before a request is published;

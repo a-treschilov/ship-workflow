@@ -641,7 +641,13 @@ current interpreter; an after-probe must bind the sealed before command, never a
 reviewer launch, bind every extra retry before phase publication and worker execution, and seal the correction into
 the independent review. Historical contracts without a recovery allowance retain their original retry limit.
 For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
-attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
+attribution only after confirming the failed check result under the current controller binding. Missing or unverified
+results require reconciliation; the attributed result bytes are sealed and rechecked at the worker's preflight
+before it executes. Historical attribution audit retains its original rules. An existing attribution task or dispatch
+whose prompt binds different evidence is reported for reconciliation without starting a replacement.
+If the worker's preflight refuses dispatch, its operation remains in the immutable history and the phase is not
+closed. A bounded same-run retry after that refusal is not yet implemented; do not delete the result or reset budgets.
+`slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
 retry lineage after later source changes. The scheduler publishes the scoped authorization and then reports the
 routing as blocked; it does not yet dispatch an author operation from it. The internal `slice_failed_check_authorization.py` binds the original
 authorization, owner, narrow path scope and dependent order; `slice_failed_check_reservation.py` validates the

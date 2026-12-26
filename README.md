@@ -163,7 +163,7 @@ its new independent review must still complete and seal the recovery evidence.
 The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
 demonstrate the expected symptom or success.
 For a failed check after slice integration, an independent observer can identify a uniquely owned source path
-and affected dependent slices. The current controller reports that attribution and blocks until the scoped
+and affected dependent slices after confirming the failed operation's result. The current controller reports that attribution and blocks until the scoped
 slice repair path is available and the exit of descendants of earlier writers and checks can be verified.
 Unexpected controller exceptions are recorded and retried up to `autonomy.technical_retries` for the same
 observed lifecycle state, including across controller restarts. A new durable state gets its own bounded allowance;

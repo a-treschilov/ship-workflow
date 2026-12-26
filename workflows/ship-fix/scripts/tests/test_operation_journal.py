@@ -66,6 +66,22 @@ class OperationJournalTests(unittest.TestCase):
         self.assertLessEqual(actual, after + timedelta(seconds=10))
         modules[1].preflight.assert_called_once()
 
+    def test_attribution_preflight_failure_never_launches_the_agent(self):
+        agent, check = Mock(), Mock()
+        agent.load_task.return_value = {"argv": ["/bin/true"], "cwd": str(self.root), "prompt": "test", "locks": []}
+        check.preflight.side_effect = ValueError("Failed check result changed before attribution execution")
+        modules, spec = [agent, check], Mock()
+        with patch.object(journal, "autonomous_deadline", return_value=None), \
+             patch.object(journal, "validate_lock_fds"), \
+             patch.object(journal.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(journal.importlib.util, "module_from_spec", side_effect=modules), \
+             patch.object(journal.process_guard, "run") as run:
+            result = journal.run_process(["/bin/true"], str(self.root), "test", None, None, [], [], 5,
+                                         "auto-slice-check-attribution-test", "a" * 64, "/run/contract.json")
+        self.assertIn("Failed check result changed", result["error"])
+        run.assert_not_called()
+        check.preflight.assert_called_once()
+
     def test_completed_operation_is_not_executed_twice(self):
         counter = self.root / "counter"
         code = "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x')"

@@ -140,6 +140,78 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             time.sleep(.05)
         return result
 
+    def assert_unconfirmed_check_is_not_attributed(self, failed, kind):
+        result_path = self.run / "operations" / (failed["phase_id"] + "-result.json")
+        saved_path = result_path.with_name(result_path.name + ".test-saved")
+        saved = result_path.read_bytes()
+        intents = set((self.run / "operations").glob("auto-*-intent.json"))
+        technical = set((self.run / "operations/controller-recovery").rglob("attempt-*.json"))
+        result_path.rename(saved_path)
+        try:
+            with patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+                result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                             kind=kind, verify_models=False)
+            self.assertNotEqual("attributed", result["status"], result)
+            self.assertFalse(list((self.run / "operations").glob("auto-slice-check-attribution-*-task.json")))
+            self.assertEqual(intents, set((self.run / "operations").glob("auto-*-intent.json")))
+            self.assertEqual(technical, set((self.run / "operations/controller-recovery").rglob("attempt-*.json")))
+        finally:
+            saved_path.rename(result_path)
+        self.assertEqual(saved, result_path.read_bytes())
+        with patch.object(attribution.gates, "advance", return_value=failed), \
+             patch.object(attribution.journal, "inspect_current", side_effect=OSError("operation unavailable")), \
+             patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+            unavailable = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                              kind=kind, verify_models=False)
+        self.assertEqual(("blocked", "inspect-evidence"), (unavailable["status"], unavailable["next_action"]))
+        self.assertIn("operation unavailable", unavailable["observation"]["reason"])
+        original_confirm = attribution.confirmed_failed_check
+        original_seal = attribution.workflow.seal_files
+        armed = False
+        def remember_confirmation(*args, **kwargs):
+            nonlocal armed
+            result = original_confirm(*args, **kwargs)
+            armed = True
+            return result
+        def remove_during_seal(paths, value):
+            if armed and str(result_path) in paths:
+                result_path.rename(saved_path)
+            return original_seal(paths, value)
+        try:
+            with patch.object(attribution, "confirmed_failed_check", side_effect=remember_confirmation), \
+                 patch.object(attribution.workflow, "seal_files", side_effect=remove_during_seal), \
+                 patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+                raced = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                            kind=kind, verify_models=False)
+            self.assertEqual("blocked", raced["status"], raced)
+            self.assertTrue(raced["reconciliation_required"])
+            self.assertFalse(list((self.run / "operations").glob("auto-slice-check-attribution-*-task.json")))
+        finally:
+            if saved_path.exists():
+                saved_path.rename(result_path)
+        self.assertEqual(saved, result_path.read_bytes())
+        observations = ({"status": "running"}, {"status": "uncertain", "process": {"status": "exited"}},
+                        {"status": "uncertain", "binding_status": "unverified", "observation": {
+                            "status": "uncertain", "process": {"status": "unconfirmed"}}},
+                        {"status": "uncertain", "binding_status": "unverified", "observation": {"status": "finished"}},
+                        {"status": "finished", "result": {"exit_code": 0}},
+                        {"status": "finished", "result": {"exit_code": None}})
+        for observed in observations:
+            with self.subTest(kind=kind, observed=observed), \
+                 patch.object(attribution.gates, "advance", return_value=failed), \
+                 patch.object(attribution.journal, "inspect_current", return_value=observed), \
+                 patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+                result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                             kind=kind, verify_models=False)
+                expected = (("uncertain", "observe") if observed["status"] == "running" else
+                            ("uncertain", "observe") if observed.get("observation", {}).get("process") else
+                            ("blocked", "inspect-evidence"))
+                self.assertEqual((expected[0], failed["phase_id"], expected[1]),
+                                 (result["status"], result["phase_id"], result["next_action"]))
+                self.assertTrue(result["reconciliation_required"])
+                self.assertEqual(observed, result["observation"])
+            self.assertFalse(list((self.run / "operations").glob("auto-slice-check-attribution-*-task.json")))
+
     def historical_authorization_and_reservation(self, fixture, *, binding):
         if binding:
             original_save = self.save
@@ -227,12 +299,40 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         failed = self.run_step(gates, (self.project, self.contract, "api"))
         self.assertEqual("failed", failed["phase_status"], failed)
         self.assertTrue(failed["phase_id"].endswith("-retry-1"))
+        self.assert_unconfirmed_check_is_not_attributed(failed, "gates")
         self.install_attributor("gate.tests")
         result = self.run_attribution("gates")
         self.assertEqual("attributed", result["status"], result)
         self.assertEqual(["a"], result["routing"]["edited_slices"])
         self.assertEqual(["b"], result["routing"]["dependent_slices"])
         record = json.loads(Path(result["attribution_path"]).read_text())
+        task_path = self.run / "operations" / (result["phase_id"] + "-task.json")
+        task_bytes = task_path.read_bytes()
+        execution = load("slice_failed_check_execution")
+        original_task = json.loads(task_bytes)
+        execution.preflight(self.contract, result["phase_id"], original_task, journal=attribution.journal,
+                            runtime=attribution.runtime)
+        failed_result = self.run / "operations" / (failed["phase_id"] + "-result.json")
+        saved_result = failed_result.with_name(failed_result.name + ".test-saved")
+        failed_result.rename(saved_result)
+        try:
+            with self.assertRaises((ValueError, OSError)):
+                execution.preflight(self.contract, result["phase_id"], original_task, journal=attribution.journal,
+                                    runtime=attribution.runtime)
+        finally:
+            saved_result.rename(failed_result)
+        try:
+            altered = json.loads(task_bytes)
+            altered["prompt"] += "\nHistorical evidence differs"
+            task_path.write_text(json.dumps(altered))
+            with patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")), \
+                 patch.object(attribution.phase, "finish", side_effect=AssertionError("Unexpected phase publication")):
+                mismatch = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                               kind="gates", verify_models=False)
+            self.assertIn("differs from the current failed-check evidence", mismatch["reason"])
+            self.assertTrue(mismatch["reconciliation_required"])
+        finally:
+            task_path.write_bytes(task_bytes)
         self.assertEqual("independent-checker", record["checker_agent_id"])
         self.assertEqual("author-a", record["slice_states"]["a"]["author_agent_id"])
         self.assertIn(failed["evidence_paths"]["gate.tests"], record["artifact_hashes"])
@@ -870,6 +970,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         (self.project / "whole-repo-pre-review").touch()
         failed = self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")
         self.assertEqual("failed", failed["phase_status"], failed)
+        self.assert_unconfirmed_check_is_not_attributed(failed, "pre-review")
         self.install_attributor("early.tests")
         result = self.run_attribution("pre-review")
         self.assertEqual("attributed", result["status"], result)
@@ -886,6 +987,58 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                                 result["attribution_sha256"], attribution=attribution)
         self.assertEqual(before, workflow.history(self.run / "api"))
 
+    def test_attribution_preflight_refusal_preserves_operation_for_reconciliation(self):
+        self.fail_early = True
+        self.prepare_integrated()
+        (self.project / "whole-repo-pre-review").touch()
+        failed = self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")
+        self.assertEqual("failed", failed["phase_status"], failed)
+        self.install_attributor("early.tests")
+        failed_result = self.run / "operations" / (failed["phase_id"] + "-result.json")
+        saved = failed_result.with_name(failed_result.name + ".test-saved")
+        original_start = attribution.phase.start
+        def start_without_result(*args, **kwargs):
+            failed_result.rename(saved)
+            try:
+                started = original_start(*args, **kwargs)
+                identifier = Path(started["task"]).name.removesuffix("-task.json")
+                until = time.monotonic() + 60
+                while time.monotonic() < until:
+                    observed = attribution.journal.inspect(self.run / "operations", identifier)
+                    if observed.get("status") == "finished":
+                        break
+                    time.sleep(.05)
+                self.assertEqual("finished", observed.get("status"), observed)
+                self.assertIn("Agent preflight failed", observed["result"].get("error", ""))
+                self.assertFalse((self.run / "operations" / (identifier + "-process.json")).exists())
+                return started
+            finally:
+                saved.rename(failed_result)
+        with patch.object(attribution.phase, "start", side_effect=start_without_result):
+            initial = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="pre-review", verify_models=False)
+        self.assertEqual("running", initial["status"], initial)
+        blocked = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                      kind="pre-review", verify_models=False)
+        self.assertEqual("blocked", blocked["status"], blocked)
+        self.assertTrue(blocked["reconciliation_required"])
+        self.assertIn("preflight refused dispatch", blocked["reason"])
+        self.assertFalse((self.run / "telemetry" / (initial["phase_id"] + "-end.json")).exists())
+        result_path = self.run / "operations" / (initial["phase_id"] + "-result.json")
+        original_result = result_path.read_bytes()
+        try:
+            altered = json.loads(original_result)
+            altered["error"] = "Agent preflight failed: Operation output changed after publication"
+            result_path.write_text(json.dumps(altered))
+            blocked = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="pre-review", verify_models=False)
+            self.assertEqual("blocked", blocked["status"], blocked)
+            self.assertTrue(blocked["reconciliation_required"])
+            self.assertIn("preflight refused dispatch", blocked["reason"])
+            self.assertFalse((self.run / "telemetry" / (initial["phase_id"] + "-end.json")).exists())
+        finally:
+            result_path.write_bytes(original_result)
+
     def run_step(self, module, args, **kwargs):
         result = module.advance(*args, **kwargs)
         deadline = time.monotonic() + 180
@@ -901,4 +1054,5 @@ def load_tests(loader, tests, pattern):
                                SliceFailedAttributionTests("test_historical_v1_authorization_with_exact_intent_remains_auditable"),
                                SliceFailedAttributionTests("test_independent_gate_attribution_binds_failure_and_original_writer"),
                                SliceFailedAttributionTests("test_independent_pre_review_attribution_binds_failure_and_original_writer"),
+                               SliceFailedAttributionTests("test_attribution_preflight_refusal_preserves_operation_for_reconciliation"),
                                SliceFailedAttributionTests("test_author_check_binds_real_guardian_until_process_group_exit")])

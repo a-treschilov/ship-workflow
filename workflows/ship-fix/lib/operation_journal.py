@@ -731,6 +731,14 @@ def run_process(argv, cwd, stdin, out, err, locks, lock_fds, parent, identifier,
                         or task["locks"] != locks):
                     raise ValueError("Agent task differs from the locked operation")
                 agent.verify_repair_source(task)
+                if identifier.startswith("auto-slice-check-attribution-"):
+                    source = Path(__file__).with_name("slice_failed_check_execution.py")
+                    agent.runtime_access.guard(policy_contract, [source])
+                    check_spec = importlib.util.spec_from_file_location("ship_worker_slice_failed_check", source)
+                    check = importlib.util.module_from_spec(check_spec)
+                    check_spec.loader.exec_module(check)
+                    check.preflight(policy_contract, identifier, task, journal=agent.operation_journal,
+                                    runtime=agent.runtime_access)
         except (ValueError, OSError, KeyError, TypeError) as error:
             return {"exit_code": None, "error": "Agent preflight failed: " + str(error)}
     if deadline is not None and datetime.now(timezone.utc) >= deadline:

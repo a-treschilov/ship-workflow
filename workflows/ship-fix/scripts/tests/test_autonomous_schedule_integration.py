@@ -158,6 +158,21 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         for key, value in result.items():
             self.assertEqual(value, saved[key])
 
+    def test_unconfirmed_attribution_does_not_consume_controller_retry(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        attribution = schedule.load("slice_failed_check_attribution")
+        error = attribution.UnconfirmedFailedCheck("auto-gates-fixture", {"status": "uncertain", "process": {"status": "exited"}})
+        def step(*args, **kwargs):
+            return {**attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="gates", verify_models=False), "repo": "api"}
+        with patch.object(attribution, "prepare", side_effect=error), patch.object(supervisor.schedule, "step", side_effect=step):
+            supervisor.worker(config, lock)
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("blocked", "slice-check-attribution", "auto-gates-fixture"),
+                         (saved["status"], saved["stage"], saved["phase_id"]))
+        self.assertTrue(saved["reconciliation_required"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
     def test_supervisor_stops_before_first_scheduler_step(self):
         directory = Path(self.contract).parent / "operations"
         directory.mkdir(exist_ok=True)
