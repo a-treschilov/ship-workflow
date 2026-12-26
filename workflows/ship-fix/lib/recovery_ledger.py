@@ -25,7 +25,7 @@ def paths(contract, number):
             root / ("same-run-recovery-" + str(number) + "-result.json"))
 
 
-def observation(contract, value, identifier, expected_status, *, workflow, journal, runtime):
+def observation(contract, value, identifier, expected_status, *, workflow, journal, runtime, verify_binding=False):
     """Verify sealed observation artifacts without assuming the source is still current."""
     if not isinstance(identifier, str) or not re.fullmatch(r"recovery-probe-[0-9a-f]{64}", identifier):
         raise ValueError("Invalid recovery observation identifier")
@@ -84,7 +84,9 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     declared = probe.validate(declared)
     for suffix in (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr"):
         workflow.guard_path(operations / (identifier + suffix), value)
-    observed = journal.inspect(operations, identifier)
+    observed = (journal.inspect_current(operations, identifier) if verify_binding else journal.inspect(operations, identifier))
+    if observed.get("binding_status") == "unverified":
+        raise ValueError("Recovery observation requires controller binding reconciliation")
     if observed.get("status") == "running":
         # A published observation already seals these exact completed-operation files.
         intent_path, result_path, stdout, stderr = (operations / (identifier + suffix) for suffix in
@@ -92,6 +94,14 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
         runtime.guard(contract, [operations, intent_path, result_path, stdout, stderr])
         intent, intent_sha = journal.read(intent_path)
         result, result_sha = journal.read(result_path)
+        if (verify_binding and runtime.state.controller_binding.current() is None and isinstance(intent, dict)
+                and ("worker_binding_sha256" in intent or intent.get("binding_handoff_required") is True)):
+            raise ValueError("Recovery observation requires controller binding reconciliation")
+        binding = runtime.state.controller_binding.current() if verify_binding else None
+        if (binding is not None and (not isinstance(intent, dict)
+                or intent.get("worker_binding_sha256") != journal.worker_binding_record_hash(
+                    journal.worker_binding_record(identifier, binding)))):
+            raise ValueError("Recovery observation requires controller binding reconciliation")
         if (not isinstance(intent, dict) or not isinstance(result, dict) or result.get("schema_version") != 1
                 or result.get("id") != identifier or result.get("intent_sha256") != intent_sha
                 or intent_sha != hashes[str(intent_path)] or result_sha != hashes[str(result_path)]
@@ -114,7 +124,7 @@ def observation(contract, value, identifier, expected_status, *, workflow, journ
     return task, record, record_path, digest
 
 
-def history(contract, value, *, workflow, journal, runtime):
+def history(contract, value, *, workflow, journal, runtime, verify_binding=False):
     operations = Path(contract).parent / "operations"
     runtime.guard(contract, [operations])
     names = workflow.guarded_names(operations, value) if workflow.guarded_exists(operations, value) else []
@@ -143,7 +153,8 @@ def history(contract, value, *, workflow, journal, runtime):
                 or len(request["reason"]) > 4000):
             raise ValueError("Invalid recovery request history")
         task, _, before_path, before_sha = observation(contract, value, request["blocker"], "unavailable",
-                                                       workflow=workflow, journal=journal, runtime=runtime)
+                                                       workflow=workflow, journal=journal, runtime=runtime,
+                                                       verify_binding=verify_binding)
         if (task.get("boundary") != "before" or task.get("reason") != ""
                 or request["before_path"] != str(before_path) or request["before_sha256"] != before_sha):
             raise ValueError("Recovery request does not bind its blocker")
@@ -165,7 +176,8 @@ def history(contract, value, *, workflow, journal, runtime):
                     or outcome.get("status") not in {"available", "unavailable", "unverified"}):
                 raise ValueError("Invalid recovery result")
             after_task, _, after_path, after_sha = observation(contract, value, after_id, outcome["status"],
-                                                               workflow=workflow, journal=journal, runtime=runtime)
+                                                               workflow=workflow, journal=journal, runtime=runtime,
+                                                               verify_binding=verify_binding)
             if (any(after_task.get(key) != task.get(key) for key in
                     ("contract_path", "contract_sha256", "repo", "state_path", "state_sha256", "phase_id", "check_id",
                      "failure_path", "argv", "cwd", "locks"))
@@ -181,7 +193,7 @@ def history(contract, value, *, workflow, journal, runtime):
 
 def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal, runtime, live, locks_held=False):
     """Find a completed correction for one exact failed phase and return its seals."""
-    entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
+    entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=live)
     matches = [entry for entry in entries if entry[3] and entry[3]["status"] == "available"
                and entry[5].get("repo") == repo and entry[5].get("state_sha256") == state_hash
                and entry[5].get("phase_id") == phase_id]
@@ -192,7 +204,7 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
     request, request_path, request_sha, outcome, result_path, before = matches[0]
     after_id = probe.identifier(state_hash, phase_id, before["check_id"], "after", request["reason"])
     after, _, _, _ = observation(contract, value, after_id, "available",
-                                  workflow=workflow, journal=journal, runtime=runtime)
+                                  workflow=workflow, journal=journal, runtime=runtime, verify_binding=live)
     seals = []
     # Seal every earlier completed reservation and observation, not just its request.
     for prior, prior_path, _, prior_result, prior_result_path, prior_task in entries:
@@ -225,9 +237,25 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
             "result_path": str(result_path), "paths": list(dict.fromkeys(seals))}
 
 
-def recover(contract_path, blocker, reason):
-    """Reserve one run-wide attempt and start or rejoin its post-correction observation."""
+def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_contract_sha256=None):
+    """Reserve or rejoin an observation under the caller's selected contract binding.
+
+    The caller must guard this module and its transitive imports before loading it.
+    """
     gates = probe.gates_module()
+    policies = gates.runtime.normalize_policy(inherited_policy)
+    if policies and expected_contract_sha256 is None:
+        raise ValueError("Inherited recovery policy requires a selected contract hash")
+    if expected_contract_sha256 is not None and (not isinstance(expected_contract_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_contract_sha256) is None):
+        raise ValueError("Invalid selected contract hash")
+    if policies or expected_contract_sha256 is not None:
+        with gates.runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
+            return _recover(contract_path, blocker, reason, gates=gates)
+    return _recover(contract_path, blocker, reason, gates=gates)
+
+
+def _recover(contract_path, blocker, reason, *, gates):
     workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
     contract = Path(contract_path)
     if not contract.is_absolute() or contract.name != "contract.json":
@@ -245,7 +273,7 @@ def recover(contract_path, blocker, reason):
                                                         0o600, dir_fd=directory)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
+            entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
             limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
             existing = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
             if existing and (existing[3] is None or existing[3]["status"] == "available"
@@ -264,7 +292,8 @@ def recover(contract_path, blocker, reason):
                 if deadline is not None and journal.parse_deadline(journal.now()) >= deadline:
                     raise ValueError("Original autonomous deadline reached")
                 task, _, before_path, before_sha = observation(contract, value, blocker, "unavailable",
-                                                               workflow=workflow, journal=journal, runtime=runtime)
+                                                               workflow=workflow, journal=journal, runtime=runtime,
+                                                               verify_binding=True)
                 live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
                                      task["check_id"], "before")
                 if live.get("status") in {"running", "uncertain", "blocked"}:

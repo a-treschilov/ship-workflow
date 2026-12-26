@@ -93,7 +93,7 @@ def authorize_host_launch(contract, value, task, *, workflow, journal, runtime):
     spec = importlib.util.spec_from_file_location("ship_recovery_before_ledger", source)
     ledger = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ledger)
-    entries = ledger.history(contract, value, workflow=workflow, journal=journal, runtime=runtime)
+    entries = ledger.history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
     matching = [entry for entry in entries if entry[0]["blocker"] == before_id and entry[0]["reason"] == task["reason"]]
     if len(matching) != 1 or matching[0][3] is not None:
         raise ValueError("Host after-probe has no pending recovery request")
@@ -204,7 +204,7 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *,
         raise ValueError("Recovery probe requires a recorded failed phase")
     if not (workflow.timestamp(previous["at"]) <= workflow.timestamp(start["at"]) <= workflow.timestamp(end["at"])):
         raise ValueError("Recovery probe phase does not follow its predecessor")
-    observed = journal.inspect(operations, phase_id)
+    observed = journal.inspect_current(operations, phase_id)
     gate_task_path = operations / (phase_id + "-gate-task.json")
     runtime.guard(contract, [gate_task_path])
     gate_task, _ = journal.read(gate_task_path)
@@ -345,7 +345,10 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     if boundary == "after" and workflow.guarded_exists(observation_path, value):
         # A published after-observation already passed its locked preflight. Reuse
         # its sealed result to finish publication without rerunning that operation.
-        observed = journal.inspect(operations, operation_id)
+        observed = journal.inspect_current(operations, operation_id)
+        if observed.get("binding_status") == "unverified":
+            return {"status": observed["status"], "operation": operation_id,
+                    "reason": observed.get("binding_reason", "Recovery probe binding requires reconciliation")}
         if observed.get("status") == "uncertain" and observed.get("process", {}).get("status") == "exited":
             return {"status": "blocked", "operation": operation_id,
                     "reason": "Recovery probe exited without a confirmed result"}
@@ -365,9 +368,12 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         ledger = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ledger)
         _, _, path, digest = ledger.observation(contract, value, operation_id, status,
-                                                 workflow=workflow, journal=journal, runtime=runtime)
+                                                 workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
         return {"status": status, "operation": operation_id, "path": str(path), "sha256": digest}
-    observed = journal.inspect(operations, operation_id)
+    observed = journal.inspect_current(operations, operation_id)
+    if observed.get("binding_status") == "unverified":
+        return {"status": observed["status"], "operation": operation_id,
+                "reason": observed.get("binding_reason", "Recovery probe binding requires reconciliation")}
     if observed["status"] == "absent":
         launch = operations / (operation_id + "-worker-request.json")
         runtime.guard(contract, [launch])

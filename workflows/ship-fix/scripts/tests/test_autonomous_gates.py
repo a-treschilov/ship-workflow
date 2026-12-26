@@ -1486,6 +1486,101 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.move("reviewed", review_path=self.review())
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
+    def test_bound_recovery_preserves_policy_and_rejoins_one_request(self):
+        marker = self.project / "pre-review-service-available"
+        code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["pre_review_checks"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.implemented(code)
+        digest = workflow.sha(self.contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        with gates.runtime.state.controller_binding.scope(self.contract, policy, digest):
+            failed = self.finish_pre_review()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        ledger = gates.load("recovery_ledger")
+        marker.touch()
+        with patch.object(ledger.probe, "gates_module", return_value=gates):
+            with self.assertRaisesRegex(ValueError, "requires a selected contract hash"):
+                ledger.recover(self.contract, failed["blocker"], "Restored service", inherited_policy=policy)
+            with patch.object(gates.workflow.state, "capture_open", side_effect=AssertionError("contract opened")):
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    ledger.recover(self.contract, failed["blocker"], "Restored service",
+                                   inherited_policy=((str(self.run), ("contract.json",)),),
+                                   expected_contract_sha256=digest)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                ledger.recover(self.contract, failed["blocker"], "Restored service",
+                               inherited_policy=policy, expected_contract_sha256="0" * 64)
+            self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                recovery = ledger.recover(self.contract, failed["blocker"], "Restored service",
+                                          inherited_policy=policy, expected_contract_sha256=digest)
+                if recovery["status"] not in {"running", "uncertain"}:
+                    break
+                time.sleep(.02)
+            self.assertEqual("recorded", recovery["status"], recovery)
+            rejoined = ledger.recover(self.contract, failed["blocker"], "Repeated request",
+                                      inherited_policy=policy, expected_contract_sha256=digest)
+            different = ((str(self.repo.resolve()), ("private", "other-private")),)
+            for binding in ({}, {"inherited_policy": different, "expected_contract_sha256": digest}):
+                with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                    ledger.recover(self.contract, failed["blocker"], "Repeated request", **binding)
+            operation = recovery["observation"]["operation"]
+            value = gates.workflow.contract(self.contract)
+            with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                ledger.observation(Path(self.contract), value, operation, "available", workflow=gates.workflow,
+                                   journal=gates.journal, runtime=gates.runtime, verify_binding=True)
+            with gates.runtime.state.controller_binding.scope(self.contract, different, digest):
+                value = gates.workflow.contract(self.contract)
+                with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                    ledger.observation(Path(self.contract), value, operation, "available", workflow=gates.workflow,
+                                       journal=gates.journal, runtime=gates.runtime, verify_binding=True)
+            with (self.run / "operations" / (operation + ".lock")).open("r") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                value = gates.workflow.contract(self.contract)
+                with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                    ledger.observation(Path(self.contract), value, operation, "available", workflow=gates.workflow,
+                                       journal=gates.journal, runtime=gates.runtime, verify_binding=True)
+                with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                    with gates.runtime.state.controller_binding.scope(self.contract, different, digest):
+                        value = gates.workflow.contract(self.contract)
+                        ledger.observation(Path(self.contract), value, operation, "available", workflow=gates.workflow,
+                                           journal=gates.journal, runtime=gates.runtime, verify_binding=True)
+                task = json.loads((self.run / "operations" / (operation + "-recovery-probe-task.json")).read_text())
+                with gates.runtime.state.controller_binding.scope(self.contract, different, digest):
+                    observed = ledger.probe.observe(self.contract, task["repo"], task["state_path"], task["phase_id"],
+                                                     task["check_id"], task["boundary"], task["reason"])
+                self.assertEqual("running", observed["status"])
+                self.assertIn("binding", observed["reason"])
+                binding_path = self.run / "operations" / (operation + "-worker-binding.json")
+                launch_path = self.run / "operations" / (operation + "-worker-request.json")
+                old_binding, old_launch = binding_path.read_bytes(), launch_path.read_bytes()
+                try:
+                    with gates.runtime.state.controller_binding.scope(self.contract, different, digest):
+                        current = gates.runtime.state.controller_binding.current()
+                        replacement = gates.journal.worker_binding_record(operation, current)
+                        binding_path.write_text(json.dumps(replacement, sort_keys=True, ensure_ascii=True) + "\n")
+                        launch = json.loads(old_launch)
+                        launch["worker_binding_sha256"] = gates.journal.worker_binding_record_hash(replacement)
+                        launch_path.write_text(json.dumps(launch, sort_keys=True, ensure_ascii=True) + "\n")
+                        value = gates.workflow.contract(self.contract)
+                        with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                            ledger.observation(Path(self.contract), value, operation, "available", workflow=gates.workflow,
+                                               journal=gates.journal, runtime=gates.runtime, verify_binding=True)
+                finally:
+                    binding_path.write_bytes(old_binding)
+                    launch_path.write_bytes(old_launch)
+        self.assertEqual(recovery["recovery_path"], rejoined["recovery_path"])
+        self.assertEqual(1, len(list((self.run / "operations").glob("same-run-recovery-*-request.json"))))
+        with gates.runtime.state.controller_binding.scope(self.contract, policy, digest):
+            self.assertEqual("pre-review-passed", self.finish_pre_review()["status"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api", inherited_policy=policy,
+                                                             expected_sha256=digest)["status"])
+
     def test_static_gate_remains_blocked_until_independently_inspected(self):
         self.c["required_gates"]["api"] = [{"id": "gate.static", "kind": "static",
                                              "verification": "Inspect the deployed configuration"}]

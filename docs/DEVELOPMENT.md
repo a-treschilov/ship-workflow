@@ -599,6 +599,13 @@ The experimental internal `record_preflight_recovery` accepts an inherited polic
 and carries that binding through the existing recovery logic. The caller must guard the helper and all transitive
 imports before loading it; this internal interface does not make the direct CLI policy-safe. Test excluded task
 paths and changed contracts before any recovery publication, and confirm old markers rejoin without rewriting them.
+The internal dependency-recovery ledger also accepts that policy and hash. Live recovery and continuation require
+matching worker bindings for the recorded observations, including an already published result; historical audits
+continue to validate the original sealed evidence. A caller must guard imports before invoking this interface, and
+the direct `recover` command does not yet supply the binding.
+The current status projection treats an absent reviewer operation as unverified even when a pre-intent retirement
+and an unavailable host observation exist. The real reviewer recovery test still expects `recover` and currently
+fails; diagnose the retirement and its binding independently before making that action available.
 For opted-in empirical repository checks, `recovery_probe.py` journals bounded before/after dependency
 observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
 pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.

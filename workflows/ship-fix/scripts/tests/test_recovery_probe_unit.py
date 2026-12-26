@@ -60,7 +60,7 @@ class RecoveryProbeTests(unittest.TestCase):
         journal = SimpleNamespace(autonomous_deadline=Mock(return_value=deadline),
             publish=Mock(side_effect=lambda path, data, **_: files.update({str(path): data})),
             read=Mock(side_effect=lambda path: (files[str(path)], "hash")),
-            inspect=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
+            inspect_current=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
             start_worker=Mock(side_effect=[RuntimeError("controller stopped"), None]))
         gates = SimpleNamespace(workflow=workflow, journal=journal, runtime=SimpleNamespace(guard=Mock()))
 
@@ -93,7 +93,7 @@ class RecoveryProbeTests(unittest.TestCase):
         journal = SimpleNamespace(autonomous_deadline=Mock(side_effect=[None, now + timedelta(hours=1)]),
             publish=Mock(side_effect=lambda path, data, **_: files.update({str(path): data})),
             read=Mock(side_effect=lambda path: (files[str(path)], "hash")),
-            inspect=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
+            inspect_current=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
             start_worker=Mock(side_effect=RuntimeError("controller stopped")))
         gates = SimpleNamespace(workflow=workflow, journal=journal, runtime=SimpleNamespace(guard=Mock()))
 

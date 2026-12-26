@@ -8,6 +8,7 @@
   after a confirmed correction, retaining the observations and check retry history.
 - Rejoin an unstarted recovery observation after a controller restart while bounding its execution and preserving
   the original autonomous deadline.
+- Verify the original worker binding when a live recovery rejoins a previously recorded dependency observation.
 - Report an unconfirmed or missing recovery operation without restarting it, including after an observation was recorded.
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
 - Bind new scoped failed-check authorization intents to the exact published bytes and record that requirement in
