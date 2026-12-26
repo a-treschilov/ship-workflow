@@ -146,6 +146,10 @@ An opted-in contract can also declare a dependency observation for an empirical 
 An unavailable dependency is reported with a blocker ID; after a concrete correction, `ship_run.py recover`
 records and observes it under a separate run-wide allowance before the original check is retried. The retry must
 still pass and its recovery evidence is retained in the run history.
+The direct command supports compatible unbound history but cannot yet recover a controller-bound observation;
+its inherited-policy limitations are described in the protocol.
+Recovery of a repository check requires a confirmed result for its failed operation; an unverified worker result
+requires reconciliation before a new observation or retry.
 While a recovery request is being recorded, status reports that the recovery budget is being updated and asks the
 host to observe again; a previously recorded completion remains uncertain until that audit can be performed.
 Concurrent controller starts or resumes join an observed controller; if its control operation is still being

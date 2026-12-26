@@ -527,7 +527,16 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.gate_dependency_recovery = True
         self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal()
 
+    def test_auto_does_not_repeat_unconfirmed_gate_after_worker_loss(self):
+        self.gate_dependency_recovery = True
+        self.gate_worker_loss = True
+        self.exercise_auto_completes_verified_fix_after_revising_invalid_proposal()
+
     def exercise_auto_completes_verified_fix_after_revising_invalid_proposal(self, adopt=False, reconcile=False):
+        if getattr(self, "gate_dependency_recovery", False):
+            installed = self.project / ".agents/workflows/ship-fix"
+            installed.unlink()
+            shutil.copytree(HERE.parent, installed)
         original = "Fix the original observable behavior"
         run = self.project / "plans/.fix-runs/from-automatic-input"
         shared_input = self.project / "shared-input.txt"
@@ -705,12 +714,19 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                                     injection + 'call("begin-edit", "source.txt")\n', 1)
             writer = writer.replace('call("scope-check")\n', 'if not first_attempt: call("scope-check")\n')
         self.executable.write_text(writer.replace("prompt = sys.stdin.read()\n", "prompt = sys.stdin.read()\n" + dispatch))
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        if getattr(self, "gate_dependency_recovery", False):
+            protected = self.repo / "recovery-fixture-secret" / "secret.txt"
+            protected.parent.mkdir(exist_ok=True)
+            protected.write_text("protected fixture\n")
+            policy["inherited_read_policy"] = {"repo_paths": {"api": str(self.repo)},
+                                                "read_excludes": {"api": ["recovery-fixture-secret"]}}
         args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "auto",
                 "--workflow", "fix", "--run-dir", str(run), "--request", original,
                 "--authorization", "Run the approved scope autonomously",
                 "--approved-at", (self.now - timedelta(minutes=1)).isoformat(),
                 "--repositories", json.dumps([{"id": "api", "path": str(self.repo)}]),
-                "--read-policy", json.dumps({"read_excludes": {}, "inherited_read_policy": None}),
+                "--read-policy", json.dumps(policy),
                 "--host", "codex", "--executable", str(self.executable)]
         started = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=30)
         self.assertEqual(0, started.returncode, started.stderr)
@@ -721,7 +737,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             time.sleep(.05)
         self.assertTrue((run / "operations/supervisor-config.json").exists(), "controller was not started")
         self.addCleanup(supervisor.stop, contract)
-        if getattr(self, "gate_dependency_recovery", False):
+        if getattr(self, "gate_dependency_recovery", False) and getattr(self, "gate_worker_loss", False):
             limit = time.monotonic() + 180
             while time.monotonic() < limit and (not gate_counter.exists() or not gate_counter.read_bytes()):
                 time.sleep(.1)
@@ -742,8 +758,17 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertEqual("stopped", stopped["status"], stopped)
-            resume = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
-                                     "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
+            initial_status = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                "auto-status", "--bootstrap-dir", json.loads(started.stdout)["bootstrap_dir"],
+                "--repositories", args[args.index("--repositories") + 1], "--read-policy", args[args.index("--read-policy") + 1]],
+                cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, initial_status.returncode, initial_status.stderr)
+            receipt = json.loads(initial_status.stdout)["bootstrap_target_receipt"]
+            host = str(Path(__file__).with_name("bound_recovery_host.py"))
+            host_binding = [json.loads(started.stdout)["bootstrap_dir"], contract, receipt["contract_sha256"],
+                            args[args.index("--repositories") + 1], args[args.index("--read-policy") + 1]]
+            resume = subprocess.run([sys.executable, "-I", "-B", host, "resume", *host_binding],
+                                    cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, resume.returncode, resume.stderr)
             gate_phase = process_files[0].name.removesuffix("-process.json")
             limit = time.monotonic() + 60
@@ -763,6 +788,12 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             live_diagnosis = json.loads(observed.stdout)["diagnosis"]
             self.assertEqual((gate_phase, "observe"), (live_diagnosis["operation"], live_diagnosis["next_action"]))
             self.assertEqual("x", gate_counter.read_text())
+            gate_release.touch()
+        elif getattr(self, "gate_dependency_recovery", False):
+            limit = time.monotonic() + 180
+            while time.monotonic() < limit and (not gate_counter.exists() or not gate_counter.read_bytes()):
+                time.sleep(.1)
+            self.assertTrue(gate_counter.exists(), "Gate did not start")
             gate_release.touch()
         if getattr(self, "scenario_interruption", False):
             limit = time.monotonic() + 180
@@ -793,8 +824,9 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                                      "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, status.returncode, status.stderr)
             diagnostic = json.loads(status.stdout)["diagnosis"]
-            self.assertEqual(("gates", "api", "recover"),
+            self.assertEqual(("gates", "api", "inspect-evidence"),
                              (diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]), diagnostic)
+            self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
             self.assertEqual(outcome["blocker"], diagnostic["evidence"]["blocker"])
             self.assertGreater(diagnostic["budgets"]["recovery_retries"]["remaining"], 0)
             automatic = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
@@ -803,10 +835,47 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                 "--read-policy", args[args.index("--read-policy") + 1]],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, automatic.returncode, automatic.stderr)
-            auto_diagnostic = json.loads(automatic.stdout)["diagnosis"]
-            self.assertEqual((diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]),
-                             (auto_diagnostic["stage"], auto_diagnostic["repo"], auto_diagnostic["next_action"]))
+            automatic_status = json.loads(automatic.stdout)
+            auto_diagnostic = automatic_status["diagnosis"]
+            if getattr(self, "gate_worker_loss", False):
+                self.assertEqual("inspect-evidence", auto_diagnostic["next_action"], automatic_status)
+                self.assertIn(gate_phase, [item.get("operation") for item in auto_diagnostic.get("uncertain_operations", [])])
+                self.assertFalse((run / "operations" / (gate_phase + "-result.json")).exists())
+                original_probe_tasks = set((run / "operations").glob("recovery-probe-*-recovery-probe-task.json"))
+                gate_marker.touch()
+                blocked = subprocess.run([sys.executable, "-I", "-B", host, "recover", *host_binding,
+                                          outcome["blocker"], "Restored gate dependency"], cwd=self.project,
+                                         capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(0, blocked.returncode, blocked.stdout)
+                self.assertIn("requires a confirmed result", blocked.stderr)
+                self.assertEqual("x", gate_counter.read_text())
+                self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
+                self.assertEqual(original_probe_tasks, set((run / "operations").glob("recovery-probe-*-recovery-probe-task.json")))
+                return
+            self.assertEqual(("gates", "api", "recover"),
+                             (auto_diagnostic["stage"], auto_diagnostic["repo"], auto_diagnostic["next_action"]), automatic_status)
             self.assertEqual(outcome["blocker"], auto_diagnostic["evidence"]["blocker"])
+            receipt = automatic_status["bootstrap_target_receipt"]
+            self.assertEqual(contract, receipt["contract_path"])
+            self.assertEqual(receipt["contract_sha256"], automatic_status["controller_contract_sha256"])
+            host = str(Path(__file__).with_name("bound_recovery_host.py"))
+            host_binding = [json.loads(started.stdout)["bootstrap_dir"], contract, receipt["contract_sha256"], args[args.index("--repositories") + 1],
+                            args[args.index("--read-policy") + 1]]
+            weaker = [*host_binding[:-1], json.dumps({"read_excludes": {}, "inherited_read_policy": None})]
+            rejected = subprocess.run([sys.executable, "-I", "-B", host, "recover", *weaker,
+                                       outcome["blocker"], "Restored gate dependency"], cwd=self.project,
+                                      capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(0, rejected.returncode, rejected.stdout)
+            self.assertIn("policy", rejected.stderr)
+            self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
+            for altered in ([host_binding[0], host_binding[1], "0" * 64, *host_binding[3:]],
+                            [*host_binding[:3], json.dumps([{"id": "api", "path": str(self.project)}]), host_binding[4]],
+                            [str(Path(host_binding[0]).with_name("f" * 64)), *host_binding[1:]]):
+                rejected = subprocess.run([sys.executable, "-I", "-B", host, "recover", *altered,
+                                           outcome["blocker"], "Restored gate dependency"], cwd=self.project,
+                                          capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(0, rejected.returncode, rejected.stdout)
+                self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
             original_config = (run / "operations/supervisor-config.json").read_bytes()
             original_scheduler = (run / "operations/scheduler-start.json").read_bytes()
             original_history = workflow.history(run / "api")
@@ -815,8 +884,14 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             original_baselines = {str(path): path.read_bytes() for path in baseline_dir.rglob("*") if path.is_file()}
             self.assertTrue(original_baselines, "Author first-touch baselines are missing")
             gate_marker.touch()
-            recovery_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover",
-                             "--contract", contract, "--blocker", outcome["blocker"], "--reason", "Restored gate dependency"]
+            unbound = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                "recover", "--contract", contract, "--blocker", outcome["blocker"], "--reason", "Restored gate dependency"],
+                cwd=self.project, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(0, unbound.returncode, unbound.stdout)
+            self.assertIn("binding reconciliation", unbound.stderr)
+            self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
+            recovery_args = [sys.executable, "-I", "-B", host, "recover", *host_binding,
+                             outcome["blocker"], "Restored gate dependency"]
             contention = self.project / "recovery-lock-contended"
             reserved = self.project / "recovery-request-published"
             lock_path = run / "operations/same-run-recovery.lock"
@@ -880,8 +955,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(1, len(after_tasks))
             self.assertEqual(original_history, workflow.history(run / "api"))
             self.assertEqual(original_config, (run / "operations/supervisor-config.json").read_bytes())
-            resume_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
-                           "--contract", contract]
+            resume_args = [sys.executable, "-I", "-B", host, "resume", *host_binding]
             def resume_once(_):
                 return subprocess.run(resume_args, cwd=self.project, capture_output=True, text=True, timeout=60)
             with ThreadPoolExecutor(max_workers=3) as pool:
@@ -942,11 +1016,21 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.assertEqual("valid", workflow.validate_history(contract, "api")["status"])
         if getattr(self, "gate_dependency_recovery", False):
             self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_states.items()))
+            self.assertEqual("protected fixture\n", protected.read_text())
             self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_baselines.items()))
             self.assertEqual(original_scheduler, (run / "operations/scheduler-start.json").read_bytes())
             self.assertEqual("x", recovery_counter.read_text())
             gates_state = next(event for _, _, event in workflow.history(run / "api") if event.get("status") == "gates-passed")
             self.assertEqual([recovery["recovery_path"]], list(gates_state["gate_retry"]["recovery_requests"].values()))
+            retry_bindings = list((run / "operations").glob("auto-gates-*-retry-*-worker-binding.json"))
+            self.assertEqual(1, len(retry_bindings), retry_bindings)
+            identifiers = [after_tasks[0].name.removesuffix("-recovery-probe-task.json"),
+                           retry_bindings[0].name.removesuffix("-worker-binding.json")]
+            verified = subprocess.run([sys.executable, "-I", "-B", host, "verify-policy", *host_binding,
+                                       str(protected), *identifiers], cwd=self.project, capture_output=True,
+                                      text=True, timeout=60)
+            self.assertEqual(0, verified.returncode, verified.stderr)
+            self.assertEqual(identifiers, json.loads(verified.stdout)["workers"])
         if getattr(self, "legacy_shell_gate", False):
             self.assertTrue((run / "completion.json").is_file())
             evidence = list((run / "gates/api").glob("*/gate.tests-record.json"))

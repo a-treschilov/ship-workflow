@@ -578,8 +578,17 @@ observed under the repository locks before source repair. A confirmed unavailabl
 status identifies its observation and `blocker` ID. After the active supervising host has corrected that condition,
 record and observe the same run with the standalone command
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION`.
+This direct command cannot carry the original controller binding and refuses bound observations; it remains usable
+for compatible unbound history. There is not yet a supported public command to recover a bound observation. The
+read-policy limitations above also apply to any direct invocation.
 Repeat it to rejoin a pending observation; a concurrent request joins the same reservation and retains its
-original reason. Each distinct completed unsuccessful correction consumes a run-wide recovery allowance; a
+original reason. For a repository pre-review or gate, starting or rejoining the correction observation and
+authorizing a fresh check require a confirmed result for the original failed check operation. A missing or
+unverified result requires reconciliation even if its process exit and phase artifacts were observed; historical
+audit of already recorded transitions remains available. A possible live or unconfirmed correction operation is
+reported as uncertain alongside its reservation, because a busy lock alone cannot establish its identity. No new
+probe is launched or result finalized until the failed check is reconciled. Each distinct completed unsuccessful
+correction consumes a run-wide recovery allowance; a
 later correction needs a new reason. A confirmed available observation authorizes one new attempt of the exact
 failed check phase, not a passing result. Resume the controller and require the actual checks, review and
 assessment to pass. The original state, failed operation, observations, request and result are sealed in the

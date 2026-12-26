@@ -1489,7 +1489,8 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         diagnose = lambda: diagnosis.attach_budget({**failed, "repo": "api"}, self.contract, gates.workflow,
                                                     gates.journal, gates.runtime)["diagnosis"]
         diagnostic = diagnose()
-        self.assertEqual("recover", diagnostic["next_action"], diagnostic)
+        self.assertEqual("inspect-evidence", diagnostic["next_action"], diagnostic)
+        self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
         self.assertEqual("scheduler-binding", diagnostic["deadline_source"])
         self.assertEqual(deadline.isoformat(), diagnostic["original_deadline_at"])
         self.assertEqual({"used": 0, "limit": 2, "remaining": 2}, diagnose()["budgets"]["recovery_retries"])
@@ -1510,7 +1511,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             time.sleep(.02)
         self.assertEqual("recorded", recovery["status"], recovery)
         diagnostic = diagnose()
-        self.assertEqual("resume", diagnostic["next_action"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertEqual(deadline.isoformat(), diagnostic["original_deadline_at"])
         self.assertEqual({"used": 2, "limit": 2, "remaining": 0}, diagnose()["budgets"]["recovery_retries"])
         completed = self.finish()
@@ -1558,6 +1559,86 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("xx", counter.read_text())
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
+    def exercise_pending_recovery_with_unconfirmed_failed_check(self, kind):
+        marker = self.project / "pending-recovery-service"
+        code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+        self.c[group]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        if kind == "pre-review":
+            self.implemented(code)
+            failed = self.finish_pre_review()
+        else:
+            self.reviewed(code)
+            failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        marker.touch()
+        ledger = gates.load("recovery_ledger")
+        original_observe = ledger.probe.observe
+        def reserve_without_after(*args, **kwargs):
+            if len(args) > 5 and args[5] == "after":
+                return {"status": "running", "operation": "unstarted-test-probe"}
+            return original_observe(*args, **kwargs)
+        with patch.object(ledger.probe, "gates_module", return_value=gates), \
+             patch.object(ledger.probe, "observe", side_effect=reserve_without_after):
+            pending = ledger.recover(self.contract, failed["blocker"], "Restored service")
+        self.assertEqual("running", pending["status"])
+        request = Path(pending["recovery_path"])
+        saved = request.read_bytes()
+        operations = self.run / "operations"
+        tasks = set(operations.glob("recovery-probe-*-recovery-probe-task.json"))
+        original_inspect = gates.journal.inspect_current
+        def lost_result(directory, identifier):
+            if identifier == failed["phase_id"]:
+                return {"status": "uncertain", "process": {"status": "exited"}}
+            return original_inspect(directory, identifier)
+        with patch.object(ledger.probe, "gates_module", return_value=gates), \
+             patch.object(gates.journal, "inspect_current", side_effect=lost_result), \
+             patch.object(ledger.probe, "observe", side_effect=AssertionError("Unexpected after-probe")):
+            with self.assertRaisesRegex(ValueError, "requires a confirmed result"):
+                ledger.recover(self.contract, failed["blocker"], "Restored service")
+        self.assertEqual(saved, request.read_bytes())
+        self.assertEqual(tasks, set(operations.glob("recovery-probe-*-recovery-probe-task.json")))
+        self.assertFalse(list(operations.glob("same-run-recovery-*-result.json")))
+        before, _, _, _ = ledger.observation(Path(self.contract), gates.workflow.contract(self.contract),
+                                              failed["blocker"], "unavailable", workflow=gates.workflow,
+                                              journal=gates.journal, runtime=gates.runtime)
+        after_id = ledger.probe.identifier(before["state_sha256"], before["phase_id"], before["check_id"],
+                                           "after", "Restored service")
+        for observed in ({"status": "running"}, {"status": "running", "binding_status": "unverified"},
+                         {"status": "uncertain", "process": {"status": "unconfirmed"}}):
+            def lost_result_with_live_probe(directory, identifier):
+                return observed if identifier == after_id else lost_result(directory, identifier)
+            with self.subTest(observed=observed), patch.object(ledger.probe, "gates_module", return_value=gates), \
+                 patch.object(gates.journal, "inspect_current", side_effect=lost_result_with_live_probe), \
+                 patch.object(ledger.probe, "observe", side_effect=AssertionError("Unexpected probe dispatch")):
+                joined = ledger.recover(self.contract, failed["blocker"], "Restored service")
+            self.assertEqual(("uncertain", pending["recovery"], after_id),
+                             (joined["status"], joined["recovery"], joined["observation"]["operation"]))
+            self.assertTrue(joined["reconciliation_required"])
+        # A busy operation lock alone cannot prove that its holder is this recovery worker.
+        with (operations / (after_id + ".lock")).open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(ledger.probe, "gates_module", return_value=gates), \
+                 patch.object(gates.journal, "inspect_current", side_effect=lost_result), \
+                 patch.object(ledger.probe, "observe", side_effect=AssertionError("Unexpected probe dispatch")):
+                ambiguous = ledger.recover(self.contract, failed["blocker"], "Restored service")
+        self.assertEqual("uncertain", ambiguous["status"])
+        self.assertTrue(ambiguous["reconciliation_required"])
+        self.assertEqual("running", ambiguous["observation"]["status"])
+        self.assertEqual(saved, request.read_bytes())
+        self.assertEqual(tasks, set(operations.glob("recovery-probe-*-recovery-probe-task.json")))
+
+    def test_pending_gate_recovery_does_not_run_after_failed_result_is_unconfirmed(self):
+        self.exercise_pending_recovery_with_unconfirmed_failed_check("gates")
+
+    def test_pending_pre_review_recovery_does_not_run_after_failed_result_is_unconfirmed(self):
+        self.exercise_pending_recovery_with_unconfirmed_failed_check("pre-review")
+
     def test_recover_cli_continues_failed_pre_review(self):
         marker = self.project / "pre-review-service-available"
         code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
@@ -1581,6 +1662,23 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                 break
             time.sleep(.02)
         self.assertEqual("recorded", recovery["status"], recovery)
+        ledger = gates.load("recovery_ledger")
+        before_task, _, _, _ = ledger.observation(Path(self.contract), gates.workflow.contract(self.contract),
+                                                  failed["blocker"], "unavailable", workflow=gates.workflow,
+                                                  journal=gates.journal, runtime=gates.runtime)
+        original_inspect = gates.journal.inspect_current
+        def lost_failed_result(directory, identifier):
+            if identifier == failed["phase_id"]:
+                return {"status": "uncertain", "process": {"status": "exited"}}
+            return original_inspect(directory, identifier)
+        with patch.object(gates.journal, "inspect_current", side_effect=lost_failed_result):
+            selected = (self.contract, gates.workflow.contract(self.contract), "api", before_task["state_sha256"],
+                        failed["phase_id"])
+            self.assertIsNotNone(ledger.successful(*selected, workflow=gates.workflow, journal=gates.journal,
+                                                    runtime=gates.runtime, live=False))
+            with self.assertRaisesRegex(ValueError, "requires a confirmed result"):
+                ledger.successful(*selected, workflow=gates.workflow, journal=gates.journal, runtime=gates.runtime,
+                                  live=True)
         completed = self.finish_pre_review()
         self.assertEqual("pre-review-passed", completed["status"], completed)
         state = workflow.history(self.run / "api")[-1][2]

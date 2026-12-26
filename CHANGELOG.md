@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Refuse new repository-check recovery observations and fresh retries while the failed check operation lacks a
+  confirmed result; report possible active correction work as uncertain and preserve historical recovery audit.
 - Report recovery history as being updated while its writer holds the lock, including before a request is published;
   a recorded completion remains uncertain until its recovery budget can be audited.
 - Diagnose declared unavailable dependencies in failed repository checks and fix scenarios and support bounded same-run recovery

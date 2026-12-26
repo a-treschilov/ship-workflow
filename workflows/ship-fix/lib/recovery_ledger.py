@@ -20,6 +20,10 @@ def load(name):
 probe = globals().get("_injected_probe") or load("recovery_probe")
 
 
+class UnconfirmedFailedCheck(ValueError):
+    """The failed repository operation has no verified terminal result."""
+
+
 def paths(contract, number):
     root = Path(contract).parent / "operations"
     return (root / ("same-run-recovery-" + str(number) + "-request.json"),
@@ -192,6 +196,20 @@ def history(contract, value, *, workflow, journal, runtime, verify_binding=False
     return result
 
 
+def require_confirmed_check(contract, phase_id, *, journal, runtime):
+    """Do not authorize a fresh empirical check while its failed worker is unconfirmed."""
+    if not phase_id.startswith(("auto-pre-review-", "auto-gates-")):
+        return
+    operations = Path(contract).parent / "operations"
+    journal.validate_identifier(phase_id)
+    suffixes = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                "-stdout", "-stderr", "-worker-binding.json", "-handoff-complete.json", "-handoff-failure.json")
+    runtime.guard(contract, [operations, *(operations / (phase_id + suffix) for suffix in suffixes)])
+    observed = journal.inspect_current(operations, phase_id)
+    if not isinstance(observed, dict) or observed.get("status") != "finished" or observed.get("binding_status") == "unverified":
+        raise UnconfirmedFailedCheck("Failed check operation requires a confirmed result before recovery")
+
+
 def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal, runtime, live, locks_held=False):
     """Find a completed correction for one exact failed phase and return its seals."""
     entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=live)
@@ -221,6 +239,7 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
             record = workflow.guarded_load(record_path, value)
             seals.extend([str(record_path), *record["artifact_hashes"].keys()])
     if live:
+        require_confirmed_check(contract, phase_id, journal=journal, runtime=runtime)
         is_host = phase_id.startswith(("auto-implement-", "auto-review-"))
         with ExitStack() as stack:
             if is_host and not locks_held:
@@ -297,6 +316,7 @@ def _recover(contract_path, blocker, reason, *, gates):
                 task, _, before_path, before_sha = observation(contract, value, blocker, "unavailable",
                                                                workflow=workflow, journal=journal, runtime=runtime,
                                                                verify_binding=True)
+                require_confirmed_check(contract, task["phase_id"], journal=journal, runtime=runtime)
                 live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
                                      task["check_id"], "before")
                 if live.get("status") in {"running", "uncertain", "blocked"}:
@@ -319,6 +339,27 @@ def _recover(contract_path, blocker, reason, *, gates):
                 request_sha = workflow.guarded_sha(request_path, value)
                 outcome = None
             if outcome is None:
+                try:
+                    require_confirmed_check(contract, task["phase_id"], journal=journal, runtime=runtime)
+                except UnconfirmedFailedCheck:
+                    after_id = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"], "after",
+                                                request["reason"])
+                    journal.validate_identifier(after_id)
+                    suffixes = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                                "-stdout", "-stderr", "-worker-binding.json", "-handoff-complete.json", "-handoff-failure.json")
+                    runtime.guard(contract, [operations, *(operations / (after_id + suffix) for suffix in suffixes)])
+                    existing = journal.inspect_current(operations, after_id)
+                    process = existing.get("process") if isinstance(existing, dict) else None
+                    if (isinstance(existing, dict) and (existing.get("status") == "running"
+                            or (existing.get("status") == "uncertain" and isinstance(process, dict)
+                                and process.get("status") != "exited"))):
+                        return {"status": "uncertain", "reason": "Failed check and possible recovery operation require reconciliation",
+                                "blocker": blocker, "recovery": request["number"], "recovery_path": str(request_path),
+                                "result_path": None, "observation": {**existing, "operation": after_id},
+                                "reconciliation_required": True,
+                                "recovery_retries_used": max(len(entries), request["number"]),
+                                "recovery_retries_limit": limit}
+                    raise
                 after = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
                                       task["check_id"], "after", request["reason"])
                 if after.get("status") in {"available", "unavailable", "unverified"}:
