@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Report recovery history as being updated while its writer holds the lock, including before a request is published;
+  a recorded completion remains uncertain until its recovery budget can be audited.
 - Diagnose declared unavailable dependencies in failed repository checks and fix scenarios and support bounded same-run recovery
   after a confirmed correction, retaining the observations and check retry history.
 - Rejoin an unstarted recovery observation after a controller restart while bounding its execution and preserving

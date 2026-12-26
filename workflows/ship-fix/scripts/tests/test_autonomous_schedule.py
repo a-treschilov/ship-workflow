@@ -794,7 +794,7 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(0, status.returncode, status.stderr)
             diagnostic = json.loads(status.stdout)["diagnosis"]
             self.assertEqual(("gates", "api", "recover"),
-                             (diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]))
+                             (diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]), diagnostic)
             self.assertEqual(outcome["blocker"], diagnostic["evidence"]["blocker"])
             self.assertGreater(diagnostic["budgets"]["recovery_retries"]["remaining"], 0)
             automatic = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",

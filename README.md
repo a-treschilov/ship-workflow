@@ -146,6 +146,8 @@ An opted-in contract can also declare a dependency observation for an empirical 
 An unavailable dependency is reported with a blocker ID; after a concrete correction, `ship_run.py recover`
 records and observes it under a separate run-wide allowance before the original check is retried. The retry must
 still pass and its recovery evidence is retained in the run history.
+While a recovery request is being recorded, status reports that the recovery budget is being updated and asks the
+host to observe again; a previously recorded completion remains uncertain until that audit can be performed.
 Concurrent controller starts or resumes join an observed controller; if its control operation is still being
 published, the command reports `uncertain` and preserves the last result for a subsequent status check.
 An exhausted initial-author launch can report the live host-executable condition alongside its retirement evidence;

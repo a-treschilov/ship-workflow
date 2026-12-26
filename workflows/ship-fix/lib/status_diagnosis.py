@@ -684,6 +684,60 @@ def retired_reviewer_snapshot(contract, value, diagnostic, ledger, workflow, jou
             os.close(fd)
 
 
+def recovery_history_snapshot(contract, value, ledger, workflow, journal, runtime, *, bound, observe=None):
+    """Observe the recovery ledger without waiting for or creating its writer lock."""
+    operations = Path(contract).parent / "operations"
+    lock_path = operations / "same-run-recovery.lock"
+    runtime.guard(contract, [operations, lock_path])
+    if not workflow.guarded_exists(operations, value):
+        try:
+            entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
+                                     verify_binding=bound)
+        except (OSError, ValueError, TypeError, KeyError):
+            if workflow.guarded_exists(operations, value):
+                raise BlockingIOError("Recovery history changed during observation")
+            raise
+        if workflow.guarded_exists(operations, value):
+            raise BlockingIOError("Recovery history changed during observation")
+        return entries, observe(entries) if observe else None
+    with workflow.state.open_directory(operations) as directory:
+        try:
+            fd = os.open(lock_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            def ensure_still_absent():
+                try:
+                    os.stat(lock_path.name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                raise BlockingIOError("Recovery history changed during observation")
+            try:
+                entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
+                                         verify_binding=bound)
+            except (OSError, ValueError, TypeError, KeyError):
+                ensure_still_absent()
+                raise
+            ensure_still_absent()
+            if entries:
+                raise ValueError("Recovery serialization lock is missing for recorded requests")
+            return entries, observe(entries) if observe else None
+        try:
+            def verify_lock():
+                descriptor = os.fstat(fd)
+                named = os.stat(lock_path.name, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(descriptor.st_mode) or not os.path.samestat(descriptor, named):
+                    raise ValueError("Recovery serialization lock changed during observation")
+            verify_lock()
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            verify_lock()
+            entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
+                                     verify_binding=bound)
+            observation = observe(entries) if observe else None
+            verify_lock()
+            return entries, observation
+        finally:
+            os.close(fd)
+
+
 def attach_budget(result, contract, workflow, journal=None, runtime=None):
     """Add audited repair budgets when the current repository can be inspected."""
     result = attach(result)
@@ -810,6 +864,19 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             spec = importlib.util.spec_from_file_location("ship_status_recovery_ledger", source)
             ledger = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(ledger)
+            def observe_pending(entries):
+                pending = next((entry for entry in entries if entry[3] is None), None)
+                if not pending:
+                    return None
+                task = pending[5]
+                after_id = ledger.probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"],
+                                                   "after", pending[0]["reason"])
+                operations = Path(contract).parent / "operations"
+                journal.validate_identifier(after_id)
+                names = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                         "-stdout", "-stderr")
+                runtime.guard(contract, [operations, *(operations / (after_id + suffix) for suffix in names)])
+                return after_id, journal.inspect(operations, after_id)
             candidate = (bound and operation_unavailable and
                          diagnostic.get("current_operation", {}).get("status") == "absent" and
                          result.get("status") == "blocked" and diagnostic.get("stage") == "review" and
@@ -832,9 +899,25 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     diagnostic["evidence"]["verified_retirement"] = verified
                     diagnostic.pop("operation_binding_error", None)
                     operation_unavailable = False
+                try:
+                    selected, pending_observation = recovery_history_snapshot(contract, value, ledger, workflow, journal,
+                                                                              runtime, bound=bound, observe=observe_pending)
+                    if selected != entries:
+                        raise BlockingIOError("Recovery history changed during observation")
+                except BlockingIOError:
+                    diagnostic["budget_error"] = "Recovery history is being updated"
+                    diagnostic["next_action"] = "observe"
+                    return finalize(result)
             else:
-                entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
-                                         verify_binding=bound)
+                try:
+                    entries, pending_observation = recovery_history_snapshot(contract, value, ledger, workflow, journal,
+                                                                             runtime, bound=bound, observe=observe_pending)
+                except BlockingIOError:
+                    diagnostic["budget_error"] = "Recovery history is being updated"
+                    diagnostic["next_action"] = "observe"
+                    if result.get("status") == "completed":
+                        diagnostic["completion_conflict"] = True
+                    return finalize(result)
             diagnostic["budgets"]["recovery_retries"] = {"used": len(entries), "limit": limit,
                                                           "remaining": limit - len(entries)}
             blocker = diagnostic["evidence"].get("blocker")
@@ -847,15 +930,7 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                         diagnostic["next_action"] = "inspect-evidence"
                 diagnostic["evidence"]["pending_recovery"] = {"blocker": pending[0]["blocker"],
                                                               "path": str(pending[1])}
-                task = pending[5]
-                after_id = ledger.probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"],
-                                                   "after", pending[0]["reason"])
-                operations = Path(contract).parent / "operations"
-                journal.validate_identifier(after_id)
-                names = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
-                         "-stdout", "-stderr")
-                runtime.guard(contract, [operations, *(operations / (after_id + suffix) for suffix in names)])
-                after = journal.inspect(operations, after_id)
+                after_id, after = pending_observation
                 diagnostic["evidence"]["pending_recovery"].update(operation=after_id, observation=after)
                 if not isinstance(after, dict) or after.get("status") not in {"absent", "running", "finished", "uncertain"}:
                     raise ValueError("Pending recovery operation observation is invalid")

@@ -521,6 +521,10 @@ requires inspection; a live or unconfirmed operation continues to require observ
 If any recovery request remains unresolved, the diagnosis identifies its request and after-observation operation.
 It recommends observation while that operation is live or unconfirmed. Otherwise it recommends inspecting the
 request before resuming or starting recovery for another blocker; a matching request can be rejoined with `recover`.
+While the recovery history lock is held by a writer, diagnosis reports that the recovery budget is being updated
+and recommends observation. A recorded completion is uncertain until that observation can be audited. Status
+does not create the lock when inspecting an older run. A before-observation from an older run can precede this
+lock; if a recovery request was recorded but the lock is missing, diagnosis requires evidence inspection.
 Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
 other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
 status again instead of starting another controller.

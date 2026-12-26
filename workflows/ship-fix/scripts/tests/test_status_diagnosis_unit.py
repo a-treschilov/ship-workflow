@@ -14,6 +14,16 @@ spec.loader.exec_module(diagnosis)
 
 
 class StatusDiagnosisTests(unittest.TestCase):
+    def setUp(self):
+        # These projection tests use mocked filesystems; real locking is exercised by integration tests.
+        def history(contract, value, ledger, workflow, journal, runtime, *, bound, observe=None):
+            entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
+                                     verify_binding=bound)
+            return entries, observe(entries) if observe else None
+        mocked = patch.object(diagnosis, "recovery_history_snapshot", side_effect=history)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
     def test_retired_slice_author_exposes_diagnostic_and_budget(self):
         evidence = {"retirement": "/run/retired.json", "supporting": ["/run/retired.json", "/run/stderr"]}
         result = {"status": "blocked", "stage": "slice-implement", "repo": "api", "slice_id": "a",

@@ -1179,6 +1179,109 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             ledger.recover(self.contract, failed["blocker"], "Dependency corrected")
         self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
 
+    def test_status_observes_recovery_writer_before_its_request_is_published(self):
+        marker = self.project / "dependency-restored"
+        code = ("import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)")
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        diagnosis = gates.load("status_diagnosis")
+        lock_path = self.run / "operations/same-run-recovery.lock"
+        self.assertTrue(lock_path.is_file())
+        # Older before-observations predate creation of this lock.
+        saved = lock_path.with_name("saved-recovery.lock")
+        lock_path.rename(saved)
+        try:
+            legacy = diagnosis.attach_budget(failed, self.contract, gates.workflow, gates.journal, gates.runtime)
+            self.assertEqual(0, legacy["diagnosis"]["budgets"]["recovery_retries"]["used"])
+            self.assertFalse(lock_path.exists(), "Read-only status created a legacy lock")
+            ledger = gates.load("recovery_ledger")
+            value = gates.workflow.contract(self.contract)
+            for raises in (False, True):
+                def start_writer(*args, **kwargs):
+                    lock_path.touch()
+                    if raises:
+                        raise ValueError("Incomplete history")
+                    return [object()]
+                try:
+                    with patch.object(ledger, "history", side_effect=start_writer), self.assertRaises(BlockingIOError):
+                        diagnosis.recovery_history_snapshot(self.contract, value, ledger, gates.workflow,
+                                                            gates.journal, gates.runtime, bound=False)
+                finally:
+                    lock_path.unlink(missing_ok=True)
+        finally:
+            saved.rename(lock_path)
+        marker.touch()
+        ledger = gates.load("recovery_ledger")
+        held, release = threading.Event(), threading.Event()
+        original_history = ledger.history
+        def wait_before_history(*args, **kwargs):
+            held.set()
+            if not release.wait(30):
+                raise TimeoutError("Test did not release recovery writer")
+            return original_history(*args, **kwargs)
+        with patch.object(ledger, "history", side_effect=wait_before_history), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(ledger.recover, self.contract, failed["blocker"], "Restored service")
+            try:
+                self.assertTrue(held.wait(30), "Recovery writer did not reach its locked history read")
+                for result in (failed, {"status": "completed"}):
+                    observed = diagnosis.attach_budget(result, self.contract, gates.workflow, gates.journal, gates.runtime)
+                    self.assertEqual("observe", observed["diagnosis"]["next_action"])
+                    self.assertEqual("Recovery history is being updated", observed["diagnosis"]["budget_error"])
+                    if result["status"] == "completed":
+                        self.assertEqual("uncertain", observed["status"])
+                self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
+            finally:
+                release.set()
+            recovery = pending.result(timeout=30)
+        self.assertEqual(1, recovery["recovery"])
+        held.clear()
+        release.clear()
+        original_observe = ledger.probe.observe
+        def wait_before_after_probe(*args, **kwargs):
+            if len(args) > 5 and args[5] == "after":
+                held.set()
+                if not release.wait(30):
+                    raise TimeoutError("Test did not release pending recovery writer")
+            return original_observe(*args, **kwargs)
+        with patch.object(ledger.probe, "observe", side_effect=wait_before_after_probe), ThreadPoolExecutor(max_workers=1) as pool:
+            joined = pool.submit(ledger.recover, self.contract, failed["blocker"], "Restored service")
+            try:
+                self.assertTrue(held.wait(30), "Recovery writer did not reach its after-observation")
+                observed = diagnosis.attach_budget(failed, self.contract, gates.workflow, gates.journal, gates.runtime)
+                self.assertEqual("observe", observed["diagnosis"]["next_action"])
+                self.assertEqual("Recovery history is being updated", observed["diagnosis"]["budget_error"])
+            finally:
+                release.set()
+            self.assertEqual(1, joined.result(timeout=30)["recovery"])
+        def verify_snapshot_lock(entries):
+            self.assertEqual(1, len(entries))
+            with lock_path.open("r") as contender:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return "observed under lock"
+        _, proof = diagnosis.recovery_history_snapshot(self.contract, gates.workflow.contract(self.contract), ledger,
+                                                        gates.workflow, gates.journal, gates.runtime, bound=False,
+                                                        observe=verify_snapshot_lock)
+        self.assertEqual("observed under lock", proof)
+        observed = diagnosis.attach_budget(failed, self.contract, gates.workflow, gates.journal, gates.runtime)
+        self.assertNotEqual("Recovery history is being updated", observed["diagnosis"].get("budget_error"))
+        self.assertEqual(1, observed["diagnosis"]["budgets"]["recovery_retries"]["used"])
+        lock_path.rename(saved)
+        try:
+            observed = diagnosis.attach_budget(failed, self.contract, gates.workflow, gates.journal, gates.runtime)
+            self.assertIn("Recovery serialization lock is missing", observed["diagnosis"]["budget_error"])
+            self.assertNotEqual("recover", observed["diagnosis"]["next_action"])
+            self.assertFalse(lock_path.exists(), "Read-only status recreated the missing lock")
+        finally:
+            saved.rename(lock_path)
+
     def race_recovery_requests(self, ledger, requests):
         """Hold the winner until the other caller has actually contended for its lock."""
         barrier = threading.Barrier(2)

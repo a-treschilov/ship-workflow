@@ -617,6 +617,10 @@ For opted-in empirical repository checks, `recovery_probe.py` journals bounded b
 observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
 pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.
 Test concurrent requests, exhaustion, unchanged conditions, missing results, deadlines and altered evidence.
+Status takes a nonblocking shared observation of an existing recovery lock while auditing its history and pending
+operation. A busy
+writer prevents the status from claiming a complete budget audit; status does not create an absent lock. This
+snapshot does not authorize publication or resolve replacement of the lock by a non-cooperating process.
 `scenario_recovery_probe.py` applies that journal to the recorded initial or final scenario while holding every
 participant lock. Scenario retry selection and historical selection audit retain both observations and the
 original multi-repository state binding.
