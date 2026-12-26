@@ -29,6 +29,8 @@
   the archive stage or clearing unrelated operation evidence.
 - Bind auto-status observation and budget diagnosis to the same contract and inherited read policy; report a
   failed binding or an unauditable completed result as uncertain.
+- Check the caller's exclusions before loading bootstrap for auto-status, conservatively rejecting ambiguous
+  helper paths and aliases that cannot be checked at that point.
 - Include retirement and worker-diagnostic evidence when pre-intent slice author or repair launches exhaust
   their technical retry budget.
 - Require evidence inspection before resuming or recovering when status cannot audit recovery, repository or

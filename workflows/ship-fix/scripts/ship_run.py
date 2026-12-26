@@ -11,8 +11,159 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import stat
 import sys
+import unicodedata
+
+
+def guard_initial_imports(repositories, read_policy):
+    """Reject policy intersections before loading any project bootstrap module.
+
+    This conservative precheck refuses symlinked policy roots and helper paths;
+    the full guarded resolver becomes available only after bootstrap is imported.
+    """
+    if not isinstance(repositories, list) or not repositories or not isinstance(read_policy, dict) or set(read_policy) != {
+            "read_excludes", "inherited_read_policy"}:
+        raise ValueError("Explicit repositories and read policy are required")
+
+    def relative(value):
+        if not isinstance(value, str) or not value:
+            raise ValueError("Invalid repository or read_excludes path")
+        path = PurePosixPath(value)
+        if (path.is_absolute() or ".." in path.parts or ".git" in path.parts
+                or str(path) != value or value == "."):
+            raise ValueError("Invalid repository or read_excludes path")
+
+    def absolute(value):
+        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError("Invalid repository path")
+
+    roots = {}
+    for item in repositories:
+        if (not isinstance(item, dict) or set(item) != {"id", "path"}
+                or not isinstance(item["id"], str) or not isinstance(item["path"], str)
+                or item["id"] in roots):
+            raise ValueError("Invalid repository mapping")
+        relative(item["id"])
+        absolute(item["path"])
+        roots[item["id"]] = item["path"]
+    exclusions = []
+
+    def collect(mapping, excluded):
+        if not isinstance(mapping, dict) or not isinstance(excluded, dict):
+            raise ValueError("Invalid read_excludes")
+        for name, root in mapping.items():
+            relative(name)
+            absolute(root)
+        for name, entries in excluded.items():
+            root = mapping.get(name)
+            if not isinstance(root, str) or not Path(root).is_absolute() or ".." in Path(root).parts:
+                raise ValueError("Invalid read_excludes repository")
+            if not isinstance(entries, list):
+                raise ValueError("Invalid read_excludes")
+            for entry in entries:
+                relative(entry)
+                exclusions.append((Path(root), Path(root) / entry))
+
+    collect(roots, read_policy["read_excludes"])
+    inherited = read_policy["inherited_read_policy"]
+    if inherited is not None:
+        if not isinstance(inherited, dict) or set(inherited) != {"repo_paths", "read_excludes"}:
+            raise ValueError("Invalid inherited read policy")
+        collect(inherited["repo_paths"], inherited["read_excludes"])
+    if not exclusions:
+        return
+
+    def key(path):
+        parts = path.parts
+        return ("/", *(unicodedata.normalize("NFD", part).casefold() for part in parts[1:]))
+
+    def guard(path, *, scope=False):
+        candidate = key(path)
+        for root, excluded in exclusions:
+            protected = key(excluded)
+            common = min(len(candidate), len(protected))
+            if candidate[:common] == protected[:common] and (scope or len(candidate) >= len(protected)):
+                raise ValueError("Path intersects read_excludes")
+            suffix = tuple(unicodedata.normalize("NFD", part).casefold()
+                           for part in excluded.relative_to(root).parts)
+            if len(candidate) >= len(suffix) and candidate[-len(suffix):] == suffix:
+                raise ValueError("Path may intersect read_excludes through an alias")
+
+    def directory(path):
+        path = Path(path)
+        if not path.is_absolute():
+            raise ValueError("Absolute helper and policy paths are required")
+        fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        current = Path(path.anchor)
+        trace = [(current, os.fstat(fd))]
+        try:
+            for part in path.parts[1:]:
+                current /= part
+                guard(current)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+                trace.append((current, os.fstat(fd)))
+            return fd, trace
+        except BaseException:
+            os.close(fd)
+            raise
+
+    roots = []
+    for root, excluded in exclusions:
+        fd, trace = directory(root)
+        os.close(fd)
+        roots.append((root, excluded, trace))
+    # A symlink in an exclusion's parent can name a helper through a different
+    # path. Inspect only parents: the excluded entry itself remains unopened.
+    for _, excluded in exclusions:
+        try:
+            fd, _ = directory(excluded.parent)
+        except FileNotFoundError:
+            continue
+        os.close(fd)
+    entrypoint = Path(__file__).absolute()
+    installation = entrypoint.parent.parent
+    for tree in (installation / "lib", installation / "scripts"):
+        guard(tree, scope=True)
+        fd, trace = directory(tree)
+        try:
+            for root, excluded, root_trace in roots:
+                for root_prefix, root_stat in root_trace:
+                    for tree_prefix, tree_stat in trace:
+                        if not os.path.samestat(root_stat, tree_stat):
+                            continue
+                        protected = key(Path("/") / root.relative_to(root_prefix) / excluded.relative_to(root))
+                        candidate = key(Path("/") / tree.relative_to(tree_prefix))
+                        common = min(len(protected), len(candidate))
+                        if protected[:common] == candidate[:common]:
+                            raise ValueError("Helper tree intersects read_excludes through an alias")
+            if tree == entrypoint.parent and not stat.S_ISREG(os.stat(entrypoint.name, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise ValueError("Symlinked entry point requires reconciliation")
+            for name in os.listdir(fd):
+                if any(unicodedata.normalize("NFD", name).casefold()
+                       == unicodedata.normalize("NFD", excluded.name).casefold() for _, excluded in exclusions):
+                    raise ValueError("Helper name may intersect read_excludes through an alias")
+                if name.casefold().endswith(".py") and stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise ValueError("Symlinked helper modules require reconciliation")
+                if name.casefold() == "__pycache__":
+                    cache = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        for item in os.listdir(cache):
+                            if any(unicodedata.normalize("NFD", item).casefold()
+                                   == unicodedata.normalize("NFD", excluded.name).casefold()
+                                   for _, excluded in exclusions):
+                                raise ValueError("Helper bytecode may intersect read_excludes through an alias")
+                            if item.casefold().endswith(".pyc") and stat.S_ISLNK(
+                                    os.stat(item, dir_fd=cache, follow_symlinks=False).st_mode):
+                                raise ValueError("Symlinked helper bytecode requires reconciliation")
+                    finally:
+                        os.close(cache)
+        finally:
+            os.close(fd)
 
 
 def supervisor_module():
@@ -528,6 +679,7 @@ def main(argv=None, *, prepared_callback=None):
     args = parser().parse_args(argv)
     if args.command == "auto-status":
         repositories, read_policy = json.loads(args.repositories), json.loads(args.read_policy)
+        guard_initial_imports(repositories, read_policy)
         bootstrap = bootstrap_module()
         result = bootstrap.status(Path.cwd().resolve(), args.bootstrap_dir, repositories, read_policy)
         diagnosis = None

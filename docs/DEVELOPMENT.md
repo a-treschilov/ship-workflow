@@ -540,13 +540,14 @@ policies, rejects immediate Python module symlinks and reports enumeration failu
 or diagnosis, and avoids that load after a controller observation error. The directory-wide guard conservatively
 blocks even an unrelated excluded helper; refine it only with a complete and independently verified import
 dependency graph.
-However, it still imports bootstrap and its dependencies before reading the caller's policy. An exclusion covering
-one of those files can therefore be violated. Do not merge this experiment until all transitive imports are guarded
-before they occur and tests cover both policy sources and the failure path. Two expected-failure tests expose the
-early bootstrap import for caller and inherited exclusions. A future entry point needs a policy guard available
-before it opens any bundled module, with guarded resolution of aliases and symlink targets; if it cannot establish
-that the initial import and all transitive reads are allowed, it must stop without loading them. Merely checking
-the policy after importing the guard does not satisfy this requirement. Hash checks before and after diagnosis
+Before importing bootstrap, `auto-status` now checks the supplied policy against both helper trees using a
+conservative preliminary guard. It rejects symlinked policy roots and helper paths, including otherwise permitted
+ones, rather than resolving them at this early stage. It also rejects potentially aliased path suffixes, so an
+unrelated exclusion such as `scripts` can prevent observation. This guard runs inside `ship_run.py`, which Python already
+opened before receiving the policy. A policy excluding the entry point itself therefore requires an earlier host
+boundary; the guard cannot retroactively protect that read. Do not merge this experiment until the entry point and
+all transitive imports are covered by an independently established policy boundary and replacement races are
+addressed. Hash checks before and after diagnosis
 also do not exclude an uncooperative transient
 replacement; the stronger replacement-excluding boundary described below is still required.
 Status may reconcile a stale phase observation only against a currently inspected operation with its original

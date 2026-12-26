@@ -122,7 +122,6 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                 with self.assertRaisesRegex(PermissionError, "cannot enumerate"):
                     bootstrap.guard_helper_imports(policies)
 
-    @unittest.expectedFailure
     def test_auto_status_must_guard_bootstrap_import_against_caller_exclusion(self):
         runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
         repositories = [{"id": "helpers", "path": str(Path(bootstrap.__file__).parent)}]
@@ -132,18 +131,120 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         with patch.object(runner, "bootstrap_module", side_effect=AssertionError("bootstrap was imported")):
             with self.assertRaisesRegex(ValueError, "read_excludes"):
                 runner.main(args)
+            data_alias = Path("/System/Volumes/Data") / Path(bootstrap.__file__).parent.relative_to("/")
+            if data_alias.is_dir() and os.path.samefile(data_alias, Path(bootstrap.__file__).parent):
+                repositories[0]["path"] = str(data_alias)
+                args[args.index("--repositories") + 1] = json.dumps(repositories)
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    runner.main(args)
 
-    @unittest.expectedFailure
+    def test_auto_status_rejects_malformed_repository_mapping_before_import(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        for repositories in ([], [{"id": "", "path": str(self.project)}],
+                             [{"id": "api", "path": "relative"}]):
+            args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps(repositories),
+                    "--read-policy", json.dumps(policy)]
+            with self.subTest(repositories=repositories), patch.object(runner, "bootstrap_module") as loader:
+                with self.assertRaises(ValueError):
+                    runner.main(args)
+                loader.assert_not_called()
+
+    def test_auto_status_rejects_exclusion_with_symlinked_parent_before_import(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        alias = self.project / "helper-alias"
+        alias.symlink_to(Path(bootstrap.__file__).parent, target_is_directory=True)
+        repositories = [{"id": "api", "path": str(self.project)}]
+        for origin in ("caller", "inherited"):
+            declaration = {"repo_paths": {"api": str(self.project)},
+                           "read_excludes": {"api": ["helper-alias/autonomous_bootstrap.py"]}}
+            policy = {"read_excludes": declaration["read_excludes"] if origin == "caller" else {},
+                      "inherited_read_policy": declaration if origin == "inherited" else None}
+            args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps(repositories),
+                    "--read-policy", json.dumps(policy)]
+            with self.subTest(origin=origin), patch.object(runner, "bootstrap_module") as loader:
+                with self.assertRaises((ValueError, OSError)):
+                    runner.main(args)
+                loader.assert_not_called()
+        excluded = self.project / "private"
+        excluded.mkdir()
+        (excluded / "autonomous_bootstrap.py").symlink_to(Path(bootstrap.__file__))
+        policy = {"read_excludes": {"api": ["private/autonomous_bootstrap.py"]}, "inherited_read_policy": None}
+        args[-1] = json.dumps(policy)
+        with patch.object(runner, "bootstrap_module") as loader:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.main(args)
+            loader.assert_not_called()
+
     def test_auto_status_must_guard_bootstrap_import_against_inherited_exclusion(self):
         runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
         inherited = {"repo_paths": {"helpers": str(Path(bootstrap.__file__).parent)},
                      "read_excludes": {"helpers": ["autonomous_bootstrap.py"]}}
         policy = {"read_excludes": {}, "inherited_read_policy": inherited}
-        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", "[]",
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps([{"id": "api", "path": str(self.project)}]),
                 "--read-policy", json.dumps(policy)]
         with patch.object(runner, "bootstrap_module", side_effect=AssertionError("bootstrap was imported")):
             with self.assertRaisesRegex(ValueError, "read_excludes"):
                 runner.main(args)
+            inherited["repo_paths"]["helpers"] = "//" + str(Path(bootstrap.__file__).parent).lstrip("/")
+            args[-1] = json.dumps(policy)
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.main(args)
+            data_alias = Path("/System/Volumes/Data") / Path(bootstrap.__file__).parent.relative_to("/")
+            if data_alias.is_dir() and os.path.samefile(data_alias, Path(bootstrap.__file__).parent):
+                inherited["repo_paths"]["helpers"] = str(data_alias)
+                args[-1] = json.dumps(policy)
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    runner.main(args)
+
+    def test_initial_import_guard_refuses_aliases_and_symlinked_helpers(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        installation = self.project / "fixture-install"
+        library, scripts = installation / "lib", installation / "scripts"
+        library.mkdir(parents=True)
+        scripts.mkdir()
+        (scripts / "ship_run.py").write_text("pass")
+        helper = library / "module.py"
+        helper.write_text("pass")
+        policy = {"read_excludes": {"helpers": ["MODULE.PY"]}, "inherited_read_policy": None}
+        with patch.object(runner, "__file__", str(scripts / "ship_run.py")):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.guard_initial_imports([{"id": "helpers", "path": str(library)}], policy)
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                runner.guard_initial_imports([{"id": "helpers", "path": "//" + str(library).lstrip("/")}], policy)
+            alias = self.project / "library-alias"
+            alias.symlink_to(library, target_is_directory=True)
+            with self.assertRaises(OSError):
+                runner.guard_initial_imports([{"id": "helpers", "path": str(alias)}], policy)
+            policy = {"read_excludes": {"helpers": ["unrelated"]}, "inherited_read_policy": None}
+            external = self.project / "external"
+            external.mkdir()
+            helper.unlink()
+            helper.symlink_to(self.project / "target.py")
+            with self.assertRaisesRegex(ValueError, "Symlinked helper"):
+                runner.guard_initial_imports([{"id": "helpers", "path": str(external)}], policy)
+            helper.unlink()
+            uppercase = library / "module.PY"
+            uppercase.symlink_to(self.project / "target.py")
+            with self.assertRaisesRegex(ValueError, "Symlinked helper"):
+                runner.guard_initial_imports([{"id": "helpers", "path": str(external)}], policy)
+            uppercase.unlink()
+            cache = library / "__pycache__"
+            cache.symlink_to(external, target_is_directory=True)
+            with self.assertRaises(OSError):
+                runner.guard_initial_imports([{"id": "helpers", "path": str(external)}], policy)
+            cache.unlink()
+            cache.mkdir()
+            (cache / "module.cpython-314.pyc").symlink_to(self.project / "target.py")
+            with self.assertRaisesRegex(ValueError, "Symlinked helper bytecode"):
+                runner.guard_initial_imports([{"id": "helpers", "path": str(external)}], policy)
+            (cache / "module.cpython-314.pyc").unlink()
+            self.assertIsNone(runner.guard_initial_imports([{"id": "helpers", "path": str(external)}], policy))
+            alias_entry = scripts / "runner"
+            alias_entry.symlink_to(self.project / "target.py")
+            with patch.object(runner, "__file__", str(alias_entry)):
+                with self.assertRaisesRegex(ValueError, "Symlinked entry point"):
+                    runner.guard_initial_imports([{"id": "helpers", "path": str(external)}], policy)
 
     def test_auto_status_never_rebinds_after_observation_or_diagnosis_failure(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
@@ -152,7 +253,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         expected = hashlib.sha256(contract.read_bytes()).hexdigest()
         runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
         diagnosis = supervisor.load("status_diagnosis")
-        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", json.dumps([{"id": "api", "path": str(self.project)}]),
                 "--read-policy", json.dumps({"read_excludes": {}, "inherited_read_policy": None})]
         fake_supervisor = SimpleNamespace(load=lambda _: diagnosis, workflow=supervisor.workflow,
                                           journal=supervisor.journal, runtime=supervisor.runtime)
@@ -402,11 +503,16 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                 if origin == "observation-error":
                     result["controller_observation_error"] = "unverified contract"
                 policy = {"read_excludes": {}, "inherited_read_policy": restriction if origin == "inherited" else None}
-                args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+                args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", json.dumps([{"id": "api", "path": str(self.project)}]),
                         "--read-policy", json.dumps(policy)]
                 with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
                      patch.object(bootstrap, "status", return_value=result), \
                      patch.object(runner, "supervisor_module") as supervisor_loader:
+                    if origin == "inherited":
+                        with self.assertRaisesRegex(ValueError, "read_excludes"):
+                            runner.main(args)
+                        supervisor_loader.assert_not_called()
+                        continue
                     observed = runner.main(args)
                 self.assertEqual("uncertain", observed["status"])
                 self.assertEqual("inspect-evidence", observed["diagnosis"]["next_action"])
@@ -416,7 +522,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         result = {"status": "completed", "contract_path": str(contract),
                   "controller_contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()}
         policy = {"read_excludes": {}, "inherited_read_policy": None}
-        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", json.dumps([{"id": "api", "path": str(self.project)}]),
                 "--read-policy", json.dumps(policy)]
         with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
              patch.object(bootstrap, "status", return_value=result), \
@@ -446,7 +552,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                       "status": "uncertain", "last_result": {"status": "running", "stage": "gates",
                                                                     "repo": "api", "phase_id": "gate-1"}}}]}
         policy = {"read_excludes": {}, "inherited_read_policy": None}
-        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", "[]",
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps([{"id": "api", "path": str(self.project)}]),
                 "--read-policy", json.dumps(policy)]
         with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
              patch.object(bootstrap, "status", return_value=result), \
@@ -481,7 +587,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         result = {"status": "completed", "contract_path": str(contract),
                   "controller_contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()}
         policy = {"read_excludes": {}, "inherited_read_policy": None}
-        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", "[]",
+        args = ["auto-status", "--bootstrap-dir", str(contract.parent), "--repositories", json.dumps([{"id": "api", "path": str(self.project)}]),
                 "--read-policy", json.dumps(policy)]
         for error in (ImportError("missing"), SyntaxError("invalid")):
             with self.subTest(error=type(error).__name__, phase="observation"), \
@@ -1608,6 +1714,9 @@ def load_tests(loader, tests, pattern):
                                BootstrapPreintentRetryTests("test_helper_import_guard_rejects_permitted_symlink_and_scan_failure"),
                                BootstrapPreintentRetryTests("test_auto_status_must_guard_bootstrap_import_against_caller_exclusion"),
                                BootstrapPreintentRetryTests("test_auto_status_must_guard_bootstrap_import_against_inherited_exclusion"),
+                               BootstrapPreintentRetryTests("test_auto_status_rejects_malformed_repository_mapping_before_import"),
+                               BootstrapPreintentRetryTests("test_auto_status_rejects_exclusion_with_symlinked_parent_before_import"),
+                               BootstrapPreintentRetryTests("test_initial_import_guard_refuses_aliases_and_symlinked_helpers"),
                                BootstrapPreintentRetryTests("test_auto_status_never_rebinds_after_observation_or_diagnosis_failure"),
                                BootstrapPreintentRetryTests("test_auto_status_guards_diagnosis_import_before_loading_it"),
                                BootstrapPreintentRetryTests("test_auto_status_fallback_retains_multiple_active_attempts"),
