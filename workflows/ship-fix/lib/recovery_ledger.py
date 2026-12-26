@@ -349,10 +349,7 @@ def _recover(contract_path, blocker, reason, *, gates):
                                 "-stdout", "-stderr", "-worker-binding.json", "-handoff-complete.json", "-handoff-failure.json")
                     runtime.guard(contract, [operations, *(operations / (after_id + suffix) for suffix in suffixes)])
                     existing = journal.inspect_current(operations, after_id)
-                    process = existing.get("process") if isinstance(existing, dict) else None
-                    if (isinstance(existing, dict) and (existing.get("status") == "running"
-                            or (existing.get("status") == "uncertain" and isinstance(process, dict)
-                                and process.get("status") != "exited"))):
+                    if isinstance(existing, dict) and existing.get("status") in {"running", "uncertain"}:
                         return {"status": "uncertain", "reason": "Failed check and possible recovery operation require reconciliation",
                                 "blocker": blocker, "recovery": request["number"], "recovery_path": str(request_path),
                                 "result_path": None, "observation": {**existing, "operation": after_id},

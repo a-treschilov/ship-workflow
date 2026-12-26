@@ -1610,7 +1610,10 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         after_id = ledger.probe.identifier(before["state_sha256"], before["phase_id"], before["check_id"],
                                            "after", "Restored service")
         for observed in ({"status": "running"}, {"status": "running", "binding_status": "unverified"},
-                         {"status": "uncertain", "process": {"status": "unconfirmed"}}):
+                         {"status": "uncertain", "process": {"status": "unconfirmed"}},
+                         {"status": "uncertain", "process": {"status": "exited"}},
+                         {"status": "uncertain", "binding_status": "unverified", "observation": {
+                             "status": "uncertain", "process": {"status": "unconfirmed"}}}):
             def lost_result_with_live_probe(directory, identifier):
                 return observed if identifier == after_id else lost_result(directory, identifier)
             with self.subTest(observed=observed), patch.object(ledger.probe, "gates_module", return_value=gates), \
@@ -1620,6 +1623,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             self.assertEqual(("uncertain", pending["recovery"], after_id),
                              (joined["status"], joined["recovery"], joined["observation"]["operation"]))
             self.assertTrue(joined["reconciliation_required"])
+            self.assertEqual(observed, {key: value for key, value in joined["observation"].items() if key != "operation"})
         # A busy operation lock alone cannot prove that its holder is this recovery worker.
         with (operations / (after_id + ".lock")).open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
