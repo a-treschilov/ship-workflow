@@ -6,7 +6,7 @@ import importlib.util
 import json
 import os
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -66,6 +66,11 @@ class ReviewPreintentRetryTests(AgentReviewTests):
                                "started_at": datetime.now(timezone.utc).isoformat()})
         self.ready()
         self.implement()
+        policy = ((str(self.repo.resolve()), ("protected-fixture",)),)
+        selected = workflow.sha(self.contract)
+        binding = workflow.state.controller_binding.scope(self.contract, policy, selected)
+        binding.__enter__()
+        self.addCleanup(binding.__exit__, None, None, None)
         (self.run / "operations").mkdir(exist_ok=True)
         original_deadline = autonomous_review.load("autonomous_schedule").binding(
             Path(self.contract), self.c, datetime.now(timezone.utc))
@@ -80,6 +85,11 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         launch = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
                   "stdin_sha256": hashlib.sha256(task["prompt"].encode()).hexdigest(), "locks": task["locks"],
                   "policy_contract": task["contract_path"]}
+        current = workflow.state.controller_binding.current()
+        binding_record = autonomous_review.journal.worker_binding_record(identifier, current)
+        autonomous_review.journal.publish(operations / (identifier + "-worker-binding.json"), binding_record,
+                                          policy_contract=self.contract)
+        launch["worker_binding_sha256"] = autonomous_review.journal.worker_binding_record_hash(binding_record)
         (operations / (identifier + "-worker-request.json")).write_text(json.dumps(launch))
         (operations / (identifier + "-worker-stderr")).write_text("review worker failed before intent")
         deadline = time.monotonic() + 120
@@ -115,6 +125,154 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         status = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
                                          autonomous_review.journal, autonomous_review.phase.agent_operation.runtime_access)
         self.assertEqual("recover", status["diagnosis"]["next_action"], status)
+        self.assertEqual(result["diagnostic"]["retirement_evidence"]["path"],
+                         status["diagnosis"]["evidence"]["verified_retirement"]["path"])
+        ledger_lock = operations / "same-run-recovery.lock"
+        original_lock_mode = ledger_lock.stat().st_mode & 0o777
+        original_run_mode = self.run.stat().st_mode & 0o777
+        original_operations_mode = operations.stat().st_mode & 0o777
+        try:
+            ledger_lock.chmod(0o444)
+            operations.chmod(0o555)
+            self.run.chmod(0o555)
+            readonly = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                               autonomous_review.journal, runtime)
+            self.assertEqual("recover", readonly["diagnosis"]["next_action"], readonly)
+        finally:
+            self.run.chmod(original_run_mode)
+            operations.chmod(original_operations_mode)
+            ledger_lock.chmod(original_lock_mode)
+        moved_lock = operations / "saved-recovery.lock"
+        ledger_lock.rename(moved_lock)
+        try:
+            missing = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                              autonomous_review.journal, runtime)
+            self.assertEqual("inspect-evidence", missing["diagnosis"]["next_action"], missing)
+            self.assertFalse(ledger_lock.exists())
+            os.mkfifo(ledger_lock)
+            try:
+                malformed = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract,
+                                                    workflow, autonomous_review.journal, runtime)
+                self.assertEqual("inspect-evidence", malformed["diagnosis"]["next_action"], malformed)
+                self.assertIn("not a regular file", malformed["diagnosis"]["budget_error"])
+                ledger = autonomous_review.load("recovery_ledger")
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    ledger.recover(self.contract, blocker, "Restored reviewer host executable")
+            finally:
+                ledger_lock.unlink()
+            before_intents = sorted(path.name for path in operations.glob("*-intent.json"))
+            prior_observation = result["dependency_observation"]["sha256"]
+            revisited = autonomous_review.advance(*args)
+            self.assertEqual("unavailable", revisited["dependency_observation"]["status"], revisited)
+            self.assertEqual(prior_observation, revisited["dependency_observation"]["sha256"])
+            self.assertEqual(before_intents, sorted(path.name for path in operations.glob("*-intent.json")))
+            self.assertTrue(ledger_lock.is_file())
+            upgraded = diagnosis.attach_budget({**revisited, "repo": "api", "stage": "review"}, self.contract,
+                                               workflow, autonomous_review.journal, runtime)
+            self.assertEqual("recover", upgraded["diagnosis"]["next_action"], upgraded)
+        finally:
+            if ledger_lock.exists():
+                ledger_lock.unlink()
+            moved_lock.rename(ledger_lock)
+        runner_path = Path(autonomous_review.__file__).parent.parent / "scripts" / "ship_run.py"
+        runner_spec = importlib.util.spec_from_file_location("test_reviewer_status_runner", runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        bootstrap = autonomous_review.load("autonomous_bootstrap")
+        bootstrap_result = {**result, "repo": "api", "stage": "review", "contract_path": self.contract,
+                            "controller_contract_sha256": selected}
+        auto_args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories",
+                     json.dumps([{"id": "api", "path": str(self.repo)}]), "--read-policy",
+                     json.dumps({"read_excludes": {"api": ["protected-fixture"]}, "inherited_read_policy": None})]
+        token = workflow.state.controller_binding._current.set(None)
+        try:
+            with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+                    patch.object(bootstrap, "status", return_value=bootstrap_result):
+                auto_status = runner.main(auto_args)
+        finally:
+            workflow.state.controller_binding._current.reset(token)
+        self.assertEqual("recover", auto_status["diagnosis"]["next_action"], auto_status)
+        with patch.object(workflow.state.controller_binding, "current", return_value=None):
+            unbound = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                              autonomous_review.journal, runtime)
+        self.assertEqual("inspect-evidence", unbound["diagnosis"]["next_action"])
+        with (operations / (identifier + ".lock")).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            running = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                              autonomous_review.journal, runtime)
+        self.assertEqual("observe", running["diagnosis"]["next_action"])
+        probe_task = json.loads((operations / (blocker + "-recovery-probe-task.json")).read_text())
+        repo_lock = Path(probe_task["locks"][0]["path"])
+        moved_repo_lock = repo_lock.with_name(repo_lock.name + ".test-saved")
+        repo_lock.rename(moved_repo_lock)
+        try:
+            missing_repo = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract,
+                                                   workflow, autonomous_review.journal, runtime)
+            self.assertEqual("inspect-evidence", missing_repo["diagnosis"]["next_action"], missing_repo)
+            self.assertFalse(repo_lock.exists())
+        finally:
+            moved_repo_lock.rename(repo_lock)
+        with Path(probe_task["locks"][0]["path"]).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            locked = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                             autonomous_review.journal, runtime)
+        self.assertEqual("observe", locked["diagnosis"]["next_action"], locked)
+        with ledger_lock.open("r") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            concurrent = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                                 autonomous_review.journal, runtime)
+        self.assertEqual("observe", concurrent["diagnosis"]["next_action"], concurrent)
+        class AfterDeadline(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(timezone.utc) + timedelta(days=2)
+        with patch.object(diagnosis, "datetime", AfterDeadline), patch.object(
+                autonomous_review.journal, "autonomous_deadline",
+                return_value=AfterDeadline.fromtimestamp(original_deadline.timestamp(), timezone.utc)), patch.object(
+                diagnosis, "acquire_status_repository_locks", side_effect=AssertionError("lock was attempted")):
+            expired = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                              autonomous_review.journal, runtime)
+        self.assertTrue(expired["diagnosis"]["deadline_expired"])
+        self.assertEqual("inspect-evidence", expired["diagnosis"]["next_action"], expired)
+        class DuringWait(datetime):
+            calls = 0
+            @classmethod
+            def now(cls, tz=None):
+                cls.calls += 1
+                return datetime.now(timezone.utc) + (timedelta(days=2) if cls.calls > 1 else timedelta())
+        with patch.object(diagnosis, "datetime", DuringWait), patch.object(
+                autonomous_review.journal, "autonomous_deadline",
+                return_value=DuringWait.fromtimestamp(original_deadline.timestamp(), timezone.utc)), patch.object(
+                diagnosis, "acquire_status_repository_locks", side_effect=TimeoutError("lock wait expired")):
+            expired_wait = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract,
+                                                   workflow, autonomous_review.journal, runtime)
+        self.assertTrue(expired_wait["diagnosis"]["deadline_expired"])
+        self.assertEqual("inspect-evidence", expired_wait["diagnosis"]["next_action"], expired_wait)
+        self.assertIn("lock wait expired", expired_wait["diagnosis"]["retirement_verification_error"])
+        retired = Path(result["diagnostic"]["retirement_evidence"]["path"])
+        original_retired = retired.read_bytes()
+        acquire = diagnosis.acquire_status_repository_locks
+        def change_during_lock(*args, **kwargs):
+            with ledger_lock.open("r") as competing:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            descriptors = acquire(*args, **kwargs)
+            retired.write_bytes(original_retired + b" ")
+            return descriptors
+        try:
+            with patch.object(diagnosis, "acquire_status_repository_locks", side_effect=change_during_lock):
+                raced = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract,
+                                                workflow, autonomous_review.journal, runtime)
+            self.assertEqual("inspect-evidence", raced["diagnosis"]["next_action"], raced)
+        finally:
+            retired.write_bytes(original_retired)
+        try:
+            retired.write_bytes(original_retired + b" ")
+            changed = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                              autonomous_review.journal, runtime)
+            self.assertEqual("inspect-evidence", changed["diagnosis"]["next_action"])
+        finally:
+            retired.write_bytes(original_retired)
         self.assertEqual("scheduler-binding", status["diagnosis"]["deadline_source"])
         self.assertEqual(original_deadline.isoformat(), status["diagnosis"]["original_deadline_at"])
         self.assertEqual({"used": 0, "limit": 1, "remaining": 1}, status["diagnosis"]["budgets"]["recovery_retries"])
@@ -125,6 +283,33 @@ class ReviewPreintentRetryTests(AgentReviewTests):
             recovered = ledger.recover(self.contract, blocker, "Restored reviewer host executable")
             time.sleep(.02)
         self.assertEqual("recorded", recovered["status"], recovered)
+        after = recovered["observation"]["operation"]
+        different_policy = ((str(self.repo.resolve()), ("another-protection",)),)
+        with workflow.state.controller_binding.scope(self.contract, different_policy, selected):
+            value = workflow.contract(self.contract)
+            ledger.observation(Path(self.contract), value, after, "available", workflow=workflow,
+                               journal=autonomous_review.journal, runtime=runtime)
+            with self.assertRaisesRegex(ValueError, "binding reconciliation"):
+                ledger.observation(Path(self.contract), value, after, "available", workflow=workflow,
+                                   journal=autonomous_review.journal, runtime=runtime, verify_binding=True)
+        after_binding = operations / (after + "-worker-binding.json")
+        after_launch = operations / (after + "-worker-request.json")
+        original_after_binding = after_binding.read_bytes()
+        original_after_launch = after_launch.read_bytes()
+        try:
+            different = {**workflow.state.controller_binding.current(),
+                         "inherited_policy": ((str(self.repo.resolve()), ("different-protection",)),)}
+            different_record = autonomous_review.journal.worker_binding_record(after, different)
+            after_binding.write_text(json.dumps(different_record, sort_keys=True, ensure_ascii=True) + "\n")
+            different_launch = json.loads(original_after_launch)
+            different_launch["worker_binding_sha256"] = autonomous_review.journal.worker_binding_record_hash(different_record)
+            after_launch.write_text(json.dumps(different_launch, sort_keys=True, ensure_ascii=True) + "\n")
+            invalid = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
+                                              autonomous_review.journal, runtime)
+            self.assertEqual("inspect-evidence", invalid["diagnosis"]["next_action"], invalid)
+        finally:
+            after_binding.write_bytes(original_after_binding)
+            after_launch.write_bytes(original_after_launch)
         value = workflow.contract(self.contract)
         module = Path(autonomous_review.__file__).with_name("reviewer_recovery_probe.py")
         inherited = workflow.with_read_policy(value, ((str(module.parent), (module.name,)),))

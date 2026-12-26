@@ -44,6 +44,8 @@
   second attempt that could race a controller already launched by the first.
 - Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
 - Report the same diagnostic for an exhausted repository reviewer's retired pre-intent launch.
+- Recommend recovery for a retired reviewer only after confirming its bound launch and host observation; keep
+  observing when the necessary locks are busy and respect the original deadline.
 - Permit a separately observed reviewer host correction to resume the same independent review within the shared
   recovery allowance and retain its evidence in the resulting review history.
 - Permit a separately observed host-executable correction to resume that initial author within the shared recovery

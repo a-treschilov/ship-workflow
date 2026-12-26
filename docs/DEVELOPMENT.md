@@ -603,9 +603,16 @@ The internal dependency-recovery ledger also accepts that policy and hash. Live 
 matching worker bindings for the recorded observations, including an already published result; historical audits
 continue to validate the original sealed evidence. A caller must guard imports before invoking this interface, and
 the direct `recover` command does not yet supply the binding.
-The current status projection treats an absent reviewer operation as unverified even when a pre-intent retirement
-and an unavailable host observation exist. The real reviewer recovery test still expects `recover` and currently
-fails; diagnose the retirement and its binding independently before making that action available.
+For a bound reviewer pre-intent retirement, status can recommend recovery only after revalidating the retired
+launch, its binding and the unavailable host observation under the recovery-ledger, repository and run locks.
+The before-observation prepares the ledger lock; status opens existing ledger and repository locks read-only and
+requires evidence inspection if either is missing. An active supervisor can revisit the already confirmed
+before-observation to prepare a missing ledger lock
+without launching the completed probe again. A blocked supervisor does not revisit it automatically, and the public
+CLI does not yet expose a policy-bound resume or lock-reconciliation command; the tested direct internal revisit is
+not a public upgrade procedure. An unbound direct status still requires evidence inspection; it does not reconstruct
+the original policy from those records. The auto-status integration test exercises its controller binding with
+bootstrap status stubbed; a complete bootstrap-to-controller test is still needed.
 For opted-in empirical repository checks, `recovery_probe.py` journals bounded before/after dependency
 observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
 pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.

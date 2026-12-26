@@ -70,7 +70,7 @@ class RecoveryProbeTests(unittest.TestCase):
                 return now - timedelta(seconds=20)
 
         args = ("/run/contract.json", "api", "/run/api/state.json", phase, "check", "before")
-        with patch.object(probe, "gates_module", return_value=gates):
+        with patch.object(probe, "gates_module", return_value=gates), patch.object(probe, "ensure_history_lock"):
             with patch.object(probe, "datetime", Earlier), self.assertRaisesRegex(RuntimeError, "controller stopped"):
                 probe.observe(*args)
             result = probe.observe(*args)
@@ -103,7 +103,7 @@ class RecoveryProbeTests(unittest.TestCase):
                 return now - timedelta(seconds=20)
 
         args = ("/run/contract.json", "api", "/run/api/state.json", phase, "check", "before")
-        with patch.object(probe, "gates_module", return_value=gates):
+        with patch.object(probe, "gates_module", return_value=gates), patch.object(probe, "ensure_history_lock"):
             with patch.object(probe, "datetime", Earlier), self.assertRaisesRegex(RuntimeError, "controller stopped"):
                 probe.observe(*args)
             saved = dict(next(iter(files.values())))

@@ -1,8 +1,13 @@
 """Present the last observed controller result without changing run state."""
 
 from pathlib import Path
+import fcntl
 import importlib.util
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+import os
+import re
+import stat
 
 
 EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
@@ -559,6 +564,126 @@ def inspect_revalidated_phases(contract, result, diagnostic, journal, runtime):
             require_inspection()
 
 
+def acquire_status_repository_locks(contract, locks, *, journal, runtime):
+    """Take existing repository locks without creating directories or files."""
+    if not isinstance(locks, list) or not locks:
+        raise ValueError("Reviewer observation has no repository locks")
+    root = Path(locks[0]["path"]).parent
+    runtime.guard(contract, [Path("/tmp"), root, *(Path(item["path"]) for item in locks)])
+    if root != journal.repository_locks.directory():
+        raise ValueError("Invalid repository lock directory")
+    descriptors, names = [], []
+    try:
+        with journal.open_directory(root) as directory:
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError("Repository lock directory is not private")
+            for item in locks:
+                path = Path(item["path"])
+                if (set(item) != {"path", "mode"} or item["mode"] not in {"shared", "exclusive"}
+                        or path.parent != root or re.fullmatch(r"[0-9a-f]{64}\.lock", path.name) is None):
+                    raise ValueError("Invalid repository lock")
+                names.append(path.name)
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                descriptors.append(fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise ValueError("Invalid repository lock file")
+                mode = fcntl.LOCK_EX if item["mode"] == "exclusive" else fcntl.LOCK_SH
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        if names != sorted(set(names)):
+            raise ValueError("Repository locks must be unique and sorted")
+        return descriptors
+    except BaseException:
+        for fd in reversed(descriptors):
+            os.close(fd)
+        raise
+
+
+def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime):
+    """Verify a retired reviewer and its unavailable probe before recommending recovery."""
+    binding = runtime.state.controller_binding.current()
+    identifier = diagnostic.get("operation")
+    evidence = diagnostic.get("evidence", {})
+    dependency = evidence.get("dependency_observation")
+    host = evidence.get("diagnostic")
+    retirement = host.get("retirement_evidence") if isinstance(host, dict) else None
+    blocker = evidence.get("blocker")
+    if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
+            or not isinstance(binding.get("contract_sha256"), str)
+            or diagnostic.get("stage") != "review" or evidence.get("failure") != "pre-intent"
+            or not isinstance(identifier, str) or not identifier.startswith("auto-review-")
+            or not isinstance(dependency, dict) or dependency.get("status") != "unavailable"
+            or dependency.get("operation") != blocker or not isinstance(retirement, dict)):
+        raise ValueError("Retired reviewer recovery requires its original controller binding and observation")
+    task, _, path, digest = ledger.observation(Path(contract), value, blocker, "unavailable",
+                                                workflow=workflow, journal=journal, runtime=runtime,
+                                                verify_binding=True)
+    if (task.get("phase_id") != identifier or task.get("repo") != diagnostic.get("repo")
+            or task.get("check_id") != "reviewer.host-executable" or task.get("boundary") != "before"
+            or dependency.get("path") != str(path) or dependency.get("sha256") != digest
+            or retirement.get("path") != task.get("failure_path")):
+        raise ValueError("Reviewer recovery observation does not bind the retired operation")
+    marker = Path(retirement["path"])
+    operations = Path(contract).parent / "operations"
+    launch_path = operations / (identifier + "-worker-request.json")
+    runtime.guard(contract, [marker, launch_path, operations / (identifier + "-worker-binding.json")])
+    if workflow.guarded_sha(marker, value) != retirement.get("sha256"):
+        raise ValueError("Reviewer retirement evidence changed")
+    launch, _ = journal.read(launch_path)
+    expected_binding = journal.worker_binding_record_hash(journal.worker_binding_record(identifier, binding))
+    if not isinstance(launch, dict) or launch.get("worker_binding_sha256") != expected_binding:
+        raise ValueError("Reviewer retirement has no matching controller binding")
+    original_deadline = journal.autonomous_deadline(str(contract))
+    now = datetime.now(timezone.utc)
+    if original_deadline is not None and original_deadline <= now:
+        raise ValueError("Original autonomous deadline reached")
+    with ExitStack() as stack:
+        for descriptor in acquire_status_repository_locks(contract, task["locks"], journal=journal, runtime=runtime):
+            stack.callback(os.close, descriptor)
+        run = Path(contract).parent
+        runtime.guard(contract, [run])
+        directory = stack.enter_context(workflow.state.open_directory(run))
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if workflow.contract(str(contract)) != value:
+            raise ValueError("Contract changed during reviewer retirement verification")
+        workflow.require_slicer_work(str(contract), value)
+        workflow.require(not workflow.guarded_exists(run / "setup-replacement.json", value),
+                         "This setup run has been replaced")
+        workflow.require_unreserved(value, str(contract), task["repo"])
+        confirmed, _, confirmed_path, confirmed_digest = ledger.observation(
+            Path(contract), value, blocker, "unavailable", workflow=workflow, journal=journal, runtime=runtime,
+            verify_binding=True)
+        if (confirmed != task or confirmed_path != path or confirmed_digest != digest
+                or workflow.guarded_sha(marker, value) != retirement["sha256"]):
+            raise ValueError("Reviewer recovery evidence changed during verification")
+        ledger.probe.preflight(str(contract), blocker, task["argv"], task["cwd"], None, task["locks"],
+                               task["deadline"], context=(workflow, journal, runtime, value))
+    return {"path": str(marker), "sha256": retirement["sha256"], "blocker": blocker}
+
+
+def retired_reviewer_snapshot(contract, value, diagnostic, ledger, workflow, journal, runtime, *, bound):
+    """Audit the recovery ledger and retired reviewer as one serialized observation."""
+    operations = Path(contract).parent / "operations"
+    lock_path = operations / "same-run-recovery.lock"
+    runtime.guard(contract, [operations, lock_path])
+    with workflow.state.open_directory(operations) as directory:
+        fd = os.open(lock_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Recovery serialization lock is not a regular file")
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
+                                     verify_binding=bound)
+            try:
+                verified = verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime)
+                return entries, verified, None
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                return entries, None, error
+        finally:
+            os.close(fd)
+
+
 def attach_budget(result, contract, workflow, journal=None, runtime=None):
     """Add audited repair budgets when the current repository can be inspected."""
     result = attach(result)
@@ -566,6 +691,14 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
     repo = diagnostic.get("repo")
     identifier = diagnostic.get("operation")
     operation_unavailable = False
+    try:
+        binding = runtime.state.controller_binding.current() if runtime is not None else None
+    except (AttributeError, TypeError):
+        binding = None
+    digest = binding.get("contract_sha256") if isinstance(binding, dict) else None
+    bound = (isinstance(binding, dict) and binding.get("contract_path") == str(contract)
+             and isinstance(digest, str) and len(digest) == 64
+             and all(char in "0123456789abcdef" for char in digest))
     if contract and identifier and diagnostic.get("operation_source") != "bootstrap" and journal is not None and runtime is not None:
         try:
             operations = Path(contract).parent / "operations"
@@ -578,14 +711,6 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                 raise ValueError("Current operation observation is invalid")
             diagnostic["operation_status"] = observation.get("status")
             diagnostic["current_operation"] = observation
-            try:
-                binding = runtime.state.controller_binding.current()
-            except (AttributeError, TypeError):
-                binding = None
-            digest = binding.get("contract_sha256") if isinstance(binding, dict) else None
-            bound = (isinstance(binding, dict) and binding.get("contract_path") == str(contract)
-                     and isinstance(digest, str) and len(digest) == 64
-                     and all(char in "0123456789abcdef" for char in digest))
             matched = matching_activity(diagnostic, identifier)
             process = observation.get("process")
             if process is not None and not isinstance(process, dict):
@@ -685,7 +810,31 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             spec = importlib.util.spec_from_file_location("ship_status_recovery_ledger", source)
             ledger = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(ledger)
-            entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime)
+            candidate = (bound and operation_unavailable and
+                         diagnostic.get("current_operation", {}).get("status") == "absent" and
+                         result.get("status") == "blocked" and diagnostic.get("stage") == "review" and
+                         not diagnostic.get("active_operations") and not diagnostic.get("uncertain_operations"))
+            if candidate:
+                try:
+                    entries, verified, error = retired_reviewer_snapshot(
+                        contract, value, diagnostic, ledger, workflow, journal, runtime, bound=bound)
+                except BlockingIOError:
+                    diagnostic["budget_error"] = "Recovery history is being updated"
+                    diagnostic["next_action"] = "observe"
+                    return finalize(result)
+                if error is not None:
+                    diagnostic["retirement_verification_error"] = str(error)
+                    if isinstance(error, (BlockingIOError, TimeoutError)):
+                        deadline = journal.autonomous_deadline(str(contract))
+                        diagnostic["next_action"] = ("inspect-evidence" if deadline is not None and
+                                                      deadline <= datetime.now(timezone.utc) else "observe")
+                else:
+                    diagnostic["evidence"]["verified_retirement"] = verified
+                    diagnostic.pop("operation_binding_error", None)
+                    operation_unavailable = False
+            else:
+                entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
+                                         verify_binding=bound)
             diagnostic["budgets"]["recovery_retries"] = {"used": len(entries), "limit": limit,
                                                           "remaining": limit - len(entries)}
             blocker = diagnostic["evidence"].get("blocker")

@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
+import stat
 
 
 def load(name):
@@ -269,9 +270,11 @@ def _recover(contract_path, blocker, reason, *, gates):
     lock_path = operations / "same-run-recovery.lock"
     runtime.guard(contract, [operations, lock_path])
     with workflow.state.open_directory(operations, create=True) as directory:
-        fd = journal.descriptor_paths.open_shared_file(lock_path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        fd = journal.descriptor_paths.open_shared_file(lock_path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                                                         0o600, dir_fd=directory)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Recovery serialization lock is not a regular file")
             fcntl.flock(fd, fcntl.LOCK_EX)
             entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
             limit = (value.get("autonomy") or {}).get("recovery_retries", 0)

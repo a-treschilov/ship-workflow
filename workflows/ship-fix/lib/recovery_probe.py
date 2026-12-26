@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import threading
 
@@ -45,6 +46,21 @@ def gates_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def ensure_history_lock(contract, *, workflow, journal, runtime):
+    """Prepare the recovery serialization lock while recording an observation."""
+    operations = Path(contract).parent / "operations"
+    lock = operations / "same-run-recovery.lock"
+    runtime.guard(contract, [operations, lock])
+    with workflow.state.open_directory(operations) as directory:
+        fd = journal.descriptor_paths.open_shared_file(lock.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                                        0o600, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Recovery serialization lock is not a regular file")
+        finally:
+            os.close(fd)
 
 
 def scenario_adapter(*, contract, value, workflow, runtime):
@@ -315,6 +331,8 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     operations = contract.parent / "operations"
     task_path = operations / (operation_id + "-recovery-probe-task.json")
     observation_path = operations / (operation_id + "-observation.json")
+    if boundary == "before":
+        ensure_history_lock(contract, workflow=workflow, journal=journal, runtime=runtime)
     runtime.guard(contract, [operations, task_path, observation_path,
                             *(operations / (operation_id + suffix) for suffix in
                               (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
