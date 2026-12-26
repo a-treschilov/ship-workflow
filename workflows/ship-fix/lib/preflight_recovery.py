@@ -62,6 +62,7 @@ def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *,
             or start.get("workflow") != value["workflow"] or end.get("workflow") != value["workflow"]
             or end.get("start_sha256") != start_hash or end.get("status") != "failed"):
         raise ValueError("Preflight recovery does not bind a failed check")
+    preintent.guard_inspection(contract, value, prior, workflow=workflow)
     observation = journal.inspect(operations, prior)
     finished = observation.get("status") == "finished" and observation.get("result", {}).get("exit_code") == 1
     exited = observation.get("status") == "uncertain" and observation.get("process", {}).get("status") == "exited"

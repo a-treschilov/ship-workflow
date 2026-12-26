@@ -17,6 +17,12 @@ def paths(contract, identifier):
             root / "telemetry" / (identifier + "-start.json"))
 
 
+def guard_inspection(contract, value, identifier, *, workflow):
+    operations = Path(contract).parent / "operations"
+    for suffix in (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr"):
+        workflow.guard_path(operations / (identifier + suffix), value)
+
+
 def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, slice_id=None, live=True):
     phase = "pre-review" if identifier.startswith(("auto-pre-review-", "auto-slice-pre-review-")) else "preflight"
     return decision_for(contract, value, repo, identifier, state_hash, paths(contract, identifier), phase,
@@ -87,6 +93,7 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
                           slice_id=slice_id, live=live):
         raise ValueError("Preflight worker retry evidence changed")
     if live:
+        guard_inspection(contract, value, identifier, workflow=workflow)
         status = journal.inspect(Path(contract).parent / "operations", identifier).get("status")
         if status == "running":
             raise BlockingIOError("Preflight worker lock is busy")

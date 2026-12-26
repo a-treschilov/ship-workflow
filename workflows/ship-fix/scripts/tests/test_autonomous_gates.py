@@ -135,7 +135,30 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.move("initialized")
         self.assertEqual("blocked", self.finish_preflight()["status"])
         marker.touch()
-        recovery = gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment")
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        contract = Path(self.contract)
+        original_contract = contract.read_bytes()
+        digest = workflow.sha(self.contract)
+        publish = gates.journal.publish
+        changed = []
+
+        def change_before_publication(path, value, **kwargs):
+            if Path(path).name.endswith("-recovery-1.json"):
+                contract.write_bytes(original_contract + b" ")
+                changed.append(True)
+            return publish(path, value, **kwargs)
+
+        try:
+            with patch.object(gates.journal, "publish", side_effect=change_before_publication):
+                with self.assertRaises(ValueError):
+                    gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
+                                                    inherited_policy=policy, expected_contract_sha256=digest)
+        finally:
+            contract.write_bytes(original_contract)
+        self.assertTrue(changed)
+        self.assertFalse(list((self.run / "operations").glob("auto-preflight-*-recovery-*.json")))
+        recovery = gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
+                                                   inherited_policy=policy, expected_contract_sha256=digest)
         with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
             self.assertEqual("ready", self.finish_preflight()["status"])
         record = Path(recovery["recovery_path"])
@@ -464,6 +487,23 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "budget exhausted"):
             gates.record_preflight_recovery(self.project, self.contract, "api", "Cannot extend a legacy contract")
 
+    def test_preflight_recovery_binding_rejects_excluded_or_changed_contract_before_read(self):
+        path = Path(self.contract)
+        digest = workflow.sha(path)
+        policy = ((str(path.parent), (path.name,)),)
+        with patch.object(gates.workflow.state, "capture_open", side_effect=AssertionError("excluded contract opened")):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                gates.record_preflight_recovery(self.project, path, "api", "Fixed the environment",
+                                                inherited_policy=policy, expected_contract_sha256=digest)
+        with self.assertRaisesRegex(ValueError, "requires the selected contract hash"):
+            gates.record_preflight_recovery(self.project, path, "api", "Fixed the environment", inherited_policy=policy)
+        with patch.object(gates.workflow, "history") as history:
+            with self.assertRaisesRegex(ValueError, "changed"):
+                gates.record_preflight_recovery(self.project, path, "api", "Fixed the environment",
+                                                expected_contract_sha256="0" * 64)
+            history.assert_not_called()
+        self.assertIsNone(gates.runtime.state.controller_binding.current())
+
     def test_recovery_rechecks_fixed_environment_after_retry_exhaustion(self):
         marker = self.project / "environment-ready"
         code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 1)"
@@ -485,6 +525,54 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         marker.touch()
         again = gates.advance(self.project, self.contract, "api", kind="preflight")
         self.assertEqual("blocked", again["status"], again)
+        task = next((self.run / "operations").glob("*-gate-task.json"))
+        excluded = ((str(self.run), ("operations/" + task.name,)),)
+        with self.assertRaisesRegex(ValueError, "read_excludes"):
+            gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
+                                            inherited_policy=excluded, expected_contract_sha256=workflow.sha(self.contract))
+        self.assertFalse(list((self.run / "operations").glob("auto-preflight-*-recovery-*.json")))
+        events = workflow.history(self.run / "api")
+        state_hash = workflow.sha(events[-1][1])
+        identifier = gates.preflight_recovery.identifier(state_hash, 0)
+        with patch.object(gates.journal, "inspect", wraps=gates.journal.inspect) as inspect:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
+                                                inherited_policy=((str(self.run), ("operations/" + identifier + ".lock",)),),
+                                                expected_contract_sha256=workflow.sha(self.contract))
+            self.assertFalse(any(call.args[1] == identifier for call in inspect.call_args_list))
+        task = self.run / "operations" / (identifier + "-gate-task.json")
+        original_task = task.read_bytes()
+        secret = self.run / "private.json"
+        secret.write_text('{}')
+        decision = gates.preflight_recovery.decision
+        read = gates.journal.read
+        swapped = []
+
+        def retarget_after_decision(*args, **kwargs):
+            result = decision(*args, **kwargs)
+            task.unlink()
+            task.symlink_to(secret)
+            swapped.append(True)
+            return result
+
+        def reject_late_task_read(path, *args, **kwargs):
+            if swapped and Path(path) == task:
+                raise AssertionError("Excluded task was opened")
+            return read(path, *args, **kwargs)
+
+        try:
+            with patch.object(gates.preflight_recovery, "decision", side_effect=retarget_after_decision), \
+                    patch.object(gates.journal, "read", side_effect=reject_late_task_read):
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    gates.record_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
+                                                    inherited_policy=((str(self.run), ("private.json",)),),
+                                                    expected_contract_sha256=workflow.sha(self.contract))
+        finally:
+            if swapped:
+                task.unlink()
+                task.write_bytes(original_task)
+        self.assertTrue(swapped)
+        self.assertFalse(list((self.run / "operations").glob("auto-preflight-*-recovery-*.json")))
         command = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover-preflight",
                    "--contract", self.contract, "--repo", "api", "--reason", "Repaired the environment"]
         completed = subprocess.run(command, cwd=self.project, check=True, capture_output=True, text=True)
@@ -492,6 +580,10 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("recorded", recovery["status"])
         rejoined = gates.record_preflight_recovery(self.project, self.contract, "api", "Repeated without a new attempt")
         self.assertEqual((recovery["recovery_path"], True), (rejoined["recovery_path"], rejoined["rejoined"]))
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        bound = gates.record_preflight_recovery(self.project, self.contract, "api", "Original correction",
+                                                inherited_policy=policy, expected_contract_sha256=workflow.sha(self.contract))
+        self.assertEqual((recovery["recovery_path"], True), (bound["recovery_path"], bound["rejoined"]))
         recovery_record = Path(recovery["recovery_path"])
         original_recovery = recovery_record.read_bytes()
         altered_recovery = json.loads(original_recovery)

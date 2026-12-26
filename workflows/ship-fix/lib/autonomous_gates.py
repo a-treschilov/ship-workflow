@@ -753,8 +753,23 @@ def preflight_attempt(contract, value, repo, state_hash, *, historical=False):
     raise ValueError("Preflight retry selection failed")
 
 
-def record_preflight_recovery(project_root, contract_path, repo, reason):
-    """Authorize a bounded recheck after a failed check or retired worker and a correction."""
+def record_preflight_recovery(project_root, contract_path, repo, reason, *, inherited_policy=(),
+                              expected_contract_sha256=None):
+    """Authorize a bounded recheck under the caller's original controller binding."""
+    policies = runtime.normalize_policy(inherited_policy)
+    if policies and expected_contract_sha256 is None:
+        raise ValueError("Inherited recovery policy requires the selected contract hash")
+    if expected_contract_sha256 is not None and (not isinstance(expected_contract_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_contract_sha256) is None):
+        raise ValueError("Invalid selected recovery contract hash")
+    if policies or expected_contract_sha256 is not None:
+        with runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
+            return _record_preflight_recovery(project_root, contract_path, repo, reason)
+    return _record_preflight_recovery(project_root, contract_path, repo, reason)
+
+
+def _record_preflight_recovery(project_root, contract_path, repo, reason):
+    """Record or rejoin an existing preflight recovery without rewriting its history."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Preflight recovery requires absolute paths")
@@ -803,7 +818,9 @@ def record_preflight_recovery(project_root, contract_path, repo, reason):
                     if review.phase.artifact_exists(retired):
                         preintent_retry.validate(contract, value, repo, prior, state_hash,
                                                  workflow=workflow, journal=journal, live=True)
-                    task, _ = journal.read(operations / (prior + "-gate-task.json"))
+                    task_path = operations / (prior + "-gate-task.json")
+                    runtime.guard(contract, [task_path])
+                    task, _ = journal.read(task_path)
                     preflight(str(contract), prior, task["argv"], task["cwd"], None, task["locks"])
                 journal.publish(marker, decision, policy_contract=str(contract))
                 return {"status": "recorded", "recovery_path": str(marker), "recovery": number, "limit": limit}

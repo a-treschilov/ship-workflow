@@ -594,6 +594,10 @@ including an in-flight operation and an invalid host executable. The first start
 syncs managed model adapters before the controller starts; resume can first reconcile already-running work.
 `ship_run.py recover-preflight` records a separately budgeted recovery request after an environment correction;
 resume then starts or rejoins the bound recheck under the protocol's ordinary evidence rules.
+The experimental internal `record_preflight_recovery` accepts an inherited policy and selected contract hash
+and carries that binding through the existing recovery logic. The caller must guard the helper and all transitive
+imports before loading it; this internal interface does not make the direct CLI policy-safe. Test excluded task
+paths and changed contracts before any recovery publication, and confirm old markers rejoin without rewriting them.
 For opted-in empirical repository checks, `recovery_probe.py` journals bounded before/after dependency
 observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
 pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.

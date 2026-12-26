@@ -126,6 +126,13 @@ class PreflightPreintentRetryTests(AutonomousGateTests):
             first = self.finish_preflight()
             self.assertEqual("blocked", first["status"], first)
             lock_path = self.run / "operations" / (first["phase_id"] + ".lock")
+            with patch.object(gates.journal, "inspect", wraps=gates.journal.inspect) as inspect:
+                with self.assertRaisesRegex(ValueError, "read_excludes"):
+                    gates.record_preflight_recovery(
+                        self.project, self.contract, "api", "Corrected worker launch",
+                        inherited_policy=((str(self.run), ("operations/" + lock_path.name,)),),
+                        expected_contract_sha256=workflow.sha(self.contract))
+                self.assertFalse(any(call.args[1] == first["phase_id"] for call in inspect.call_args_list))
             with lock_path.open("r") as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX)
                 with self.assertRaises(BlockingIOError):
