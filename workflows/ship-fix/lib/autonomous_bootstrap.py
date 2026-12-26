@@ -27,6 +27,10 @@ class BootstrapReceiptError(ValueError):
     """The selected target could not be recorded safely before controller control."""
 
 
+class BootstrapTargetMismatch(ValueError):
+    """The captured target receipt does not match the caller's selection."""
+
+
 planner = load("autonomous_planner")
 preintent_retry = load("bootstrap_preintent_retry")
 state, journal = planner.state, planner.journal
@@ -144,7 +148,7 @@ def require_selected_receipt(receipt, expected_target):
     if (not isinstance(receipt, dict) or receipt.get("event") != "bootstrap-target"
             or receipt.get("contract_path") != expected_target[0]
             or receipt.get("contract_sha256") != expected_target[1]):
-        raise ValueError("Bootstrap target receipt does not match the caller selection")
+        raise BootstrapTargetMismatch("Bootstrap target receipt does not match the caller selection")
 
 
 def controller_result(project, workflow, recorded, policies, *, expected_target=None):
@@ -202,6 +206,8 @@ def recovered_result(directory, identifier, observation, config, policies, *, ex
         raise ValueError("Bootstrap output changed after process exit")
     try:
         result = decode_result(output, config, policies, **({"expected_target": expected_target} if expected_target is not None else {}))
+    except BootstrapTargetMismatch:
+        raise
     except (OSError, ValueError, TypeError, UnicodeError):
         return None
     if not isinstance(result, dict) or not isinstance(result.get("status"), str):
@@ -307,6 +313,8 @@ def controller_from_invalid_binding(project, directory, config, identifier, obse
         if not isinstance(recorded, dict) or not isinstance(recorded.get("contract_path"), str):
             return None
         return controller_result(project, config["workflow"], recorded, policies, **target_args)
+    except BootstrapTargetMismatch:
+        raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
 
@@ -445,7 +453,11 @@ def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_t
             if failed:
                 unresolved.append({"operation": identifier, "observation": observed,
                                    "error": "Failed bootstrap may have started a controller"})
-            current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, **target_args)
+            try:
+                current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, **target_args)
+            except BootstrapTargetMismatch as error:
+                unresolved.append({"operation": identifier, "observation": observed, "error": str(error)})
+                continue
             if current is not None:
                 controller_observations.append({"operation": identifier, "controller": current})
                 if current.get("reconciliation_required"):

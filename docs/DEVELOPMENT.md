@@ -593,6 +593,13 @@ Internally, `autonomous_bootstrap.status(..., expected_target=(contract_path, co
 matching authenticated bootstrap target receipt before opening the contract for controller observation, including
 reconciliation paths. The caller must still guard imports and supply the original trusted policy and target; this
 selection mode does not pin directory identities across the subsequent action or enable the public CLI.
+An observation-only continuation for a possibly live failed check or attribution worker must retain its repository,
+stage, phase, state and evidence binding and re-observe that exact operation. It must not call the general scheduler
+while the operation remains unresolved: the scheduler may otherwise select a different action when state changes.
+Missing or changed task, intent, binding or evidence requires reconciliation, not a new dispatch. Before returning
+to normal scheduling, independently validate the terminal operation evidence and current lifecycle state again;
+retain possibly live observations on stop or deadline and do not charge a technical retry for polling. This is a
+future interface, not an implemented automatic continuation.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,

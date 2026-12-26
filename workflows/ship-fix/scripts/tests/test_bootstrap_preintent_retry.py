@@ -755,6 +755,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), "0" * 64))
         self.assertEqual("uncertain", result["status"])
         self.assertTrue(result["reconciliation_required"])
+        self.assertIn("caller selection", result["reason"])
         observed["status"] = "finished"
         config_path = directory / "bootstrap-config.json"
         config_path.write_text(json.dumps({**config, "bootstrap_deadline_at": "invalid"}))
@@ -764,6 +765,19 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), "0" * 64))
         self.assertEqual("uncertain", result["status"])
         self.assertTrue(result["reconciliation_required"])
+        self.assertIn("caller selection", result["unresolved_operations"][0]["error"])
+        observed["status"] = "uncertain"
+        def mixed_inspect(_, identifier):
+            if identifier == "bootstrap-1":
+                return observed
+            return {"status": "running"} if identifier == "bootstrap-2" else {"status": "absent"}
+        with patch.object(bootstrap.journal, "inspect", side_effect=mixed_inspect), \
+             patch.object(bootstrap.journal, "open_regular", side_effect=guarded_open), \
+             patch.object(bootstrap.journal, "file_sha256", side_effect=guarded_sha):
+            result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), "0" * 64))
+        self.assertEqual("running", result["status"])
+        self.assertTrue(any("caller selection" in item.get("error", "") for item in result["unresolved_operations"]))
+        self.assertTrue(any(item.get("operation") == "bootstrap-2" for item in result["unresolved_operations"]))
 
     def test_receipt_alone_does_not_authorize_an_unobserved_start(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
