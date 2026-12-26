@@ -11,7 +11,7 @@ import sys
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from autonomous_schedule_fixtures import AutonomousScheduleFixture, bootstrap, supervisor
 
@@ -46,7 +46,9 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                                                 "phase_id": "gate-1"},
             workflow=SimpleNamespace(contract=lambda *args, **kwargs: {}),
             schedule=SimpleNamespace(completion_status=lambda *args, **kwargs:
-                                     {"status": "completed", "certificate_path": "/run/cert"}))
+                                     {"status": "completed", "certificate_path": "/run/cert"}),
+            load=lambda _: SimpleNamespace(attach_budget=lambda current, *_: current), journal=bootstrap.journal,
+            runtime=SimpleNamespace())
         with patch.object(bootstrap, "guard_helper_imports"), patch.object(bootstrap, "supervisor_module", return_value=fake):
             observed = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
         self.assertEqual(("completed", "gate-1", "/run/cert"),
@@ -56,6 +58,39 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             observed = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
         self.assertEqual(("blocked", "archive", "gate-1"),
                          (observed["status"], observed["stage"], observed["last_result"]["phase_id"]))
+
+    def test_completed_bootstrap_controller_keeps_a_live_operation_uncertain(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        diagnosis = supervisor.load("status_diagnosis")
+        fake = Mock()
+        fake.status.return_value = {"status": "completed", "stage": "gates", "repo": "api", "phase_id": "gate-1"}
+        fake.workflow.contract.return_value = {"autonomy": {}}
+        fake.workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0,
+                                                          "limit": 2, "remaining_passes": 2}
+        fake.schedule.completion_status.return_value = {"status": "completed", "certificate_path": "/run/cert"}
+        fake.load.return_value = diagnosis
+        fake.journal.inspect.return_value = {"status": "running"}
+        fake.runtime.state = bootstrap.state
+        with patch.object(bootstrap, "guard_helper_imports"), patch.object(bootstrap, "supervisor_module", return_value=fake):
+            observed = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+        self.assertEqual(("uncertain", "completed", "observe"),
+                         (observed["status"], observed["recorded_status"], observed["diagnosis"]["next_action"]))
+        self.assertEqual("gate-1", observed["diagnosis"]["operation"])
+        fake.status.return_value["observation"] = {"status": "running"}
+        fake.schedule.completion_status.return_value = {"status": "blocked", "stage": "archive",
+                                                        "reason": "Archive needs reconciliation"}
+        for error in (ImportError("missing"), SyntaxError("invalid"), ValueError("bad evidence")):
+            fake.load.side_effect = error
+            with self.subTest(error=error), patch.object(bootstrap, "guard_helper_imports"), \
+                 patch.object(bootstrap, "supervisor_module", return_value=fake):
+                observed = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+            self.assertEqual(("uncertain", "archive", "Archive needs reconciliation"),
+                             (observed["status"], observed["last_result"]["stage"], observed["last_result"]["reason"]))
+            self.assertEqual(str(error), observed["controller_observation_error"])
+            diagnostic = diagnosis.attach(observed)["diagnosis"]
+            self.assertEqual(("archive", "observe"), (diagnostic["stage"], diagnostic["next_action"]))
 
     def test_helper_import_guard_rejects_symlink_to_excluded_target(self):
         installation = self.project / "fixture-install"
@@ -204,6 +239,11 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual(("archive", "observe", 0),
                          (result["diagnosis"]["stage"], result["diagnosis"]["next_action"], calls))
         self.assertEqual("Archive needs reconciliation", result["diagnosis"]["operation_reason"])
+        nested["controller_observation"]["last_result"].pop("observation")
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("archive", "inspect-evidence", 0),
+                         (result["diagnosis"]["stage"], result["diagnosis"]["next_action"], calls))
+        self.assertEqual("gate-1", result["diagnosis"]["uncertain_operations"][0]["operation"])
         nested_controller = {"status": "uncertain", "phase_id": "gate-1", "dependency_observation": {
             "status": "uncertain", "operation": "gate-1", "process": {"status": "exited"}}}
         separate = {"status": "uncertain", "controller_observation_error": "receipt mismatch",
@@ -1560,7 +1600,8 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([BootstrapPreintentRetryTests("test_controller_completion_observation_retains_recorded_operation"),
+    return unittest.TestSuite([BootstrapPreintentRetryTests("test_completed_bootstrap_controller_keeps_a_live_operation_uncertain"),
+                               BootstrapPreintentRetryTests("test_controller_completion_observation_retains_recorded_operation"),
                                BootstrapPreintentRetryTests("test_controller_observation_must_not_import_excluded_supervisor"),
                                BootstrapPreintentRetryTests("test_controller_observation_must_not_import_inherited_excluded_supervisor"),
                                BootstrapPreintentRetryTests("test_helper_import_guard_rejects_symlink_to_excluded_target"),

@@ -498,6 +498,12 @@ recorded `completed` status conflicts with an unconfirmed operation, the result 
 observation; a different live or unverified operation keeps the result uncertain. An exited process with an
 unconfirmed result is retained in `uncertain_operations`; when a current inspection establishes that the process
 ended, `ended_operations` records that observation without presenting the outcome as settled.
+If completion revalidation instead reports an archive blocker, diagnosis keeps the archive as the current stage
+and separately observes the earlier phase. It clears that phase only against its original controller binding;
+when no safe observation is available, the earlier phase remains unverified. A fallback that cannot load the
+diagnosis helpers retains the recorded evidence and does not perform that observation. Current journal observations
+of live work are also retained in `inspected_live_operations`, so settling a different recorded operation cannot
+hide them.
 An unavailable budget or deadline audit requires evidence inspection; a recorded completion remains uncertain
 until that audit is available. Running operations still require observation. For `auto-status`, controller
 observation and budget diagnosis must use the same selected contract

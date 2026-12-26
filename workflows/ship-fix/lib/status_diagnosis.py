@@ -146,6 +146,10 @@ def uncertain_outcomes(layers):
 
     for index, layer in enumerate(layers):
         collect(layer, index)
+        if (index > 0 and layer.get("status") == "completed" and isinstance(layer.get("phase_id"), str)
+                and any(ancestor.get("completion_revalidation") is True for ancestor in layers[:index])):
+            outcomes.append({"layer": index, "kind": "revalidated-phase", "operation": layer["phase_id"],
+                             "observation": layer.get("observation")})
         controllers = layer.get("controller_observations")
         if not isinstance(controllers, list):
             continue
@@ -465,6 +469,96 @@ def audit_deadline(contract, value, autonomy, workflow, journal, runtime, diagno
             diagnostic["deadline_source"] = "run-metadata"
 
 
+def inspect_revalidated_phases(contract, result, diagnostic, journal, runtime):
+    """Observe an earlier phase without replacing the revalidation blocker's scope."""
+    operations = Path(contract).parent / "operations"
+    for item in list(diagnostic.get("uncertain_operations", [])):
+        if item.get("kind") != "revalidated-phase":
+            continue
+        identifier = item["operation"]
+        layer = item["layer"]
+        def matches(entry):
+            return (entry.get("layer") == layer and entry.get("operation") == identifier
+                    and "bootstrap_operation" not in entry
+                    and entry.get("kind") in {"revalidated-phase", "phase", "observation", "dependency_observation", "worker-lock"})
+        def require_inspection():
+            others = [entry for entry in diagnostic.get("active_operations", []) if not matches(entry)]
+            if (not others and not diagnostic.get("inspected_live_operations")
+                    and result.get("status") not in {"running", "stopping"}):
+                diagnostic["next_action"] = "inspect-evidence"
+        try:
+            journal.validate_identifier(identifier)
+            suffixes = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr")
+            runtime.guard(contract, [operations, *(operations / (identifier + suffix) for suffix in suffixes)])
+            observed = journal.inspect(operations, identifier)
+            if not isinstance(observed, dict) or observed.get("status") not in {"absent", "running", "finished", "uncertain"}:
+                raise ValueError("Previous operation observation is invalid")
+            item["current_observation"] = observed
+            process = observed.get("process")
+            if process is not None and not isinstance(process, dict):
+                raise ValueError("Previous operation process observation is invalid")
+            process_status = process.get("status") if isinstance(process, dict) else None
+            if ((isinstance(process, dict) and process_status != "exited") or
+                    (observed["status"] in {"running", "uncertain"} and process_status != "exited")):
+                diagnostic["next_action"] = "observe"
+                diagnostic.setdefault("inspected_live_operations", []).append({"operation": identifier,
+                    "layer": item["layer"], "observation": observed})
+                continue
+            if observed["status"] == "absent" or (observed["status"] == "running" and process_status == "exited"):
+                item["observation_error"] = "Previous operation outcome requires evidence inspection"
+                require_inspection()
+                continue
+            if not (observed["status"] == "finished" or
+                    (observed["status"] == "uncertain" and process_status == "exited")):
+                continue
+            binding = runtime.state.controller_binding.current()
+            digest = binding.get("contract_sha256") if isinstance(binding, dict) else None
+            if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
+                    or not isinstance(digest, str) or len(digest) != 64
+                    or any(char not in "0123456789abcdef" for char in digest)):
+                raise ValueError("Previous operation needs its original controller binding")
+            checked = journal.inspect_current(operations, identifier)
+            if not isinstance(checked, dict) or checked.get("binding_status") == "unverified":
+                raise ValueError("Previous operation binding could not be verified")
+            item["current_observation"] = checked
+            process = checked.get("process")
+            if process is not None and not isinstance(process, dict):
+                raise ValueError("Bound previous process observation is invalid")
+            process_status = process.get("status") if isinstance(process, dict) else None
+            if checked.get("status") not in {"absent", "running", "finished", "uncertain"}:
+                raise ValueError("Bound previous operation observation is invalid")
+            if ((isinstance(process, dict) and process_status != "exited") or
+                    (checked.get("status") in {"running", "uncertain"} and process_status != "exited")):
+                diagnostic["next_action"] = "observe"
+                diagnostic.setdefault("inspected_live_operations", []).append({"operation": identifier,
+                    "layer": item["layer"], "observation": checked})
+                continue
+            if checked["status"] == "absent" or (checked["status"] == "running" and process_status == "exited"):
+                item["observation_error"] = "Bound previous operation outcome requires evidence inspection"
+                require_inspection()
+                continue
+            ended_uncertain = checked.get("status") == "uncertain" and process_status == "exited"
+            if checked.get("status") != "finished" and not ended_uncertain:
+                continue
+            names = ("active_operations",) if ended_uncertain else ("uncertain_operations", "active_operations")
+            removed = [entry for name in names for entry in diagnostic.get(name, []) if matches(entry)]
+            for name in names:
+                remaining = [entry for entry in diagnostic.get(name, []) if not matches(entry)]
+                if remaining:
+                    diagnostic[name] = remaining
+                else:
+                    diagnostic.pop(name, None)
+            field = "ended_operations" if ended_uncertain else "settled_operations"
+            diagnostic.setdefault(field, []).extend({"recorded": entry, "current_observation": checked}
+                                                    for entry in removed)
+            if (not diagnostic.get("active_operations") and not diagnostic.get("inspected_live_operations")
+                    and result.get("status") not in {"running", "stopping"}):
+                diagnostic["next_action"] = "inspect-evidence"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            item["observation_error"] = str(error)
+            require_inspection()
+
+
 def attach_budget(result, contract, workflow, journal=None, runtime=None):
     """Add audited repair budgets when the current repository can be inspected."""
     result = attach(result)
@@ -518,6 +612,8 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     checked_process_live = isinstance(checked_process, dict) and checked_process.get("status") != "exited"
                     if checked.get("status") == "running" or checked_process_live:
                         diagnostic["next_action"] = "observe"
+                        diagnostic.setdefault("inspected_live_operations", []).append({"operation": identifier,
+                            "observation": checked})
                         if result.get("status") == "completed":
                             diagnostic["completion_conflict"] = True
                     else:
@@ -549,6 +645,8 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             if (process_live or (observation.get("status") in {"running", "uncertain"}
                                  and process_status != "exited")):
                 diagnostic["next_action"] = "observe"
+                diagnostic.setdefault("inspected_live_operations", []).append({"operation": identifier,
+                    "observation": observation})
                 if result.get("status") == "completed":
                     diagnostic["completion_conflict"] = True
             elif observation.get("status") == "running" and process_status == "exited":
@@ -569,6 +667,8 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             if (diagnostic["next_action"] != "observe" or
                     (not remaining and result.get("status") not in {"running", "stopping"})):
                 diagnostic["next_action"] = "inspect-evidence"
+    if contract and journal is not None and runtime is not None:
+        inspect_revalidated_phases(contract, result, diagnostic, journal, runtime)
     if not contract:
         return finalize(result)
     try:

@@ -98,6 +98,16 @@ def _controller_result_bound(project, workflow, recorded, policies, contract, re
         checked = supervisor.schedule.completion_status(contract, value, **completion_binding)
         current = ({**current, **checked} if checked.get("status") == "completed" else
                    {**checked, "last_result": current, "completion_revalidation": True})
+        try:
+            diagnosis = supervisor.load("status_diagnosis")
+            current = diagnosis.attach_budget(current, str(contract), supervisor.workflow, supervisor.journal, supervisor.runtime)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, ImportError, SyntaxError) as error:
+            return {"status": "uncertain", "stage": "bootstrap", "contract_path": str(contract),
+                    "reason": "Controller diagnosis requires reconciliation: " + str(error),
+                    "reconciliation_required": True, "last_result": current, "controller_observation": current,
+                    "controller_observation_error": str(error), "controller_contract_sha256": selected_sha,
+                    **{key: recorded[key] for key in ("bootstrap_target_receipt", "bootstrap_response", "preparation_status")
+                       if key in recorded}}
     if journal.file_sha256(contract) != selected_sha:
         raise ValueError("Bootstrap target contract changed during observation")
     result = {**current, "contract_path": str(contract)}

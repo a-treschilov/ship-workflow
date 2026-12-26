@@ -198,6 +198,24 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual(("blocked", "archive", "observe"),
                          (projected["status"], projected["diagnosis"]["stage"], projected["diagnosis"]["next_action"]))
         self.assertEqual("gate-1", projected["last_result"]["phase_id"])
+        supervisor.status.return_value.pop("observation")
+        with patch.object(runner, "supervisor_module", return_value=supervisor):
+            projected = runner.main(["status", "--contract", "/run/contract.json"])
+        self.assertEqual(("blocked", "archive", "observe"),
+                         (projected["status"], projected["diagnosis"]["stage"], projected["diagnosis"]["next_action"]))
+        supervisor.journal.inspect.return_value = {"status": "finished"}
+        with patch.object(runner, "supervisor_module", return_value=supervisor):
+            projected = runner.main(["status", "--contract", "/run/contract.json"])
+        self.assertEqual(("blocked", "archive", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["stage"], projected["diagnosis"]["next_action"]))
+        self.assertEqual("gate-1", projected["diagnosis"]["uncertain_operations"][0]["operation"])
+        supervisor.runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                            "contract_sha256": "a" * 64}
+        supervisor.journal.inspect_current.return_value = {"status": "finished"}
+        with patch.object(runner, "supervisor_module", return_value=supervisor):
+            projected = runner.main(["status", "--contract", "/run/contract.json"])
+        self.assertNotIn("uncertain_operations", projected["diagnosis"])
+        self.assertEqual("archive", projected["diagnosis"]["stage"])
 
     def test_completed_run_keeps_a_distinct_exited_uncertain_outcome(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()
@@ -248,6 +266,58 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual(("archive", "observe"), (diagnostic["stage"], diagnostic["next_action"]))
         self.assertEqual("Archive needs reconciliation", diagnostic["operation_reason"])
         self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+
+    def test_revalidated_phase_exit_and_other_live_operation_remain_distinct(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {}}
+        runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                  "contract_sha256": "a" * 64}
+        result = {"status": "blocked", "stage": "archive", "completion_revalidation": True,
+                  "last_result": {"status": "completed", "stage": "gates", "repo": "api", "phase_id": "gate-1",
+                                  "observation": {"status": "running"}}}
+        ended = {"status": "uncertain", "process": {"status": "exited"}}
+        journal.inspect.return_value = ended
+        journal.inspect_current.return_value = ended
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual(("archive", "inspect-evidence"), (diagnostic["stage"], diagnostic["next_action"]))
+        self.assertNotIn("active_operations", diagnostic)
+        self.assertEqual("gate-1", diagnostic["uncertain_operations"][0]["operation"])
+        self.assertEqual("gate-1", diagnostic["ended_operations"][0]["recorded"]["operation"])
+        self.assertNotIn("settled_operations", diagnostic)
+        journal.inspect.return_value = {"status": "finished"}
+        for checked in ({"status": "absent"}, {"status": "running", "process": {"status": "exited"}}):
+            journal.inspect_current.return_value = checked
+            diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual("inspect-evidence", diagnostic["next_action"])
+            self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+            self.assertIn("requires evidence inspection", diagnostic["uncertain_operations"][0]["observation_error"])
+        for observed in ({"status": "absent"}, {"status": "running", "process": {"status": "exited"}}):
+            journal.inspect.return_value = observed
+            diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual("inspect-evidence", diagnostic["next_action"])
+            self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+            self.assertIn("requires evidence inspection", diagnostic["uncertain_operations"][0]["observation_error"])
+        journal.inspect.return_value = ended
+        runtime.state.controller_binding.current.return_value = None
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("original controller binding", diagnostic["uncertain_operations"][0]["observation_error"])
+        runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                  "contract_sha256": "a" * 64}
+        result["unresolved_operations"] = [{"operation": "other", "observation": {"status": "running"}}]
+        journal.inspect.return_value = {"status": "absent"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        result.pop("unresolved_operations")
+        result["phase_id"] = "archive-1"
+        def inspect(_, operation):
+            return {"status": "running"} if operation == "archive-1" else {"status": "finished"}
+        journal.inspect.side_effect = inspect
+        journal.inspect_current.return_value = {"status": "finished"}
+        diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual(("archive", "observe"), (diagnostic["stage"], diagnostic["next_action"]))
+        self.assertEqual("archive-1", diagnostic["inspected_live_operations"][0]["operation"])
+        self.assertEqual("gate-1", diagnostic["settled_operations"][0]["recorded"]["operation"])
 
     def test_nested_exited_dependency_does_not_hide_a_different_unconfirmed_phase(self):
         outcome = {"status": "uncertain", "operation": "gate-1", "process": {"status": "exited"}}

@@ -25,6 +25,8 @@
   bootstrap observations and require evidence inspection for missing or unbound operation records.
 - Report recorded completion as uncertain while it conflicts with unconfirmed operations, preserving the original
   status and restoring completion only after the conflicting observation is bound and confirmed.
+- Preserve and inspect a prior phase when completion revalidation reports an archive blocker, without replacing
+  the archive stage or clearing unrelated operation evidence.
 - Bind auto-status observation and budget diagnosis to the same contract and inherited read policy; report a
   failed binding or an unauditable completed result as uncertain.
 - Include retirement and worker-diagnostic evidence when pre-intent slice author or repair launches exhaust

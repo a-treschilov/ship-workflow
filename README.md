@@ -230,11 +230,16 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
 on resume. These commands operate on an existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
+Direct controller and recovery commands cannot yet accept a separately supplied inherited read policy before
+opening the contract. When such a policy applies, retain the run and follow the current limitations in the
+[protocol](workflows/ship-fix/PROTOCOL.md) before invoking them. `auto-status` also cannot safely load bootstrap
+helpers covered by the caller's exclusions.
 `status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
 budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
 If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require
-observation. A budget audit error alone does not change a completed `status` result's `none` action; `auto-status`
-reports a completed result as uncertain if its contract binding, budget or deadline audit cannot be verified.
+observation. Both status paths report a recorded completion as uncertain when its required budget or deadline
+audit fails, retaining the recorded status and evidence. A live or unconfirmed operation also prevents a settled
+completion until its own result is verified.
 An unresolved recovery request is shown with its recorded operation. Observe a live or unconfirmed operation;
 inspect another blocker's pending request before starting a new recovery.
 An expired or invalid recorded deadline requires evidence inspection instead of another start, resume or recovery;

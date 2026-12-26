@@ -460,6 +460,13 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
                 completed = diagnosis.attach_budget({**result, "status": "completed"}, str(path), supervisor.workflow,
                                                     journal, supervisor.runtime)
             self.assertEqual(("completed", "none"), (completed["status"], completed["diagnosis"]["next_action"]))
+            archive = {"status": "blocked", "stage": "archive", "completion_revalidation": True,
+                       "last_result": {**result["last_result"], "status": "completed"}}
+            with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+                diagnosed = diagnosis.attach_budget(archive, str(path), supervisor.workflow, journal, supervisor.runtime)
+            self.assertEqual(("blocked", "archive", "inspect-evidence"),
+                             (diagnosed["status"], diagnosed["diagnosis"]["stage"], diagnosed["diagnosis"]["next_action"]))
+            self.assertEqual("bound-test", diagnosed["diagnosis"]["settled_operations"][0]["recorded"]["operation"])
         with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
             diagnostic = diagnosis.attach_budget(result, str(path), supervisor.workflow, journal, supervisor.runtime)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
