@@ -589,6 +589,10 @@ This interface is a design constraint, not an implemented command: in particular
 import must first be made policy-safe, and path identity must remain pinned across validation and use. Test caller
 policy mismatch, aliases and symlink swaps, multiple matching histories, missing receipts, contract replacement,
 live workers, old preflight records and exhausted budgets before enabling it.
+Internally, `autonomous_bootstrap.status(..., expected_target=(contract_path, contract_sha256))` now requires a
+matching authenticated bootstrap target receipt before opening the contract for controller observation, including
+reconciliation paths. The caller must still guard imports and supply the original trusted policy and target; this
+selection mode does not pin directory identities across the subsequent action or enable the public CLI.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,

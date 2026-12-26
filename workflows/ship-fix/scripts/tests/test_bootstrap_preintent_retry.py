@@ -672,6 +672,99 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("blocked", result["status"])
         self.assertEqual(response, result["bootstrap_response"])
 
+    def test_selected_target_requires_receipt_before_opening_contract(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+        target = (str(contract), digest)
+        legacy = {"project": str(self.project), "workflow": "fix"}
+        raw_legacy = json.dumps({"status": "running", "contract_path": str(contract)}).encode()
+        config = {**legacy, "target_receipt_protocol": 1}
+        receipt = bootstrap.load("bootstrap_receipt")
+        frame = {"schema_version": 1, "event": "bootstrap-target", "config_sha256": receipt.config_digest(config),
+                 "contract_path": str(contract), "contract_sha256": digest, "preparation_status": "existing-run"}
+        raw = (json.dumps(frame) + "\n").encode()
+        with patch.object(bootstrap.journal, "file_sha256", side_effect=AssertionError("contract opened")):
+            with self.assertRaisesRegex(ValueError, "caller selection"):
+                bootstrap.decode_result(raw_legacy, legacy, (), expected_target=target)
+            with self.assertRaisesRegex(ValueError, "caller selection"):
+                bootstrap.decode_result(raw, config, (), expected_target=(str(contract), "0" * 64))
+            with self.assertRaisesRegex(ValueError, "caller selection"):
+                bootstrap.decode_result(raw, config, (), expected_target=(str(contract.parent / "other.json"), digest))
+        selected = bootstrap.decode_result(raw, config, (), expected_target=target)
+        self.assertEqual(frame, selected["bootstrap_target_receipt"])
+        with patch.object(bootstrap.journal, "open_regular", side_effect=AssertionError("contract opened")):
+            for recorded in ({"contract_path": str(contract)},
+                             {"contract_path": str(contract), "bootstrap_target_receipt": {**frame, "contract_sha256": "0" * 64}},
+                             {"contract_path": str(contract.parent / "other.json"), "bootstrap_target_receipt": frame}):
+                result = bootstrap.controller_result(self.project, "fix", recorded, (), expected_target=target)
+                self.assertEqual("uncertain", result["status"])
+                self.assertTrue(result["reconciliation_required"])
+
+    def test_bootstrap_status_checks_caller_target_before_controller_observation(self):
+        args = self.args()
+        with patch.object(bootstrap.journal, "start_worker", return_value=None):
+            first = bootstrap.advance(*args)
+        directory = Path(first["bootstrap_dir"])
+        config = json.loads((directory / "bootstrap-config.json").read_text())
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+        receipt = bootstrap.load("bootstrap_receipt")
+        frame = {"schema_version": 1, "event": "bootstrap-target", "config_sha256": receipt.config_digest(config),
+                 "contract_path": str(contract), "contract_sha256": digest, "preparation_status": "existing-run"}
+        payload = json.dumps(config, sort_keys=True, ensure_ascii=True)
+        argv = [sys.executable, "-I", "-B", str(Path(bootstrap.__file__).resolve()), "--worker"]
+        intent = {"argv": argv, "cwd": str(self.project), "stdin_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+                  "locks": bootstrap.journal.repository_locks.paths([str(self.project)], write=False),
+                  "policy_contract": None, "deadline": config["bootstrap_deadline_at"]}
+        raw = (json.dumps(frame) + "\n" + json.dumps({"status": "blocked", "contract_path": str(contract)}) + "\n").encode()
+        (directory / "bootstrap-1-stdout").write_bytes(raw)
+        observed = {"status": "finished", "intent": intent,
+                    "result": {"exit_code": 0, "stdout_sha256": hashlib.sha256(raw).hexdigest()}}
+        inspect = lambda _, identifier: observed if identifier == "bootstrap-1" else {"status": "absent"}
+        original_open = bootstrap.journal.open_regular
+        def guarded_open(path, *args, **kwargs):
+            if Path(path) == contract:
+                self.fail("Bootstrap opened the unselected contract")
+            return original_open(path, *args, **kwargs)
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.journal, "open_regular", side_effect=guarded_open), \
+             patch.object(bootstrap.journal, "file_sha256", side_effect=AssertionError("contract opened")):
+            result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), "0" * 64))
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap, "supervisor_module", return_value=SimpleNamespace(status=lambda _: {"status": "blocked"})):
+            result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), digest))
+        self.assertEqual(str(contract), result["contract_path"])
+        self.assertEqual(digest, result["controller_contract_sha256"])
+        (directory / "bootstrap-1-stderr").write_bytes(b"")
+        observed.update(status="uncertain", process={"status": "exited", "stdout_sha256": hashlib.sha256(raw).hexdigest(),
+                                                      "stderr_sha256": hashlib.sha256(b"").hexdigest()})
+        original_sha = bootstrap.journal.file_sha256
+        def guarded_sha(path):
+            if Path(path) == contract:
+                self.fail("Recovered bootstrap opened the unselected contract")
+            return original_sha(path)
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.journal, "open_regular", side_effect=guarded_open), \
+             patch.object(bootstrap.journal, "file_sha256", side_effect=guarded_sha):
+            result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), "0" * 64))
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        observed["status"] = "finished"
+        config_path = directory / "bootstrap-config.json"
+        config_path.write_text(json.dumps({**config, "bootstrap_deadline_at": "invalid"}))
+        with patch.object(bootstrap.journal, "inspect", side_effect=inspect), \
+             patch.object(bootstrap.journal, "open_regular", side_effect=guarded_open), \
+             patch.object(bootstrap.journal, "file_sha256", side_effect=guarded_sha):
+            result = bootstrap.status(self.project, directory, args[6], args[7], expected_target=(str(contract), "0" * 64))
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+
     def test_receipt_alone_does_not_authorize_an_unobserved_start(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
         contract.parent.mkdir(parents=True)
@@ -1725,6 +1818,8 @@ def load_tests(loader, tests, pattern):
                                BootstrapPreintentRetryTests("test_receipt_honors_adopted_contract_policy_before_observing_controller"),
                                BootstrapPreintentRetryTests("test_blocked_response_after_receipt_does_not_recommend_start"),
                                BootstrapPreintentRetryTests("test_receipt_response_with_contract_preserves_startup_failure"),
+                               BootstrapPreintentRetryTests("test_selected_target_requires_receipt_before_opening_contract"),
+                               BootstrapPreintentRetryTests("test_bootstrap_status_checks_caller_target_before_controller_observation"),
                                BootstrapPreintentRetryTests("test_receipt_alone_does_not_authorize_an_unobserved_start"),
                                BootstrapPreintentRetryTests("test_receipt_contract_change_during_status_requires_reconciliation"),
                                BootstrapPreintentRetryTests("test_conflicting_completed_response_exposes_observed_controller_stage"),
