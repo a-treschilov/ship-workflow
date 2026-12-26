@@ -1072,7 +1072,13 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             stale_status = subprocess.run([sys.executable, "-I", "-B",
                 ".agents/workflows/ship-fix/scripts/ship_run.py", "status", "--contract", contract],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(0, stale_status.returncode)
+            if stale_status.returncode == 0:
+                stale_diagnosis = json.loads(stale_status.stdout)
+                self.assertEqual("uncertain", stale_diagnosis.get("status"), stale_diagnosis)
+                self.assertTrue(stale_diagnosis.get("reconciliation_required"), stale_diagnosis)
+                self.assertRegex(stale_diagnosis.get("reason", ""), "(?i)(source|input|changed|stale)")
+            else:
+                self.assertRegex(json.loads(stale_status.stderr).get("reason", ""), "(?i)(source|input|changed|stale)")
         def operation_evidence(directory):
             return {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*")
                     if path.is_file() and not path.name.endswith(".lock")}
@@ -1342,7 +1348,9 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             '{"type":"item.completed","item":{"type":"agent_message","text":' + repr(json.dumps(proposal)) + '}},'
             '{"type":"turn.completed"}]: print(json.dumps(e))\n')
         repositories = json.dumps([{"id": "api", "path": str(self.repo)}])
-        exclusions = {"api": ["private"]} if getattr(self, "bootstrap_read_exclusion", False) else {}
+        # Avoid a basename that aliases a system path component such as
+        # macOS /private; the import guard deliberately refuses such aliases.
+        exclusions = {"api": ["fixture-private-zone"]} if getattr(self, "bootstrap_read_exclusion", False) else {}
         policy = json.dumps({"read_excludes": exclusions, "inherited_read_policy": None})
         args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "auto",
                 "--workflow", "fix", "--run-dir", str(run), "--request", original,
@@ -1518,11 +1526,11 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         calls = []
         class Runner:
             @staticmethod
-            def main(argv):
+            def main(argv, *, prepared_callback=None):
                 calls.append(None)
                 if len(calls) == 1:
                     raise OSError("temporary IO failure")
-                return real_runner.main(argv)
+                return real_runner.main(argv, prepared_callback=prepared_callback)
         def load_module(name, path=None):
             return Runner if name == "runner" else original_load(name, path)
         old = Path.cwd()

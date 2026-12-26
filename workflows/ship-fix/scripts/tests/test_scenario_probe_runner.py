@@ -475,8 +475,10 @@ class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
         marker.touch()
         ledger = operation.load("recovery_ledger")
         other.write_text("unrecorded change")
-        with self.assertRaises(ValueError):
-            ledger.recover(self.contract, result["blocker"], "Restored shared dependency")
+        refused = ledger.recover(self.contract, result["blocker"], "Restored shared dependency")
+        self.assertEqual("uncertain", refused["status"], refused)
+        self.assertTrue(refused.get("reconciliation_required"), refused)
+        self.assertRegex(refused.get("reason", ""), "(?i)(source|input|changed)")
         self.assertFalse(list((self.run / "operations").glob("same-run-recovery-*-request.json")))
         other.write_text("unchanged")
         while time.monotonic() < until:

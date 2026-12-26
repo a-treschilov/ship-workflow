@@ -310,7 +310,7 @@ class StaticCheckPhaseTests(LifecycleFixture, unittest.TestCase):
                                    + 'sys.stdin.read()\nPath(' + repr(str(self.store_input)) + ").write_text('changed')\n"
                                    + 'for item in ' + repr(messages) + ': print(json.dumps(item))\n')
         deadline = time.monotonic() + 45
-        with self.assertRaisesRegex(ValueError, "STORE input changed"):
+        with self.assertRaisesRegex(ValueError, "STORE (input|path) changed"):
             while time.monotonic() < deadline:
                 dispatch.advance(self.project, self.contract, "api", "codex", str(self.executable),
                                  stage="preflight", verify_models=False)

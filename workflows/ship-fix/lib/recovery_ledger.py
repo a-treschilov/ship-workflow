@@ -30,6 +30,18 @@ def paths(contract, number):
             root / ("same-run-recovery-" + str(number) + "-result.json"))
 
 
+def verify_serialization_lock(directory, fd, name):
+    """Reject a lock that was unlinked or replaced while a request waited."""
+    probe.verify_history_lock(directory, fd)
+    descriptor = os.fstat(fd)
+    try:
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError("Recovery serialization lock changed") from error
+    if not stat.S_ISREG(descriptor.st_mode) or not os.path.samestat(descriptor, named):
+        raise ValueError("Recovery serialization lock changed")
+
+
 def observation(contract, value, identifier, expected_status, *, workflow, journal, runtime, verify_binding=False):
     """Verify sealed observation artifacts without assuming the source is still current."""
     if not isinstance(identifier, str) or not re.fullmatch(r"recovery-probe-[0-9a-f]{64}", identifier):
@@ -269,10 +281,50 @@ def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_con
     if expected_contract_sha256 is not None and (not isinstance(expected_contract_sha256, str)
             or re.fullmatch(r"[0-9a-f]{64}", expected_contract_sha256) is None):
         raise ValueError("Invalid selected contract hash")
+    def run():
+        try:
+            return _recover(contract_path, blocker, reason, gates=gates)
+        except ValueError as error:
+            if "Recovery serialization lock changed" not in str(error):
+                raise
+            value = gates.workflow.contract(str(contract_path))
+            return lock_uncertain(Path(contract_path), blocker, str(error), value, gates=gates)
     if policies or expected_contract_sha256 is not None:
         with gates.runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
-            return _recover(contract_path, blocker, reason, gates=gates)
-    return _recover(contract_path, blocker, reason, gates=gates)
+            return run()
+    return run()
+
+
+def lock_uncertain(contract, blocker, reason, value, *, gates):
+    """Report possible pending probes without treating an unlocked scan as settled history."""
+    workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
+    operations = contract.parent / "operations"
+    possible = []
+    try:
+        entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
+        for request, request_path, _, outcome, _, _ in entries:
+            if outcome is not None:
+                continue
+            task, _, _, _ = observation(contract, value, request["blocker"], "unavailable", workflow=workflow,
+                                         journal=journal, runtime=runtime, verify_binding=True)
+            identifier = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"],
+                                          "after", request["reason"])
+            suffixes = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                        "-stdout", "-stderr", "-worker-request.json", "-worker-binding.json",
+                        "-handoff-complete.json", "-handoff-failure.json", "-recovery-probe-task.json")
+            runtime.guard(contract, [operations, *(operations / (identifier + suffix) for suffix in suffixes)])
+            observed = journal.inspect_current(operations, identifier)
+            possible.append({**observed, "operation": identifier, "possibly_live": True,
+                             "recovery_path": str(request_path)})
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        # A concurrent publication or inaccessible evidence leaves the
+        # inventory incomplete. Never use this scan to infer termination.
+        pass
+    return {"status": "uncertain", "reason": reason, "blocker": blocker, "reconciliation_required": True,
+            "next_action": "observe", "observation": possible[0] if possible else
+            {"status": "unavailable", "possibly_live": True}, "possible_operations": possible,
+            "recovery_retries_used": None, "recovery_retries_remaining": None,
+            "recovery_retries_limit": (value.get("autonomy") or {}).get("recovery_retries", 0)}
 
 
 def _recover(contract_path, blocker, reason, *, gates):
@@ -287,27 +339,114 @@ def _recover(contract_path, blocker, reason, *, gates):
     value = workflow.contract(str(contract))
     operations = contract.parent / "operations"
     lock_path = operations / "same-run-recovery.lock"
-    runtime.guard(contract, [operations, lock_path])
-    with workflow.state.open_directory(operations, create=True) as directory:
-        fd = journal.descriptor_paths.open_shared_file(lock_path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                                        0o600, dir_fd=directory)
+    try:
+        runtime.guard(contract, [operations, lock_path, operations / "same-run-recovery.lock-anchor"])
+    except (OSError, ValueError):
+        return lock_uncertain(contract, blocker, "Recovery serialization lock cannot be verified; reconciliation is required",
+                              value, gates=gates)
+    with workflow.state.open_directory(operations) as directory:
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("Recovery serialization lock is not a regular file")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fd = os.open(lock_path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return lock_uncertain(contract, blocker, "Recovery serialization lock is missing; reconciliation is required",
+                                  value, gates=gates)
+        except OSError:
+            return lock_uncertain(contract, blocker, "Recovery serialization lock cannot be verified; reconciliation is required",
+                                  value, gates=gates)
+        try:
+            verify_serialization_lock(directory, fd, lock_path.name)
+            prior_results = None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                try:
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                    with os.scandir(directory) as entries:
+                        prior_results = {entry.name for entry in entries
+                                         if re.fullmatch(r"same-run-recovery-[1-9][0-9]*-result\.json", entry.name)}
+                    for name in prior_results:
+                        runtime.guard(contract, [operations / name])
+                        if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+                            raise ValueError("Recovery result is not a regular file")
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                contended = False
+            except BlockingIOError:
+                contended = True
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            verify_serialization_lock(directory, fd, lock_path.name)
+            def publish_record(path, record):
+                """Publish through the locked directory and report ambiguous completion."""
+                verify_serialization_lock(directory, fd, lock_path.name)
+                try:
+                    journal.publish_at(directory, path.name, record,
+                        guard=lambda name: runtime.guard(contract, [operations / name]),
+                        before_link=lambda: verify_serialization_lock(directory, fd, lock_path.name))
+                except (OSError, ValueError):
+                    try:
+                        present = journal.exists_at(directory, path.name)
+                    except (OSError, ValueError):
+                        return False
+                    if present:
+                        return False
+                    raise
+                try:
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                except (OSError, ValueError):
+                    return False
+                return True
             entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
             limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
+            def unconfirmed_probe(task, boundary, correction, error, *, request=None, request_path=None):
+                identifier = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"], boundary, correction)
+                suffixes = (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",
+                            "-stdout", "-stderr", "-worker-request.json", "-worker-binding.json",
+                            "-handoff-complete.json", "-handoff-failure.json", "-recovery-probe-task.json")
+                try:
+                    runtime.guard(contract, [operations, *(operations / (identifier + suffix) for suffix in suffixes)])
+                    observed = journal.inspect_current(operations, identifier)
+                    if not isinstance(observed, dict):
+                        raise ValueError("Invalid recovery probe observation")
+                except (OSError, ValueError, TypeError, KeyError) as observation_error:
+                    observed = {"status": "unavailable", "reason": str(observation_error)}
+                settled = observed.get("status") == "finished" and observed.get("binding_status") != "unverified"
+                lower_bound = max(len(entries), request["number"] if request else 0)
+                return {"status": "uncertain", "reason": "Recovery probe requires reconciliation: " + str(error),
+                        "stage": "recovery-probe", "repo": task["repo"], "phase_id": identifier, "blocker": blocker,
+                        **({"recovery": request["number"], "recovery_path": str(request_path)} if request else {}),
+                        "observation": {**observed, "operation": identifier, "possibly_live": not settled}, "reconciliation_required": True,
+                        "next_action": "inspect-evidence" if settled else "observe", "recovery_retries_used": None,
+                        "recovery_retries_used_at_least": lower_bound, "recovery_retries_remaining": None,
+                        "recovery_retries_limit": limit}
             existing = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
-            if existing and (existing[3] is None or existing[3]["status"] == "available"
+            joined_completion = (existing is not None and existing[3] is not None and prior_results is not None
+                                 and existing[4].name not in prior_results)
+            ambiguous_completion = (existing is not None and (contended or prior_results is None) and existing[3] is not None
+                                    and existing[3]["status"] != "available" and existing[0]["reason"] != reason
+                                    and (prior_results is None or existing[4].name in prior_results))
+            pending = next((entry for entry in entries if entry[3] is None), None)
+            if pending and (existing is None or pending[0]["number"] != existing[0]["number"]):
+                return {"status": "blocked", "reason": "Another recovery observation is unresolved",
+                        "blocker": pending[0]["blocker"], "recovery": pending[0]["number"],
+                        "recovery_path": str(pending[1]), "recovery_retries_used": len(entries),
+                        "recovery_retries_limit": limit}
+            if ambiguous_completion:
+                request, request_path, _, outcome, result_path, _ = existing
+                return {"status": "uncertain", "reason": "Recovery lock was busy; inspect the recorded result before retrying",
+                        "blocker": blocker, "recovery": request["number"], "recovery_path": str(request_path),
+                        "result_path": str(result_path), "recorded_reason": request["reason"],
+                        "observation": {"status": outcome["status"], "path": outcome["after_path"],
+                                        "sha256": outcome["after_sha256"]}, "next_action": "inspect-evidence",
+                        "recovery_retries_used": len(entries), "recovery_retries_limit": limit}
+            if existing and (joined_completion or existing[3] is None or existing[3]["status"] == "available"
                              or existing[0]["reason"] == reason):
                 request, request_path, request_sha, outcome, result_path, task = existing
             else:
-                pending = next((entry for entry in entries if entry[3] is None), None)
-                if pending:
-                    return {"status": "blocked", "reason": "Another recovery observation is unresolved",
-                            "blocker": pending[0]["blocker"], "recovery": pending[0]["number"],
-                            "recovery_path": str(pending[1]), "recovery_retries_used": len(entries),
-                            "recovery_retries_limit": limit}
                 if len(entries) >= limit:
                     raise ValueError("Recovery budget exhausted")
                 deadline = journal.autonomous_deadline(str(contract))
@@ -317,8 +456,13 @@ def _recover(contract_path, blocker, reason, *, gates):
                                                                workflow=workflow, journal=journal, runtime=runtime,
                                                                verify_binding=True)
                 require_confirmed_check(contract, task["phase_id"], journal=journal, runtime=runtime)
-                live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
-                                     task["check_id"], "before")
+                try:
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                    live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
+                                         task["check_id"], "before")
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+                    return unconfirmed_probe(task, "before", "", error)
                 if live.get("status") in {"running", "uncertain", "blocked"}:
                     return {"status": live["status"], "reason": live.get("reason", "Waiting for blocker observation"),
                             "blocker": blocker, "observation": live, "recovery_retries_used": len(entries),
@@ -335,7 +479,13 @@ def _recover(contract_path, blocker, reason, *, gates):
                            "contract_sha256": workflow.guarded_sha(contract, value), "blocker": blocker,
                            "reason": reason, "before_path": str(before_path), "before_sha256": before_sha,
                            "previous_request_sha256": entries[-1][2] if entries else None, "created_at": journal.now()}
-                journal.publish(request_path, request, policy_contract=str(contract))
+                if not publish_record(request_path, request):
+                    return {"status": "uncertain", "reason": "Recovery request publication requires reconciliation",
+                            "blocker": blocker, "recovery": request["number"], "recovery_path": str(request_path),
+                            "publication_path": str(request_path), "reconciliation_required": True,
+                            "next_action": "inspect-evidence", "recovery_retries_used": None,
+                            "recovery_retries_used_at_least": len(entries), "recovery_retries_remaining": None,
+                            "recovery_retries_limit": limit}
                 request_sha = workflow.guarded_sha(request_path, value)
                 outcome = None
             if outcome is None:
@@ -357,12 +507,24 @@ def _recover(contract_path, blocker, reason, *, gates):
                                 "recovery_retries_used": max(len(entries), request["number"]),
                                 "recovery_retries_limit": limit}
                     raise
-                after = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
-                                      task["check_id"], "after", request["reason"])
+                try:
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                    after = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
+                                          task["check_id"], "after", request["reason"])
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+                    return unconfirmed_probe(task, "after", request["reason"], error, request=request, request_path=request_path)
                 if after.get("status") in {"available", "unavailable", "unverified"}:
                     outcome = {"schema_version": 1, "request_sha256": request_sha, "status": after["status"],
                                "after_path": after["path"], "after_sha256": after["sha256"]}
-                    journal.publish(result_path, outcome, policy_contract=str(contract))
+                    if not publish_record(result_path, outcome):
+                        return {"status": "uncertain", "reason": "Recovery result publication requires reconciliation",
+                                "blocker": blocker, "recovery": request["number"], "recovery_path": str(request_path),
+                                "result_path": str(result_path), "publication_path": str(result_path),
+                                "observation": after, "reconciliation_required": True, "next_action": "inspect-evidence",
+                                "recovery_retries_used": None, "recovery_retries_remaining": None,
+                                "recovery_retries_used_at_least": max(len(entries), request["number"]),
+                                "recovery_retries_limit": limit}
             else:
                 after = {"status": outcome["status"], "path": outcome["after_path"], "sha256": outcome["after_sha256"]}
             used = max(len(entries), request["number"])

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import io
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -254,35 +255,36 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
             self.assertIs(reviewer.call_args.kwargs["verify_completion"], schedule.completion_status)
 
     def test_auto_refreshes_controller_status_instead_of_reusing_start_response(self):
-        run = self.project / "plans/.fix-runs/automatic"
-        contract = run / "contract.json"
-        recorded = {"status": "running", "contract_path": str(contract), "preparation_status": "prepared"}
-        status_calls = []
+        with tempfile.TemporaryDirectory() as root:
+            project = (Path(root) / "project").resolve()
+            contract = project / "plans/.fix-runs/automatic/contract.json"
+            contract.parent.mkdir(parents=True)
+            contract.write_text("{}")
+            recorded = {"status": "running", "contract_path": str(contract), "preparation_status": "prepared"}
+            status_calls = []
 
-        class FakeSupervisor:
-            @staticmethod
-            def status(path):
-                self.assertEqual(contract, path)
-                status_calls.append(path)
-                return {"status": "blocked", "reason": "A real gate failed"}
+            class FakeSupervisor:
+                @staticmethod
+                def status(path):
+                    self.assertEqual(contract, path)
+                    status_calls.append(path)
+                    return {"status": "blocked", "reason": "A real gate failed"}
 
-        with patch.object(bootstrap, "load", return_value=FakeSupervisor) as loader:
-            result = bootstrap.controller_result(self.project, "fix", recorded, ())
-            again = bootstrap.controller_result(self.project, "fix", recorded, ())
-        self.assertEqual("blocked", again["status"])
-        loader.assert_called_once_with("autonomous_supervisor")
-        self.assertEqual([contract, contract], status_calls)
-        self.assertEqual(("blocked", "A real gate failed", str(contract)),
-                         (result["status"], result["reason"], result["contract_path"]))
-        recorded["contract_path"] = str(self.root / "other/contract.json")
-        invalid = bootstrap.controller_result(self.project, "fix", recorded, ())
-        self.assertEqual("uncertain", invalid["status"])
-        self.assertTrue(invalid["reconciliation_required"])
-        self.assertIn("invalid controller contract", invalid["reason"])
+            with patch.object(bootstrap, "load", return_value=FakeSupervisor) as loader:
+                result = bootstrap.controller_result(project, "fix", recorded, ())
+                again = bootstrap.controller_result(project, "fix", recorded, ())
+            self.assertEqual("blocked", again["status"])
+            loader.assert_called_once_with("autonomous_supervisor")
+            self.assertEqual([contract, contract], status_calls)
+            self.assertEqual(("blocked", "A real gate failed", str(contract)),
+                             (result["status"], result["reason"], result["contract_path"]))
+            recorded["contract_path"] = str(Path(root) / "other/contract.json")
+            invalid = bootstrap.controller_result(project, "fix", recorded, ())
+            self.assertEqual("uncertain", invalid["status"])
+            self.assertTrue(invalid["reconciliation_required"])
+            self.assertIn("invalid controller contract", invalid["reason"])
 
     def test_auto_does_not_report_completion_when_final_evidence_is_stale(self):
-        contract = self.project / "plans/.fix-runs/automatic/contract.json"
-
         class FakeSupervisor:
             @staticmethod
             def status(path):
@@ -290,16 +292,21 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
 
             class workflow:
                 @staticmethod
-                def contract(path):
+                def contract(path, **kwargs):
                     return {"schema_version": 2}
 
             class schedule:
                 @staticmethod
-                def completion_status(path, value):
+                def completion_status(path, value, **kwargs):
                     raise ValueError("Completion source changed after certification")
 
-        with patch.object(bootstrap, "load", return_value=FakeSupervisor):
-            result = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+        with tempfile.TemporaryDirectory() as root:
+            project = (Path(root) / "project").resolve()
+            contract = project / "plans/.fix-runs/automatic/contract.json"
+            contract.parent.mkdir(parents=True)
+            contract.write_text("{}")
+            with patch.object(bootstrap, "load", return_value=FakeSupervisor):
+                result = bootstrap.controller_result(project, "fix", {"contract_path": str(contract)}, ())
         self.assertEqual("uncertain", result["status"])
         self.assertTrue(result["reconciliation_required"])
         self.assertIn("source changed", result["reason"])

@@ -2159,7 +2159,8 @@ def implementation_proof_access():
     return agent_implementation_proof_module.Access(
         agent_operation_seals=agent_operation_seals, event_manifest=event_manifest, gate_failure_proof=gate_failure_proof,
         gap_assessment_proof=gap_assessment_proof,
-        guard_path=guard_path, in_scope=in_scope, guarded_resolve=guarded_resolve, guarded_sha=guarded_sha,
+        guard_path=guard_path, in_scope=in_scope, guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve, guarded_sha=guarded_sha,
         repo_read_excludes=repo_read_excludes, require=require, state=state, timestamp=timestamp)
 
 

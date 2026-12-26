@@ -146,6 +146,12 @@ An opted-in contract can also declare a dependency observation for an empirical 
 An unavailable dependency is reported with a blocker ID; after a concrete correction, `ship_run.py recover`
 records and observes it under a separate run-wide allowance before the original check is retried. The retry must
 still pass and its recovery evidence is retained in the run history.
+Requests join a reservation for the same blocker when its result is published after ledger observation begins,
+retaining its original reason. If the lock holder cannot be identified and an unsuccessful
+result already exists, the request reports uncertainty without spending another attempt.
+If lock identity is lost during publication, the response reports unknown exact budget usage and an audited
+lower bound until the history can be inspected. A missing recovery lock or its identity anchor requires reconciliation;
+older observations remain available for read-only audit.
 The direct command supports compatible unbound history but cannot yet recover a controller-bound observation;
 its inherited-policy limitations are described in the protocol.
 Recovery of a repository check requires a confirmed result for its failed operation; an unverified worker result

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -52,6 +53,10 @@ class SliceAuthorPreintentTests(AutonomousSliceImplementationTests):
         self.assertFalse((self.run / "operations" / (identifier + "-slice-author-retired.json")).exists())
 
     def test_preintent_respects_retry_budget(self):
+        installed = self.project / ".agents/workflows/ship-fix"
+        source = installed.resolve()
+        installed.unlink()
+        shutil.copytree(source, installed, ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
         args, identifier = self.failed_launch(technical_retries=0)
         result = self.run_step(auto, args)
         self.assertEqual("blocked", result["status"], result)

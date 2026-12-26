@@ -132,7 +132,7 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         original_run_mode = self.run.stat().st_mode & 0o777
         original_operations_mode = operations.stat().st_mode & 0o777
         try:
-            ledger_lock.chmod(0o444)
+            ledger_lock.chmod(0o400)
             operations.chmod(0o555)
             self.run.chmod(0o555)
             readonly = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
@@ -147,33 +147,33 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         try:
             missing = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract, workflow,
                                               autonomous_review.journal, runtime)
-            self.assertEqual("inspect-evidence", missing["diagnosis"]["next_action"], missing)
+            self.assertEqual("observe", missing["diagnosis"]["next_action"], missing)
             self.assertFalse(ledger_lock.exists())
             os.mkfifo(ledger_lock)
             try:
                 malformed = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract,
                                                     workflow, autonomous_review.journal, runtime)
-                self.assertEqual("inspect-evidence", malformed["diagnosis"]["next_action"], malformed)
-                self.assertIn("not a regular file", malformed["diagnosis"]["budget_error"])
+                self.assertEqual("observe", malformed["diagnosis"]["next_action"], malformed)
+                self.assertIn("serialization lock", malformed["diagnosis"]["budget_error"])
                 ledger = autonomous_review.load("recovery_ledger")
-                with self.assertRaisesRegex(ValueError, "not a regular file"):
-                    ledger.recover(self.contract, blocker, "Restored reviewer host executable")
+                unresolved = ledger.recover(self.contract, blocker, "Restored reviewer host executable")
+                self.assertEqual("uncertain", unresolved["status"], unresolved)
+                self.assertTrue(unresolved["reconciliation_required"], unresolved)
             finally:
                 ledger_lock.unlink()
             before_intents = sorted(path.name for path in operations.glob("*-intent.json"))
-            prior_observation = result["dependency_observation"]["sha256"]
             revisited = autonomous_review.advance(*args)
-            self.assertEqual("unavailable", revisited["dependency_observation"]["status"], revisited)
-            self.assertEqual(prior_observation, revisited["dependency_observation"]["sha256"])
+            self.assertEqual("uncertain", revisited["status"], revisited)
+            self.assertTrue(revisited["reconciliation_required"], revisited)
             self.assertEqual(before_intents, sorted(path.name for path in operations.glob("*-intent.json")))
-            self.assertTrue(ledger_lock.is_file())
-            upgraded = diagnosis.attach_budget({**revisited, "repo": "api", "stage": "review"}, self.contract,
-                                               workflow, autonomous_review.journal, runtime)
-            self.assertEqual("recover", upgraded["diagnosis"]["next_action"], upgraded)
+            self.assertFalse(ledger_lock.exists())
         finally:
             if ledger_lock.exists():
                 ledger_lock.unlink()
             moved_lock.rename(ledger_lock)
+        restored = diagnosis.attach_budget({**result, "repo": "api", "stage": "review"}, self.contract,
+                                           workflow, autonomous_review.journal, runtime)
+        self.assertEqual("recover", restored["diagnosis"]["next_action"], restored)
         runner_path = Path(autonomous_review.__file__).parent.parent / "scripts" / "ship_run.py"
         runner_spec = importlib.util.spec_from_file_location("test_reviewer_status_runner", runner_path)
         runner = importlib.util.module_from_spec(runner_spec)

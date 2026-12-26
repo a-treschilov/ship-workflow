@@ -52,6 +52,81 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertEqual(result["authorization_path"], diagnostic["evidence"]["authorization_path"])
 
+    def test_unknown_recovery_budget_retains_audited_lower_bound(self):
+        result = {"status": "uncertain", "stage": "recovery", "reason": "Publication requires reconciliation",
+                  "reconciliation_required": True, "recovery_retries_used": None,
+                  "recovery_retries_used_at_least": 1, "recovery_retries_limit": 3}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual({"used": None, "used_at_least": 1, "limit": 3, "remaining": None},
+                         diagnostic["budgets"]["recovery_retries"])
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+
+    def test_unavailable_probe_and_unknown_budget_survive_history_audit(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 3}}
+        ledger, spec = Mock(), Mock()
+        result = {"status": "uncertain", "stage": "recovery-probe", "phase_id": "probe-1",
+                  "observation": {"status": "unavailable", "operation": "probe-1", "possibly_live": True},
+                  "reconciliation_required": True, "recovery_retries_used": None,
+                  "recovery_retries_used_at_least": 2, "recovery_retries_limit": 3}
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+        for observed in ({"status": "absent"}, OSError("operation is inaccessible")):
+            journal.inspect.side_effect = observed if isinstance(observed, Exception) else None
+            journal.inspect.return_value = observed
+            for count in (1, 2):
+                ledger.history.return_value = [({"blocker": "other"}, None, None, {"status": "unavailable"})] * count
+                with self.subTest(observed=observed, count=count), \
+                     patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                     patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                    diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+                self.assertEqual("observe", diagnostic["next_action"])
+                self.assertEqual({"used": None, "used_at_least": 2, "limit": 3, "remaining": None, "observed": count},
+                                 diagnostic["budgets"]["recovery_retries"])
+                if count < 2:
+                    self.assertIn("lower bound", diagnostic["budget_error"])
+        journal.inspect.side_effect = None
+        journal.inspect.return_value = {"status": "absent"}
+        ledger.history.return_value = []
+        for autonomy in ({"recovery_retries": 0}, {}):
+            workflow.contract.return_value = {"autonomy": autonomy}
+            with self.subTest(autonomy=autonomy), \
+                 patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                 patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual("observe", diagnostic["next_action"])
+            self.assertIn("conflicts", diagnostic["budget_error"])
+            self.assertIsNone(diagnostic["budgets"]["recovery_retries"]["used"])
+        ledger.lock_uncertain.return_value = {"observation": {"status": "unavailable", "possibly_live": True},
+                                               "possible_operations": []}
+        for autonomy in ({"recovery_retries": 1}, {}):
+            workflow.contract.return_value = {"autonomy": autonomy}
+            with self.subTest(lock_missing=True, autonomy=autonomy), \
+                 patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                 patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger), \
+                 patch.object(diagnosis, "recovery_history_snapshot",
+                              side_effect=ValueError("Recovery serialization lock is missing")):
+                diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual("observe", diagnostic["next_action"])
+            self.assertEqual({"used": None, "used_at_least": 2, "limit": 3, "remaining": None},
+                             diagnostic["budgets"]["recovery_retries"])
+            self.assertIn("conflicts", diagnostic["budget_conflict"])
+
+    def test_exact_recorded_recovery_limit_conflict_is_not_discarded(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        ledger, spec = Mock(), Mock()
+        ledger.history.return_value = []
+        result = {"status": "blocked", "recovery_retries_used": 1, "recovery_retries_limit": 3}
+        for autonomy in ({"recovery_retries": 3}, {"recovery_retries": 1}, {"recovery_retries": 0}, {}):
+            workflow.contract.return_value = {"autonomy": autonomy}
+            with self.subTest(autonomy=autonomy), \
+                 patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                 patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual(3, diagnostic["budgets"]["recovery_retries"]["limit"])
+            self.assertEqual(1, diagnostic["budgets"]["recovery_retries"]["used"])
+            self.assertIn("lower bound" if autonomy.get("recovery_retries") == 3 else "limit",
+                          diagnostic["budget_error"])
+
     def test_attribution_preserves_nested_worker_observation(self):
         nested = {"status": "uncertain", "process": {"status": "exited"}}
         observation = {"status": "uncertain", "binding_status": "unverified", "observation": nested}

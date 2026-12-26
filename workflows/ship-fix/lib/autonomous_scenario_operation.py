@@ -425,7 +425,11 @@ def failed_dependency(contract, value, saved, result):
     if observation["status"] == "available":
         return result
     if observation["status"] in {"running", "uncertain"}:
-        return {**result, "status": observation["status"], "reason": "Observing scenario dependency",
+        reconciliation = observation.get("reconciliation_required") is True
+        return {**result, "status": observation["status"],
+                "reason": observation.get("reason", "Observing scenario dependency") if reconciliation
+                          else "Observing scenario dependency",
+                **({"reconciliation_required": True} if reconciliation else {}),
                 "dependency_observation": observation, "check_id": "scenario.probe"}
     reason = ("Declared scenario dependency is unavailable" if observation["status"] == "unavailable"
               else "Declared scenario dependency could not be verified")

@@ -244,6 +244,8 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
                                     "dependency_observation": {"status": "unverified", "reason": str(error)}}
                         if observation["status"] in {"running", "uncertain"}:
                             return {**stopped, "status": observation["status"], "diagnostic": diagnostic,
+                                    **({"reconciliation_required": True, "reason": observation.get("reason")}
+                                       if observation.get("reconciliation_required") is True else {}),
                                     "dependency_observation": observation}
                         if observation["status"] == "unavailable":
                             return {**stopped, "diagnostic": diagnostic, "dependency_observation": observation,

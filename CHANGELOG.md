@@ -4,8 +4,14 @@
 
 ### Improvements
 
+- Join a recovery reservation after lock contention even when an unsuccessful observation completes during the wait,
+  avoiding an extra recovery attempt for a concurrent request. Ambiguous lock ownership is reported without spending
+  another attempt; a missing lock or possible publication after lock replacement requires reconciliation.
+- Bind the recovery lock to a filesystem hard-link identity anchor. If that identity is unavailable, preserve
+  potentially live operations and unknown budget usage for reconciliation instead of recreating the lock.
 - Require a confirmed, bound failed-check result before starting new independent attribution after slice integration;
   keep historical attribution auditable.
+- Audit pre-intent check evidence through the guarded artifact reader when validating a gate repair.
 - Refuse new repository-check recovery observations and fresh retries while the failed check operation lacks a
   confirmed result; report possible active correction work as uncertain and preserve historical recovery audit.
 - Report recovery history as being updated while its writer holds the lock, including before a request is published;

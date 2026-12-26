@@ -692,10 +692,10 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
         self.save("contract.json", self.c)
         self.descriptor()
         original = setup.review.helper
-        def interrupted(project, *args):
+        def interrupted(project, *args, **kwargs):
             if args[0] == "transition":
                 raise OSError("interrupted before transition")
-            return original(project, *args)
+            return original(project, *args, **kwargs)
         with patch.object(setup.review, "helper", side_effect=interrupted):
             with self.assertRaisesRegex(OSError, "before transition"):
                 self.advance()
@@ -718,10 +718,10 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
     def test_interrupted_initialization_reuses_setup_and_source(self):
         self.descriptor()
         original = setup.review.helper
-        def interrupt_transition(project, *args):
+        def interrupt_transition(project, *args, **kwargs):
             if args[0] == "transition":
                 raise OSError("interrupted before transition")
-            return original(project, *args)
+            return original(project, *args, **kwargs)
         with patch.object(setup.review, "helper", side_effect=interrupt_transition):
             with self.assertRaisesRegex(OSError, "interrupted before transition"):
                 self.advance()
@@ -750,10 +750,10 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
     def test_changed_source_after_interruption_is_not_rebased(self):
         self.descriptor()
         original = setup.review.helper
-        def interrupt_transition(project, *args):
+        def interrupt_transition(project, *args, **kwargs):
             if args[0] == "transition":
                 raise OSError("interrupted")
-            return original(project, *args)
+            return original(project, *args, **kwargs)
         with patch.object(setup.review, "helper", side_effect=interrupt_transition):
             with self.assertRaises(OSError):
                 self.advance()

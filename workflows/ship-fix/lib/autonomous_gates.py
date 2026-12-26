@@ -254,7 +254,11 @@ def observe_failed_dependencies(contract, value, repo, kind, result):
         if observation["status"] == "available":
             continue
         if observation["status"] in {"running", "uncertain"}:
-            return {**result, "status": observation["status"], "reason": "Observing failed check dependency",
+            reconciliation = observation.get("reconciliation_required") is True
+            return {**result, "status": observation["status"],
+                    "reason": observation.get("reason", "Observing failed check dependency") if reconciliation
+                              else "Observing failed check dependency",
+                    **({"reconciliation_required": True} if reconciliation else {}),
                     "dependency_observation": observation, "check_id": check_id}
         reason = ("Declared check dependency is unavailable" if observation["status"] == "unavailable"
                   else "Declared check dependency could not be verified")

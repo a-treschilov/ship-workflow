@@ -678,7 +678,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
 
         class InvalidRunner:
             @staticmethod
-            def main(argv):
+            def main(argv, *, prepared_callback=None):
                 revision = int(argv[argv.index("--proposal-revision") + 1])
                 revisions.append(revision)
                 retry_limits.append(int(argv[argv.index("--proposal-retry-limit") + 1]))
@@ -701,7 +701,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         calls = []
         class Runner:
             @staticmethod
-            def main(_argv):
+            def main(_argv, *, prepared_callback=None):
                 calls.append(None)
                 if len(calls) <= 2:
                     raise OSError("temporary IO failure")
@@ -725,7 +725,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         original_proposal = {"schema_version": 1, "slicing": ["api"], "slicing_required": ["api"]}
         class Runner:
             @staticmethod
-            def main(argv):
+            def main(argv, *, prepared_callback=None):
                 revision = int(argv[argv.index("--proposal-revision") + 1])
                 calls.append(revision)
                 if len(calls) == 1:
@@ -753,7 +753,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         calls = []
         class Runner:
             @staticmethod
-            def main(_argv):
+            def main(_argv, *, prepared_callback=None):
                 calls.append(None)
                 raise OSError("persistent error")
         original_load = bootstrap.load
@@ -775,7 +775,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         calls = []
         class Runner:
             @staticmethod
-            def main(_argv):
+            def main(_argv, *, prepared_callback=None):
                 calls.append(None)
                 raise OSError("error " + str(len(calls)))
         original_load = bootstrap.load
@@ -794,7 +794,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         calls = []
         class Runner:
             @staticmethod
-            def main(_argv):
+            def main(_argv, *, prepared_callback=None):
                 calls.append(None)
                 if len(calls) <= 2:
                     raise OSError("temporary IO failure")
@@ -837,7 +837,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         calls = []
         class Runner:
             @staticmethod
-            def main(_argv):
+            def main(_argv, *, prepared_callback=None):
                 calls.append(None)
                 plan.write_text("changed plan\n")
                 return {"status": "running", "stage": "proposal"}
@@ -860,7 +860,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         (directory / "recovery").symlink_to(outside, target_is_directory=True)
         class Runner:
             @staticmethod
-            def main(_argv):
+            def main(_argv, *, prepared_callback=None):
                 raise OSError("temporary IO failure")
         original_load = bootstrap.load
         def load_module(name, path=None):
@@ -888,7 +888,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
 
         class ChangingRunner:
             @staticmethod
-            def main(argv):
+            def main(argv, *, prepared_callback=None):
                 calls.append(argv)
                 plan.write_text("Changed plan\n")
                 return {"status": "running", "stage": "proposal"}

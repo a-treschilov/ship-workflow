@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import re
 import stat
+from types import SimpleNamespace
 
 
 EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
@@ -25,6 +26,8 @@ WRAPPER_EVIDENCE_KEYS = ("unresolved_operations", "controller_observations", "bo
 def unconfirmed_observation(observation):
     if not isinstance(observation, dict):
         return False
+    if observation.get("possibly_live") is True:
+        return True
     process = observation.get("process")
     process_status = process.get("status") if isinstance(process, dict) else None
     if (observation.get("status") == "running" or process_status == "running"
@@ -60,6 +63,10 @@ def recorded_budgets(detail):
         used, limit = detail.get(name + "_used"), detail.get(name + "_limit")
         if type(used) is int and type(limit) is int and 0 <= used <= limit:
             budgets[name] = {"used": used, "limit": limit, "remaining": limit - used}
+        elif used is None and type(limit) is int:
+            minimum = detail.get(name + "_used_at_least")
+            if type(minimum) is int and 0 <= minimum <= limit:
+                budgets[name] = {"used": None, "used_at_least": minimum, "limit": limit, "remaining": None}
     precheck = detail.get("precheck")
     if isinstance(precheck, dict):
         if "used_passes" not in precheck and isinstance(precheck.get("budget"), dict):
@@ -395,6 +402,10 @@ def reconcile_activity(result, diagnostic, matched, observation):
 def require_activity_inspection(result, diagnostic, matched, message):
     """Do not treat a missing or unbound operation as confirmed complete."""
     diagnostic["operation_binding_error"] = message
+    if any(isinstance(item.get("observation"), dict) and item["observation"].get("possibly_live") is True
+           for item in matched):
+        diagnostic["next_action"] = "observe"
+        return
     remaining = [item for item in diagnostic.get("active_operations", []) if item not in matched]
     if not remaining and result.get("status") not in {"running", "stopping"}:
         diagnostic["next_action"] = "inspect-evidence"
@@ -677,19 +688,27 @@ def retired_reviewer_snapshot(contract, value, diagnostic, ledger, workflow, jou
     """Audit the recovery ledger and retired reviewer as one serialized observation."""
     operations = Path(contract).parent / "operations"
     lock_path = operations / "same-run-recovery.lock"
-    runtime.guard(contract, [operations, lock_path])
+    try:
+        runtime.guard(contract, [operations, lock_path, operations / "same-run-recovery.lock-anchor"])
+    except (OSError, ValueError) as error:
+        raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required") from error
     with workflow.state.open_directory(operations) as directory:
-        fd = os.open(lock_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("Recovery serialization lock is not a regular file")
+            fd = os.open(lock_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError as error:
+            raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required") from error
+        try:
+            ledger.verify_serialization_lock(directory, fd, lock_path.name)
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            ledger.verify_serialization_lock(directory, fd, lock_path.name)
             entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
                                      verify_binding=bound)
             try:
                 verified = verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime)
+                ledger.verify_serialization_lock(directory, fd, lock_path.name)
                 return entries, verified, None
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                ledger.verify_serialization_lock(directory, fd, lock_path.name)
                 return entries, None, error
         finally:
             os.close(fd)
@@ -699,7 +718,10 @@ def recovery_history_snapshot(contract, value, ledger, workflow, journal, runtim
     """Observe the recovery ledger without waiting for or creating its writer lock."""
     operations = Path(contract).parent / "operations"
     lock_path = operations / "same-run-recovery.lock"
-    runtime.guard(contract, [operations, lock_path])
+    try:
+        runtime.guard(contract, [operations, lock_path, operations / "same-run-recovery.lock-anchor"])
+    except (OSError, ValueError) as error:
+        raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required") from error
     if not workflow.guarded_exists(operations, value):
         try:
             entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
@@ -715,6 +737,12 @@ def recovery_history_snapshot(contract, value, ledger, workflow, journal, runtim
         try:
             fd = os.open(lock_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         except FileNotFoundError:
+            try:
+                os.stat("same-run-recovery.lock-anchor", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("Recovery serialization lock is missing; reconciliation is required")
             def ensure_still_absent():
                 try:
                     os.stat(lock_path.name, dir_fd=directory, follow_symlinks=False)
@@ -731,12 +759,11 @@ def recovery_history_snapshot(contract, value, ledger, workflow, journal, runtim
             if entries:
                 raise ValueError("Recovery serialization lock is missing for recorded requests")
             return entries, observe(entries) if observe else None
+        except OSError as error:
+            raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required") from error
         try:
             def verify_lock():
-                descriptor = os.fstat(fd)
-                named = os.stat(lock_path.name, dir_fd=directory, follow_symlinks=False)
-                if not stat.S_ISREG(descriptor.st_mode) or not os.path.samestat(descriptor, named):
-                    raise ValueError("Recovery serialization lock changed during observation")
+                ledger.verify_serialization_lock(directory, fd, lock_path.name)
             verify_lock()
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             verify_lock()
@@ -854,7 +881,9 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                 diagnostic["completion_conflict"] = True
             matched = matching_activity(diagnostic, identifier)
             remaining = [item for item in diagnostic.get("active_operations", []) if item not in matched]
-            if (diagnostic["next_action"] != "observe" or
+            if matched:
+                require_activity_inspection(result, diagnostic, matched, str(error))
+            elif (diagnostic["next_action"] != "observe" or
                     (not remaining and result.get("status") not in {"running", "stopping"})):
                 diagnostic["next_action"] = "inspect-evidence"
     if contract and journal is not None and runtime is not None:
@@ -869,12 +898,34 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
         except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError) as error:
             diagnostic["deadline_audit_error"] = str(error)
         limit = autonomy.get("recovery_retries", 0)
-        if limit:
+        recorded_recovery = diagnostic["budgets"].get("recovery_retries")
+        if limit or recorded_recovery is not None:
             source = Path(__file__).with_name("recovery_ledger.py")
             runtime.guard(contract, [source, Path(__file__).with_name("recovery_probe.py")])
             spec = importlib.util.spec_from_file_location("ship_status_recovery_ledger", source)
             ledger = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(ledger)
+            def lost_lock(error):
+                unresolved = ledger.lock_uncertain(Path(contract), diagnostic["evidence"].get("blocker"), str(error),
+                    value, gates=SimpleNamespace(workflow=workflow, journal=journal, runtime=runtime))
+                diagnostic["budget_error"] = str(error)
+                previous = diagnostic["budgets"].get("recovery_retries", {})
+                minimum = previous.get("used_at_least", previous.get("used", 0))
+                if type(minimum) is not int or minimum < 0:
+                    minimum = 0
+                recorded_limit = previous.get("limit", limit)
+                if type(recorded_limit) is not int or recorded_limit < 0:
+                    recorded_limit = limit
+                if recorded_limit != limit or minimum > recorded_limit:
+                    diagnostic["budget_conflict"] = "Recorded recovery budget conflicts with the contract"
+                diagnostic["budgets"]["recovery_retries"] = {"used": None, "used_at_least": minimum,
+                                                               "limit": recorded_limit, "remaining": None}
+                diagnostic["next_action"] = "observe"
+                diagnostic["evidence"]["pending_recovery"] = {"possibly_live": True,
+                    "observation": unresolved["observation"], "possible_operations": unresolved["possible_operations"]}
+                if result.get("status") == "completed":
+                    diagnostic["completion_conflict"] = True
+                return finalize(result)
             def observe_pending(entries):
                 pending = next((entry for entry in entries if entry[3] is None), None)
                 if not pending:
@@ -900,6 +951,10 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     diagnostic["budget_error"] = "Recovery history is being updated"
                     diagnostic["next_action"] = "observe"
                     return finalize(result)
+                except (ValueError, FileNotFoundError) as error:
+                    if isinstance(error, FileNotFoundError) or "Recovery serialization lock" in str(error):
+                        return lost_lock(error)
+                    raise
                 if error is not None:
                     diagnostic["retirement_verification_error"] = str(error)
                     if isinstance(error, (BlockingIOError, TimeoutError)):
@@ -919,6 +974,10 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     diagnostic["budget_error"] = "Recovery history is being updated"
                     diagnostic["next_action"] = "observe"
                     return finalize(result)
+                except (ValueError, FileNotFoundError) as error:
+                    if isinstance(error, FileNotFoundError) or "Recovery serialization lock" in str(error):
+                        return lost_lock(error)
+                    raise
             else:
                 try:
                     entries, pending_observation = recovery_history_snapshot(contract, value, ledger, workflow, journal,
@@ -929,8 +988,31 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     if result.get("status") == "completed":
                         diagnostic["completion_conflict"] = True
                     return finalize(result)
-            diagnostic["budgets"]["recovery_retries"] = {"used": len(entries), "limit": limit,
-                                                          "remaining": limit - len(entries)}
+                except (ValueError, FileNotFoundError) as error:
+                    if isinstance(error, FileNotFoundError) or "Recovery serialization lock" in str(error):
+                        return lost_lock(error)
+                    raise
+            recorded_budget = diagnostic["budgets"].get("recovery_retries")
+            if isinstance(recorded_budget, dict) and recorded_budget.get("limit") != limit:
+                diagnostic["budgets"]["recovery_retries"] = {**recorded_budget, "observed": len(entries)}
+                diagnostic["budget_error"] = "Recovery history conflicts with the recorded budget limit"
+                if diagnostic["next_action"] != "observe":
+                    diagnostic["next_action"] = "inspect-evidence"
+            elif isinstance(recorded_budget, dict) and recorded_budget.get("used") is None:
+                minimum = recorded_budget["used_at_least"]
+                diagnostic["budgets"]["recovery_retries"] = {**recorded_budget, "observed": len(entries)}
+                if recorded_budget["limit"] != limit or len(entries) < minimum:
+                    diagnostic["budget_error"] = "Recovery history conflicts with the recorded budget lower bound"
+                    if diagnostic["next_action"] != "observe":
+                        diagnostic["next_action"] = "inspect-evidence"
+            elif isinstance(recorded_budget, dict) and len(entries) < recorded_budget.get("used", 0):
+                diagnostic["budgets"]["recovery_retries"] = {**recorded_budget, "observed": len(entries)}
+                diagnostic["budget_error"] = "Recovery history conflicts with the recorded budget lower bound"
+                if diagnostic["next_action"] != "observe":
+                    diagnostic["next_action"] = "inspect-evidence"
+            else:
+                diagnostic["budgets"]["recovery_retries"] = {"used": len(entries), "limit": limit,
+                                                              "remaining": limit - len(entries)}
             blocker = diagnostic["evidence"].get("blocker")
             matching = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
             pending = next((entry for entry in entries if entry[3] is None), None)
@@ -971,6 +1053,8 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                     diagnostic["next_action"] = "resume"
                 elif len(entries) < limit:
                     diagnostic["next_action"] = "recover"
+        if diagnostic.get("budget_error") and diagnostic.get("next_action") != "observe":
+            diagnostic["next_action"] = "inspect-evidence"
         if not repo:
             return finalize(result)
         budget = workflow.review_budget_status(str(contract), repo)

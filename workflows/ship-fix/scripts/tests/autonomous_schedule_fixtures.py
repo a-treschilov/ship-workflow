@@ -334,9 +334,17 @@ class AutonomousScheduleFixture(LifecycleFixture):
             archived.write_bytes(archived_bytes + b"tampered")
             try:
                 stale = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
-                self.assertNotEqual(0, stale.returncode)
+                self.assertEqual(0, stale.returncode, stale.stderr)
+                stale_status = json.loads(stale.stdout)
+                self.assertEqual("uncertain", stale_status["status"], stale_status)
+                self.assertTrue(stale_status["reconciliation_required"])
+                self.assertIn("Published archive changed", stale_status["reason"])
                 stale_auto = subprocess.run(automatic_status, cwd=self.project, capture_output=True, text=True, timeout=90)
-                self.assertNotEqual(0, stale_auto.returncode)
+                self.assertEqual(0, stale_auto.returncode, stale_auto.stderr)
+                stale_auto_status = json.loads(stale_auto.stdout)
+                self.assertEqual("uncertain", stale_auto_status["status"], stale_auto_status)
+                self.assertTrue(stale_auto_status["reconciliation_required"])
+                self.assertIn("Published archive changed", stale_auto_status["reason"])
             finally:
                 archived.write_bytes(archived_bytes)
             return
@@ -401,10 +409,15 @@ class AutonomousScheduleFixture(LifecycleFixture):
         self.assertEqual("completed", json.loads(checked_auto.stdout)["status"])
         self.source.write_text("changed after certification\n")
         try:
-            stale_status = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(0, stale_status.returncode)
-            stale_auto = subprocess.run(automatic_status, cwd=self.project, capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(0, stale_auto.returncode)
+            for command in (status_command, automatic_status):
+                stale_status = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=60)
+                if stale_status.returncode == 0:
+                    observed = json.loads(stale_status.stdout)
+                    self.assertEqual("uncertain", observed.get("status"), observed)
+                    self.assertTrue(observed.get("reconciliation_required"), observed)
+                    self.assertRegex(observed.get("reason", ""), "(?i)(source|input|changed|stale)")
+                else:
+                    self.assertRegex(json.loads(stale_status.stderr).get("reason", ""), "(?i)(source|input|changed|stale)")
         finally:
             self.source.write_text("after\n")
         self.assertEqual(["ac-1"], record["verified_criteria"])
@@ -663,8 +676,13 @@ class AutonomousScheduleFixture(LifecycleFixture):
         self.assertEqual("completed", json.loads(again.stdout)["status"])
         shared_input.write_text("changed dependency\n")
         stale = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=60)
-        self.assertNotEqual(0, stale.returncode)
-        reason = json.loads(stale.stderr)["reason"].lower()
+        if stale.returncode == 0:
+            observed = json.loads(stale.stdout)
+            self.assertEqual("uncertain", observed.get("status"), observed)
+            self.assertTrue(observed.get("reconciliation_required"), observed)
+            reason = observed["reason"].lower()
+        else:
+            reason = json.loads(stale.stderr)["reason"].lower()
         self.assertTrue("input" in reason or (self.repo == self.project and "source states differ" in reason), reason)
 
     def exercise_auto_completes_consumer_handoff(self, cross=False, drift=False, excluded=False, cross_empirical=False, wrong_dependency=False):

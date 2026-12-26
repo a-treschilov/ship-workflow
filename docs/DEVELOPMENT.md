@@ -543,8 +543,9 @@ dependency graph.
 Before importing bootstrap, `auto-status` now checks the supplied policy against both helper trees using a
 conservative preliminary guard. It rejects symlinked policy roots and helper paths, including otherwise permitted
 ones, rather than resolving them at this early stage. It also rejects potentially aliased path suffixes, so an
-unrelated exclusion such as `scripts` can prevent observation. This guard runs inside `ship_run.py`, which Python already
-opened before receiving the policy. A policy excluding the entry point itself therefore requires an earlier host
+unrelated exclusion such as `scripts` can prevent observation. On macOS, an exclusion named `private` can also
+collide with the system `/private` path even when the excluded repository entry is unrelated. The guard runs inside
+`ship_run.py`, which Python already opened before receiving the policy. A policy excluding the entry point requires an earlier host
 boundary; the guard cannot retroactively protect that read. Do not merge this experiment until the entry point and
 all transitive imports are covered by an independently established policy boundary and replacement races are
 addressed. Hash checks before and after diagnosis
@@ -606,6 +607,17 @@ including an in-flight operation and an invalid host executable. The first start
 syncs managed model adapters before the controller starts; resume can first reconcile already-running work.
 `ship_run.py recover-preflight` records a separately budgeted recovery request after an environment correction;
 resume then starts or rejoins the bound recheck under the protocol's ordinary evidence rules.
+The dependency recovery ledger joins the reservation for the same blocker if its result is published after the
+request begins observing the ledger, even if the lock is free by the time it tries to acquire it. Test that an
+unrelated lock holder does not cause a stale result to be joined, a later correction can still consume the remaining
+allowance, and different blockers never join each other's reservations.
+When a contended lock has an already completed unsuccessful result and the holder cannot be identified, report the
+recorded result as uncertain without reserving another attempt; after inspection, a later noncontending correction
+can use the remaining allowance. Pending work for another blocker takes precedence over that ambiguity.
+Publish recovery requests and results through the locked operations directory, checking lock identity at the link
+boundary. If the lock changes after publication may have happened, return an uncertain publication and retain the
+record for audit; never tell the caller that the budget definitely remained unused. Do not recreate a missing
+serialization lock during recovery, even for an older observation; preserve that history for read-only audit.
 The experimental internal `record_preflight_recovery` accepts an inherited policy and selected contract hash
 and carries that binding through the existing recovery logic. The caller must guard the helper and all transitive
 imports before loading it; this internal interface does not make the direct CLI policy-safe. Test excluded task
@@ -616,10 +628,12 @@ continue to validate the original sealed evidence. A caller must guard imports b
 the direct `recover` command does not yet supply the binding.
 For a bound reviewer pre-intent retirement, status can recommend recovery only after revalidating the retired
 launch, its binding and the unavailable host observation under the recovery-ledger, repository and run locks.
-The before-observation prepares the ledger lock; status opens existing ledger and repository locks read-only and
-requires evidence inspection if either is missing. An active supervisor can revisit the already confirmed
-before-observation to prepare a missing ledger lock
-without launching the completed probe again. A blocked supervisor does not revisit it automatically, and the public
+The first before-observation prepares the ledger lock and its hard-link identity anchor; status opens existing ledger
+and repository locks read-only and requires evidence inspection if either is missing. Once recovery history may exist,
+neither an active supervisor nor `recover` recreates a missing lock. A lock without its original anchor also requires
+reconciliation, including a lock from an earlier experimental version. The operations filesystem must support
+hard links; inability to create the anchor leaves recovery uncertain without launching another probe. A blocked
+supervisor does not revisit the observation automatically, and the public
 CLI does not yet expose a policy-bound resume or lock-reconciliation command; the tested direct internal revisit is
 not a public upgrade procedure. An unbound direct status still requires evidence inspection; it does not reconstruct
 the original policy from those records. The auto-status integration test exercises its controller binding with

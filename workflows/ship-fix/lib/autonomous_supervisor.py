@@ -501,6 +501,7 @@ def worker(config, lock, *, inherited_policy=()):
                                                     "technical_retries_used", "technical_retries_limit",
                                                     "scope_reconciliation_retries_used", "scope_reconciliation_retries_limit",
                                                     "preflight_recovery_retries_used", "preflight_recovery_retries_limit",
+                                                    "recovery_retries_used", "recovery_retries_used_at_least", "recovery_retries_remaining", "recovery_retries_limit",
                                                     "controller_recovery_path", "controller_retries_used", "controller_retries_limit", "recovery_error",
                                                     "unregistered_paths", "criterion_ids", "pending_requirements",
                                                     "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",

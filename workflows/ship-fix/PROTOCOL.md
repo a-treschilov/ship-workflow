@@ -524,7 +524,10 @@ request before resuming or starting recovery for another blocker; a matching req
 While the recovery history lock is held by a writer, diagnosis reports that the recovery budget is being updated
 and recommends observation. A recorded completion is uncertain until that observation can be audited. Status
 does not create the lock when inspecting an older run. A before-observation from an older run can precede this
-lock; if a recovery request was recorded but the lock is missing, diagnosis requires evidence inspection.
+lock. If an existing lock or anchor cannot be verified, or recorded recovery history has lost its lock, status makes
+a read-only attempt to identify pending probes, reports unknown exact budget usage and recommends observation while
+work might still be live.
+The unlocked scan cannot establish that an operation has stopped or that no request was published.
 Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
 other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
 status again instead of starting another controller.
@@ -581,8 +584,18 @@ record and observe the same run with the standalone command
 This direct command cannot carry the original controller binding and refuses bound observations; it remains usable
 for compatible unbound history. There is not yet a supported public command to recover a bound observation. The
 read-policy limitations above also apply to any direct invocation.
-Repeat it to rejoin a pending observation; a concurrent request joins the same reservation and retains its
-original reason. For a repository pre-review or gate, starting or rejoining the correction observation and
+Repeat it to rejoin a pending observation; a request joins the reservation for the same blocker if its result is
+published after the request begins observing the ledger, including while it waits for the lock. It retains the
+reservation's original reason. Waiting
+behind an unidentified lock holder when an unsuccessful result already exists reports that result as uncertain,
+without starting a new observation. Inspect the result and retry a new concrete correction after contention ends;
+an unresolved request for another blocker remains visible. The recovery lock is checked at the publication boundary;
+if its identity is lost after a request or result may have been published, the outcome is uncertain. Observe any
+possibly live operation before inspecting recorded history and budget. The first before-observation binds the lock
+to a hard-link identity anchor. A missing lock or anchor, including an unanchored lock from an earlier experimental
+version, requires reconciliation and is not recreated once recovery work may exist. Older observations remain available for read-only
+audit. For a
+repository pre-review or gate, starting or rejoining the correction observation and
 authorizing a fresh check require a confirmed result for the original failed check operation. A missing or
 unverified result requires reconciliation even if its process exit and phase artifacts were observed; historical
 audit of already recorded transitions remains available. A possible live or unconfirmed correction operation is

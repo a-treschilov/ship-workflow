@@ -1,6 +1,7 @@
 """Validate the contract's explicit observation of a recoverable dependency."""
 
 import importlib.util
+import fcntl
 import json
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ import re
 import stat
 import sys
 import threading
+import uuid
 
 def validate(value):
     if not isinstance(value, dict) or set(value) != {"argv", "unavailable_exit_code"}:
@@ -52,15 +54,107 @@ def ensure_history_lock(contract, *, workflow, journal, runtime):
     """Prepare the recovery serialization lock while recording an observation."""
     operations = Path(contract).parent / "operations"
     lock = operations / "same-run-recovery.lock"
-    runtime.guard(contract, [operations, lock])
+    anchor = operations / "same-run-recovery.lock-anchor"
+    try:
+        runtime.guard(contract, [operations, lock, anchor])
+    except (OSError, ValueError) as error:
+        raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required: " + str(error)) from error
     with workflow.state.open_directory(operations) as directory:
-        fd = journal.descriptor_paths.open_shared_file(lock.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                                        0o600, dir_fd=directory)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("Recovery serialization lock is not a regular file")
+            fd = os.open(lock.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            # Never recreate a lock after an observation or reservation: a
+            # process may still hold the old, unlinked inode.
+            with os.scandir(directory) as entries:
+                names = [entry.name for entry in entries]
+            previous = False
+            for name in names:
+                if (name == anchor.name or name.startswith("same-run-recovery-")
+                        or (name.startswith("recovery-probe-") and name.endswith("-recovery-probe-task.json"))):
+                    try:
+                        runtime.guard(contract, [operations / name])
+                    except (OSError, ValueError) as error:
+                        raise ValueError("Recovery serialization lock history cannot be verified; reconciliation is required: "
+                                         + str(error)) from error
+                    previous = True
+                    break
+            if previous:
+                try:
+                    fd = os.open(lock.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                except FileNotFoundError as error:
+                    raise ValueError("Recovery serialization lock is missing; reconciliation is required") from error
+                except OSError as error:
+                    raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required") from error
+            else:
+                temporary = ".same-run-recovery-init-" + uuid.uuid4().hex
+                try:
+                    runtime.guard(contract, [operations / temporary])
+                except (OSError, ValueError) as error:
+                    raise ValueError("Recovery serialization lock cannot be initialized; reconciliation is required: " + str(error)) from error
+                fd = None
+                try:
+                    fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                 0o600, dir_fd=directory)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        os.link(temporary, lock.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                    except FileExistsError:
+                        os.close(fd)
+                        fd = None
+                        fd = os.open(lock.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    else:
+                        os.link(temporary, anchor.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                except OSError as error:
+                    if fd is not None:
+                        os.close(fd)
+                        fd = None
+                    raise ValueError("Recovery serialization lock cannot be initialized; reconciliation is required") from error
+                finally:
+                    try:
+                        os.unlink(temporary, dir_fd=directory)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        if fd is not None:
+                            os.close(fd)
+                            fd = None
+                        raise ValueError("Recovery serialization lock initialization cleanup failed; reconciliation is required") from error
+        except OSError as error:
+            raise ValueError("Recovery serialization lock cannot be verified; reconciliation is required") from error
+        try:
+            try:
+                os.stat(anchor.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                # The initializer locks the inode before exposing its name.
+                # A free unanchored lock instead needs reconciliation.
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return "initializing"
+                try:
+                    os.stat(anchor.name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                verify_history_lock(directory, fd)
+                return True
+            verify_history_lock(directory, fd)
+            return True
         finally:
             os.close(fd)
+
+
+def verify_history_lock(directory, fd):
+    """Bind both lock names to the inode created for this recovery history."""
+    descriptor = os.fstat(fd)
+    try:
+        named = os.stat("same-run-recovery.lock", dir_fd=directory, follow_symlinks=False)
+        anchor = os.stat("same-run-recovery.lock-anchor", dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError("Recovery serialization lock changed; reconciliation is required") from error
+    if (not stat.S_ISREG(descriptor.st_mode) or descriptor.st_uid != os.getuid()
+            or stat.S_IMODE(descriptor.st_mode) & 0o077 or not os.path.samestat(descriptor, named)
+            or not os.path.samestat(descriptor, anchor)):
+        raise ValueError("Recovery serialization lock changed; reconciliation is required")
 
 
 def scenario_adapter(*, contract, value, workflow, runtime):
@@ -332,7 +426,20 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
     task_path = operations / (operation_id + "-recovery-probe-task.json")
     observation_path = operations / (operation_id + "-observation.json")
     if boundary == "before":
-        ensure_history_lock(contract, workflow=workflow, journal=journal, runtime=runtime)
+        try:
+            ready = ensure_history_lock(contract, workflow=workflow, journal=journal, runtime=runtime)
+        except ValueError as error:
+            if "Recovery serialization lock" not in str(error):
+                raise
+            return {"status": "uncertain", "operation": operation_id, "reason": str(error),
+                    "possibly_live": True, "reconciliation_required": True}
+        if ready == "initializing":
+            return {"status": "uncertain", "operation": operation_id,
+                    "reason": "Recovery serialization lock is being initialized"}
+        if not ready:
+            return {"status": "uncertain", "operation": operation_id,
+                    "reason": "Recovery serialization lock anchor is not yet verifiable",
+                    "possibly_live": True, "reconciliation_required": True}
     runtime.guard(contract, [operations, task_path, observation_path,
                             *(operations / (operation_id + suffix) for suffix in
                               (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json",

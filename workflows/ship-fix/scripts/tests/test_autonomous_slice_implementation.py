@@ -944,6 +944,8 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
                                                   technical_retries=max(1 if retry_author or mixed_unregistered else 0, partial_rounds),
                                                   expanded_slice_scope=new_file, full_repair_policy=True,
                                                   complete_inventory=unregistered, scope_retries=1 if mixed_unregistered else 2)
+        if workflow.state.controller_binding.current() is None:
+            self.enterContext(workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)))
         self.assertEqual("implemented", self.run_step(auto, args)["status"])
         self.assertEqual("blocked", self.run_step(slice_checks, (self.project, self.contract, "api", "a"))["status"])
         script = '''#!{python}
