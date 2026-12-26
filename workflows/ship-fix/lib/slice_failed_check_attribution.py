@@ -51,16 +51,29 @@ def confirmed_failed_check(contract, operation_id, *, expected_sha256=None):
     return observed, digest
 
 
+def possibly_live(observation):
+    if not isinstance(observation, dict):
+        return False
+    process = observation.get("process")
+    process_status = process.get("status") if isinstance(process, dict) else None
+    if observation.get("status") == "running" or (isinstance(process, dict) and process_status != "exited"):
+        return True
+    nested = observation.get("observation")
+    if isinstance(nested, dict):
+        if possibly_live(nested):
+            return True
+        nested_process = nested.get("process")
+        if nested.get("status") == "finished" or (isinstance(nested_process, dict) and nested_process.get("status") == "exited"):
+            return False
+    return observation.get("status") in {"running", "uncertain"} and process_status != "exited"
+
+
 def unconfirmed_status(error):
     observation = error.observation if isinstance(error.observation, dict) else {"status": "unavailable"}
-    nested = observation.get("observation")
-    current = nested if isinstance(nested, dict) else observation
-    process = current.get("process")
-    live = observation.get("status") == "running" or current.get("status") == "running"
-    unconfirmed = isinstance(process, dict) and process.get("status") != "exited"
-    return {"status": "uncertain" if live or unconfirmed else "blocked", "stage": "slice-check-attribution",
+    live = possibly_live(observation)
+    return {"status": "uncertain" if live else "blocked", "stage": "slice-check-attribution",
             "phase_id": error.operation, "reason": str(error), "observation": observation,
-            "reconciliation_required": True, "next_action": "observe" if live or unconfirmed else "inspect-evidence"}
+            "reconciliation_required": True, "next_action": "observe" if live else "inspect-evidence"}
 
 
 def inspect_attribution(contract, operations, identifier):
@@ -206,7 +219,7 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
     try:
         context, result = prepare(project, contract, value, repo, kind)
     except UnconfirmedFailedCheck as error:
-        return unconfirmed_status(error)
+        return {**unconfirmed_status(error), "repo": repo, "check_stage": kind}
     if context is None:
         return result
     identifier = "auto-slice-check-attribution-" + context["state_sha256"] + "-" + workflow.state.digest(
@@ -231,7 +244,7 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
     try:
         confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
     except UnconfirmedFailedCheck as error:
-        return unconfirmed_status(error)
+        return {**unconfirmed_status(error), "repo": repo, "check_stage": kind}
     if not phase.artifact_exists(end_path):
         if not phase.artifact_exists(task_path):
             if verify_models:
@@ -242,7 +255,13 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
                     "worker_pid": worker["worker_pid"]}
         observed = phase.agent_operation.inspect(operations, identifier)
         if observed.get("status") in {"running", "uncertain"}:
-            return {"status": observed["status"], "stage": "slice-check-attribution", "phase_id": identifier}
+            live = possibly_live(observed)
+            return {"status": observed["status"], "stage": "slice-check-attribution", "repo": repo,
+                    "check_stage": kind, "phase_id": identifier, "observation": observed,
+                    "reason": observed.get("reason") or ("Attribution worker is running" if live else
+                                                           "Attribution worker outcome is unconfirmed"),
+                    "next_action": "observe" if live else "inspect-evidence",
+                    "reconciliation_required": observed["status"] == "uncertain"}
         if observed.get("status") == "absent":
             return {"status": "blocked", "stage": "slice-check-attribution", "phase_id": identifier,
                     "reason": "Attribution worker did not publish an intent"}
@@ -277,7 +296,7 @@ def finish(project, contract, value, repo, kind, identifier, context, body):
             try:
                 confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
             except UnconfirmedFailedCheck as error:
-                return unconfirmed_status(error)
+                return {**unconfirmed_status(error), "repo": repo, "check_stage": kind}
             raise
     finally:
         for descriptor in reversed(descriptors):

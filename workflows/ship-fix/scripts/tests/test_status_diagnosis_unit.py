@@ -52,6 +52,27 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertEqual(result["authorization_path"], diagnostic["evidence"]["authorization_path"])
 
+    def test_attribution_preserves_nested_worker_observation(self):
+        nested = {"status": "uncertain", "process": {"status": "exited"}}
+        observation = {"status": "uncertain", "binding_status": "unverified", "observation": nested}
+        result = {"status": "uncertain", "stage": "slice-check-attribution", "repo": "api",
+                  "check_stage": "gates", "phase_id": "attribution-1", "observation": observation,
+                  "reconciliation_required": True}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual(observation, diagnostic["evidence"]["observation"])
+        self.assertEqual("gates", diagnostic["evidence"]["check_stage"])
+        nested["process"]["status"] = "running"
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+        nested["process"]["status"] = "exited"
+        observation["process"] = {"status": "running"}
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+        nested["process"]["status"] = "running"
+        observation["process"]["status"] = "exited"
+        unresolved = {"status": "uncertain", "reconciliation_required": True,
+                      "unresolved_operations": [{"operation": "attribution-1", "observation": observation}]}
+        self.assertEqual("observe", diagnosis.attach(unresolved)["diagnosis"]["next_action"])
+
     def test_reconciliation_requires_inspection_unless_work_is_unconfirmed(self):
         result = {"status": "uncertain", "reconciliation_required": True,
                   "unresolved_operations": [{"operation": "bootstrap-1", "error": "missing"}]}
@@ -246,7 +267,7 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("other", projected["diagnosis"]["uncertain_operations"][0]["operation"])
         result["unresolved_operations"][0]["observation"] = {"status": "running", "process": {"status": "exited"}}
         projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
-        self.assertEqual(("uncertain", "inspect-evidence"),
+        self.assertEqual(("uncertain", "observe"),
                          (projected["status"], projected["diagnosis"]["next_action"]))
         result["unresolved_operations"][0]["observation"]["status"] = "absent"
         projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)

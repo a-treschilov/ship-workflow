@@ -170,7 +170,43 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         saved = json.loads((directory / "supervisor-status.json").read_text())
         self.assertEqual(("blocked", "slice-check-attribution", "auto-gates-fixture"),
                          (saved["status"], saved["stage"], saved["phase_id"]))
+        self.assertEqual(("api", "gates"), (saved["repo"], saved["check_stage"]))
         self.assertTrue(saved["reconciliation_required"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_attribution_preserves_unverified_worker_observation(self):
+        attribution = schedule.load("slice_failed_check_attribution")
+        context = {"state_sha256": "a" * 64, "phase_id": "failed-check", "failure_paths": {},
+                   "failed_result_sha256": "b" * 64}
+        observation = {"status": "uncertain", "binding_status": "unverified", "reason": "binding changed",
+                       "observation": {"status": "running", "process": {"status": "running"}}}
+        no_process = {"status": "uncertain", "reason": "Worker outcome is unconfirmed"}
+        nested_unknown = {"status": "uncertain", "process": {"status": "exited"}, "observation": no_process}
+        running_outer = {"status": "running", "observation": {"status": "finished"}}
+        with patch.object(attribution, "prepare", return_value=(context, None)), \
+             patch.object(attribution, "confirmed_failed_check"), patch.object(attribution, "prompt", return_value="task"), \
+             patch.object(attribution.runtime, "guard"), patch.object(attribution.workflow, "guarded_exists", return_value=False), \
+             patch.object(attribution.phase, "artifact_exists", side_effect=[False, True] * 4), \
+             patch.object(attribution.phase.agent_operation, "inspect", side_effect=[observation, no_process, nested_unknown, running_outer]):
+            result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                         kind="gates", verify_models=False)
+            unknown = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="gates", verify_models=False)
+            conflicting = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                              kind="gates", verify_models=False)
+            live = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                       kind="gates", verify_models=False)
+        self.assertEqual(observation, result["observation"])
+        self.assertEqual(("api", "gates", "observe"), (result["repo"], result["check_stage"], result["next_action"]))
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual("observe", unknown["next_action"])
+        self.assertEqual("observe", conflicting["next_action"])
+        self.assertEqual("observe", live["next_action"])
+        directory, config, lock = self.controller_recovery_fixture(2)
+        with patch.object(supervisor.schedule, "step", return_value=conflicting):
+            supervisor.worker(config, lock)
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("observe", nested_unknown), (saved["next_action"], saved["observation"]))
         self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
 
     def test_supervisor_stops_before_first_scheduler_step(self):

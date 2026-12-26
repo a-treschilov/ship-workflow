@@ -12,7 +12,7 @@ import stat
 
 EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
                  "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
-                 "dependency_observation", "check_id", "blocker", "failed_phase_id", "attribution_path",
+                 "observation", "dependency_observation", "check_id", "check_stage", "blocker", "failed_phase_id", "attribution_path",
                  "attribution_sha256", "routing", "reservation_path", "authorization_path", "authorization_sha256",
                  "handoff_observations", "handoff_path", "handoff_sha256", "diagnostic_path", "descriptor_path",
                  "controller_recovery_path", "gate_path", "publication_path", "unresolved_operations",
@@ -27,19 +27,30 @@ def unconfirmed_observation(observation):
         return False
     process = observation.get("process")
     process_status = process.get("status") if isinstance(process, dict) else None
-    return (process_status == "running" or
-            (observation.get("status") in {"running", "uncertain"} and process_status != "exited"))
+    if (observation.get("status") == "running" or process_status == "running"
+            or (observation.get("status") == "uncertain" and isinstance(process, dict) and process_status != "exited")):
+        return True
+    nested = observation.get("observation")
+    if isinstance(nested, dict):
+        if unconfirmed_observation(nested):
+            return True
+        nested_process = nested.get("process")
+        if nested.get("status") == "finished" or (isinstance(nested_process, dict) and nested_process.get("status") == "exited"):
+            return False
+    return observation.get("status") == "uncertain" and process_status != "exited"
 
 
 def unresolved_live(item):
     if not isinstance(item, dict):
         return False
     observation = item.get("observation")
+    if unconfirmed_observation(observation):
+        return True
     process = observation.get("process") if isinstance(observation, dict) else None
     if (isinstance(observation, dict) and observation.get("status") != "finished"
             and isinstance(process, dict) and process.get("status") == "exited"):
         return False
-    return item.get("error") == "Worker outcome is unconfirmed" or unconfirmed_observation(observation)
+    return item.get("error") == "Worker outcome is unconfirmed"
 
 
 def recorded_budgets(detail):

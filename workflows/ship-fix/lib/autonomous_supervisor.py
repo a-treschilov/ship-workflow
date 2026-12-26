@@ -504,7 +504,7 @@ def worker(config, lock, *, inherited_policy=()):
                                                     "controller_recovery_path", "controller_retries_used", "controller_retries_limit", "recovery_error",
                                                     "unregistered_paths", "criterion_ids", "pending_requirements",
                                                     "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",
-                                                    "check_id", "blocker", "dependency_observation", "failed_phase_status",
+                                                    "check_id", "check_stage", "blocker", "dependency_observation", "failed_phase_status",
                                                     "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
                                                     "reservation_path", "authorization_path", "authorization_sha256",
                                                     "preparation_path", "preview_path", "destination_path",
