@@ -140,6 +140,210 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         journal.inspect.assert_not_called()
 
+    def test_completed_status_with_live_or_unverified_work_is_not_reported_as_settled(self):
+        result = {"status": "completed", "unresolved_operations": [
+            {"operation": "other", "observation": {"status": "running"}}]}
+        projected = diagnosis.attach_budget(result, None, Mock())
+        self.assertEqual(("uncertain", "completed", True),
+                         (projected["status"], projected["recorded_status"], projected["reconciliation_required"]))
+        self.assertEqual("observe", projected["diagnosis"]["next_action"])
+        self.assertEqual("other", projected["diagnosis"]["active_operations"][0]["operation"])
+        projected = diagnosis.attach_budget({"status": "completed", "reconciliation_required": True}, None, Mock())
+        self.assertEqual(("uncertain", "completed", "inspect-evidence"),
+                         (projected["status"], projected["recorded_status"], projected["diagnosis"]["next_action"]))
+
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {}}
+        workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0, "limit": 2,
+                                                       "remaining_passes": 2}
+        runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                  "contract_sha256": "a" * 64}
+        result = {"status": "completed", "last_result": {"status": "running", "stage": "gates",
+                  "repo": "api", "phase_id": "gate-1"}}
+        journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
+        journal.inspect_current.return_value = journal.inspect.return_value
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("completed", "none"), (projected["status"], projected["diagnosis"]["next_action"]))
+        self.assertNotIn("completion_conflict", projected["diagnosis"])
+        runtime.state.controller_binding.current.return_value = None
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+
+    def test_status_cli_retains_controller_operation_after_completion_revalidation(self):
+        runner_path = Path(__file__).resolve().parents[1] / "ship_run.py"
+        spec = importlib.util.spec_from_file_location("ship_status_completion_test", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        supervisor = Mock()
+        supervisor.status.return_value = {"status": "completed", "stage": "gates", "repo": "api",
+                                          "phase_id": "gate-1"}
+        supervisor.workflow.contract.return_value = {"autonomy": {}}
+        supervisor.workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0,
+                                                                 "limit": 2, "remaining_passes": 2}
+        supervisor.schedule.completion_status.return_value = {"status": "completed", "certificate_path": "/run/cert"}
+        supervisor.journal.inspect.return_value = {"status": "running"}
+        supervisor.load.return_value = diagnosis
+        with patch.object(runner, "supervisor_module", return_value=supervisor):
+            projected = runner.main(["status", "--contract", "/run/contract.json"])
+        self.assertEqual(("uncertain", "completed", "observe"),
+                         (projected["status"], projected["recorded_status"], projected["diagnosis"]["next_action"]))
+        self.assertEqual("gate-1", projected["diagnosis"]["operation"])
+        self.assertEqual("/run/cert", projected["certificate_path"])
+        supervisor.status.return_value["observation"] = {"status": "running"}
+        supervisor.schedule.completion_status.return_value = {"status": "blocked", "stage": "archive",
+                                                              "reason": "Archive needs reconciliation"}
+        with patch.object(runner, "supervisor_module", return_value=supervisor):
+            projected = runner.main(["status", "--contract", "/run/contract.json"])
+        self.assertEqual(("blocked", "archive", "observe"),
+                         (projected["status"], projected["diagnosis"]["stage"], projected["diagnosis"]["next_action"]))
+        self.assertEqual("gate-1", projected["last_result"]["phase_id"])
+
+    def test_completed_run_keeps_a_distinct_exited_uncertain_outcome(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {}}
+        workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0, "limit": 2,
+                                                       "remaining_passes": 2}
+        runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                  "contract_sha256": "a" * 64}
+        journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
+        journal.inspect_current.return_value = journal.inspect.return_value
+        unknown = {"status": "uncertain", "process": {"status": "exited"}}
+        result = {"status": "completed", "last_result": {"status": "running", "stage": "gates",
+                  "repo": "api", "phase_id": "gate-1"}, "unresolved_operations": [
+                      {"operation": "other", "observation": unknown, "error": "Worker outcome is unconfirmed"}]}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        self.assertEqual("other", projected["diagnosis"]["uncertain_operations"][0]["operation"])
+        result["unresolved_operations"][0]["observation"] = {"status": "running", "process": {"status": "exited"}}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        result["unresolved_operations"][0]["observation"]["status"] = "absent"
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        result.pop("unresolved_operations")
+        result["controller_observations"] = [{"operation": "bootstrap-2", "controller": {
+            "status": "uncertain", "last_result": {"phase_id": "other", "observation": unknown}}}]
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        self.assertEqual("bootstrap-2", projected["diagnosis"]["uncertain_operations"][0]["bootstrap_operation"])
+        result.pop("controller_observations")
+        result["last_result"]["observation"] = unknown
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("completed", "none"), (projected["status"], projected["diagnosis"]["next_action"]))
+        self.assertNotIn("uncertain_operations", projected["diagnosis"])
+        self.assertEqual("gate-1", projected["diagnosis"]["settled_operations"][0]["recorded"]["operation"])
+
+    def test_wrapped_completion_revalidation_keeps_archive_scope(self):
+        result = {"status": "uncertain", "stage": "bootstrap", "reconciliation_required": True,
+                  "bootstrap_response": {"status": "completed"}, "controller_observation": {
+                      "status": "blocked", "stage": "archive", "reason": "Archive needs reconciliation",
+                      "completion_revalidation": True, "last_result": {"status": "completed", "stage": "gates",
+                          "repo": "api", "phase_id": "gate-1", "observation": {"status": "running"}}}}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual(("archive", "observe"), (diagnostic["stage"], diagnostic["next_action"]))
+        self.assertEqual("Archive needs reconciliation", diagnostic["operation_reason"])
+        self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+
+    def test_nested_exited_dependency_does_not_hide_a_different_unconfirmed_phase(self):
+        outcome = {"status": "uncertain", "operation": "gate-1", "process": {"status": "exited"}}
+        node = {"status": "uncertain", "phase_id": "gate-1", "dependency_observation": outcome}
+        result = {"status": "uncertain", "reconciliation_required": True,
+                  "controller_observations": [{"operation": "bootstrap-1", "controller": node}]}
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual("gate-1", diagnostic["uncertain_operations"][0]["operation"])
+        outcome["operation"] = "different-dependency"
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+        outcome.pop("operation")
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertIsNone(diagnostic["uncertain_operations"][0]["operation"])
+
+    def test_exited_dependency_does_not_settle_a_separate_ordinary_phase(self):
+        dependency = {"status": "uncertain", "operation": "gate-1", "process": {"status": "exited"}}
+        result = {"status": "uncertain", "reconciliation_required": True, "last_result": {
+            "status": "uncertain", "stage": "gates", "phase_id": "gate-1", "dependency_observation": dependency}}
+        self.assertEqual("inspect-evidence", diagnosis.attach(result)["diagnosis"]["next_action"])
+        dependency["operation"] = "other"
+        diagnostic = diagnosis.attach(result)["diagnosis"]
+        self.assertEqual("observe", diagnostic["next_action"])
+        self.assertEqual("gate-1", diagnostic["active_operations"][0]["operation"])
+        dependency.pop("operation")
+        self.assertEqual("observe", diagnosis.attach(result)["diagnosis"]["next_action"])
+        root = {**result["last_result"], "reconciliation_required": True}
+        self.assertEqual("observe", diagnosis.attach(root)["diagnosis"]["next_action"])
+        dependency["operation"] = "other"
+        self.assertEqual("observe", diagnosis.attach(root)["diagnosis"]["next_action"])
+        dependency["operation"] = "gate-1"
+        self.assertEqual("inspect-evidence", diagnosis.attach(root)["diagnosis"]["next_action"])
+
+    def test_completed_phase_is_reconciled_without_recorded_live_observation(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {}}
+        workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0, "limit": 2,
+                                                       "remaining_passes": 2}
+        result = {"status": "completed", "stage": "gates", "repo": "api", "phase_id": "gate-1"}
+        journal.inspect.return_value = {"status": "running"}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "observe"), (projected["status"], projected["diagnosis"]["next_action"]))
+        journal.inspect.return_value = {"status": "absent", "process": {"status": "running"}}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "observe"), (projected["status"], projected["diagnosis"]["next_action"]))
+        journal.inspect.return_value = {"status": "running", "process": {"status": "exited"}}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                  "contract_sha256": "a" * 64}
+        journal.inspect.return_value = {"status": "finished", "result": {"exit_code": 0}}
+        journal.inspect_current.return_value = {"status": "running"}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "observe"), (projected["status"], projected["diagnosis"]["next_action"]))
+        for process in ({"status": "running"}, {"status": "unconfirmed"}, {}):
+            journal.inspect_current.return_value = {"status": "finished", "process": process}
+            projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+            self.assertEqual(("uncertain", "observe"), (projected["status"], projected["diagnosis"]["next_action"]))
+            self.assertNotIn("settled_operations", projected["diagnosis"])
+            interrupted = {"status": "interrupted", "last_result": {"status": "running", "stage": "gates",
+                           "repo": "api", "phase_id": "gate-1"}}
+            projected = diagnosis.attach_budget(interrupted, "/run/contract.json", workflow, journal, runtime)
+            self.assertEqual("observe", projected["diagnosis"]["next_action"])
+            self.assertNotIn("settled_operations", projected["diagnosis"])
+        journal.inspect_current.return_value = {"status": "finished", "process": "invalid"}
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        for observed in ({"status": "uncertain", "process": None}, {"status": "unknown"}):
+            journal.inspect.return_value = observed
+            projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+            self.assertEqual("uncertain", projected["status"])
+            self.assertIn(projected["diagnosis"]["next_action"], {"observe", "inspect-evidence"})
+        journal.inspect.side_effect = OSError("operation records unavailable")
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        self.assertIn("operation records unavailable", projected["diagnosis"]["operation_error"])
+        journal.inspect.side_effect = None
+        result = {"status": "completed", "last_result": {"status": "running", "stage": "gates",
+                  "repo": "api", "phase_id": "gate-1"}}
+        runtime.state.controller_binding.current.return_value = {"contract_path": "/run/contract.json",
+                                                                  "contract_sha256": "a" * 64}
+        journal.inspect.return_value = {"status": "uncertain", "process": {"status": "exited"}}
+        journal.inspect_current.return_value = journal.inspect.return_value
+        projected = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "inspect-evidence"),
+                         (projected["status"], projected["diagnosis"]["next_action"]))
+        self.assertIn("ended_operations", projected["diagnosis"])
+        self.assertNotIn("settled_operations", projected["diagnosis"])
+        self.assertEqual("gate-1", projected["diagnosis"]["uncertain_operations"][0]["operation"])
+
     def test_interrupted_controller_reconciles_only_the_confirmed_operation(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()
         workflow.contract.return_value = {"autonomy": {}}
@@ -401,7 +605,7 @@ class StatusDiagnosisTests(unittest.TestCase):
         workflow.contract.return_value = {"autonomy": {"deadline_seconds": 3600}}
         workflow.guarded_exists.return_value = True
         journal.autonomous_deadline.side_effect = AttributeError("invalid started_at")
-        for status, action in (("running", "observe"), ("completed", "none"), ("stopped", "inspect-evidence")):
+        for status, action in (("running", "observe"), ("completed", "inspect-evidence"), ("stopped", "inspect-evidence")):
             with self.subTest(status=status):
                 result = {"status": status, "contract_path": "/run/contract.json"}
                 diagnostic = diagnosis.attach_budget(result, result["contract_path"], workflow, journal, runtime)["diagnosis"]
@@ -540,7 +744,7 @@ class StatusDiagnosisTests(unittest.TestCase):
         valid = {"status": "valid", "used_passes": 1, "limit": 2, "remaining_passes": 1}
         for unavailable_slice in (False, True):
             for status, action in (("blocked", "inspect-evidence"), ("stopped", "inspect-evidence"),
-                                   ("running", "observe"), ("completed", "none")):
+                                   ("running", "observe"), ("completed", "inspect-evidence")):
                 workflow.review_budget_status.side_effect = ([valid, {"status": "unavailable"}] if unavailable_slice
                                                               else [{"status": "unavailable"}])
                 result = {"status": status, "repo": "api", "slice_id": "part", "blocker": "probe"}
@@ -606,6 +810,18 @@ class StatusDiagnosisTests(unittest.TestCase):
             diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
         self.assertEqual("observe", diagnostic["next_action"])
         self.assertEqual("after-1", diagnostic["evidence"]["pending_recovery"]["operation"])
+        completed = {"status": "completed", "repo": "api"}
+        for observed, action in (({"status": "running"}, "observe"),
+                                 ({"status": "finished"}, "inspect-evidence"),
+                                 ({"status": "absent"}, "inspect-evidence")):
+            journal.inspect.return_value = observed
+            with self.subTest(completed_pending=observed), \
+                 patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                 patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                projected = diagnosis.attach_budget(completed, "/run/contract.json", workflow, journal, runtime)
+            self.assertEqual(("uncertain", "completed", action),
+                             (projected["status"], projected["recorded_status"], projected["diagnosis"]["next_action"]))
+        journal.inspect.return_value = {"status": "running"}
         interrupted = {"status": "interrupted", "repo": "api"}
         with patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
              patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
@@ -627,6 +843,12 @@ class StatusDiagnosisTests(unittest.TestCase):
         ledger.history.return_value[0][0]["blocker"] = "current"
         for observed, action in (({"status": "running"}, "observe"),
                                  ({"status": "uncertain", "process": {"status": "unconfirmed"}}, "observe"),
+                                 ({"status": "absent", "process": {"status": "running"}}, "observe"),
+                                 ({"status": "finished", "process": {"status": "running"}}, "observe"),
+                                 ({"status": "absent", "process": {}}, "observe"),
+                                 ({"status": "absent", "process": {"status": "exited"}}, "inspect-evidence"),
+                                 ({"status": "uncertain", "process": {"status": "exited"}}, "inspect-evidence"),
+                                 ({"status": "running", "process": {"status": "exited"}}, "inspect-evidence"),
                                  ({"status": "absent"}, "recover")):
             journal.inspect.return_value = observed
             with self.subTest(same_blocker=observed), \
@@ -634,6 +856,20 @@ class StatusDiagnosisTests(unittest.TestCase):
                  patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
                 diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
             self.assertEqual(action, diagnostic["next_action"])
+            if observed.get("process", {}).get("status") == "exited":
+                self.assertEqual("after-1", diagnostic["uncertain_operations"][0]["operation"])
+        journal.inspect.return_value = {"status": "invalid"}
+        with patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+            diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("observation is invalid", diagnostic["budget_error"])
+        journal.inspect.return_value = {"status": "absent", "process": "invalid"}
+        with patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+            diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertIn("process observation is invalid", diagnostic["budget_error"])
         bootstrap_result = {**result, "stage": "bootstrap", "phase_id": "bootstrap-1",
                             "bootstrap_response": {"status": "blocked"}, "controller_observation": {"status": "not-started"}}
         for observed, action in (({"status": "absent"}, "inspect-evidence"), ({"status": "running"}, "observe")):
@@ -645,6 +881,34 @@ class StatusDiagnosisTests(unittest.TestCase):
                 diagnostic = diagnosis.attach_budget(bootstrap_result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
             self.assertEqual(action, diagnostic["next_action"])
             journal.inspect.assert_called_once_with(Path("/run/operations"), "after-1")
+
+    def test_unconfirmed_independent_outcome_prevents_recovery_or_resume_hint(self):
+        journal, runtime, workflow = Mock(), Mock(), Mock()
+        workflow.contract.return_value = {"autonomy": {"recovery_retries": 3}}
+        workflow.review_budget_status.return_value = {"status": "valid", "used_passes": 0, "limit": 2,
+                                                       "remaining_passes": 2}
+        ledger, spec = Mock(), Mock()
+        task = {"state_sha256": "sha", "phase_id": "phase", "check_id": "check"}
+        request = {"blocker": "current", "reason": "fixed"}
+        ledger.probe.identifier.return_value = "after-1"
+        result = {"status": "blocked", "repo": "api", "blocker": "current", "unresolved_operations": [{
+            "operation": "other", "observation": {"status": "uncertain", "process": {"status": "exited"}}}]}
+        cases = [([], {"status": "absent"}, "inspect-evidence"),
+                 ([(request, Path("/run/pending.json"), "sha", {"status": "available"}, None, task)],
+                  {"status": "absent"}, "inspect-evidence"),
+                 ([(request, Path("/run/pending.json"), "sha", None, None, task)],
+                  {"status": "absent"}, "inspect-evidence"),
+                 ([(request, Path("/run/pending.json"), "sha", None, None, task)],
+                  {"status": "running"}, "observe")]
+        for entries, observed, action in cases:
+            ledger.history.return_value = entries
+            journal.inspect.return_value = observed
+            with self.subTest(entries=entries, observed=observed), \
+                 patch.object(diagnosis.importlib.util, "spec_from_file_location", return_value=spec), \
+                 patch.object(diagnosis.importlib.util, "module_from_spec", return_value=ledger):
+                diagnostic = diagnosis.attach_budget(result, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
+            self.assertEqual(action, diagnostic["next_action"])
+            self.assertEqual("other", diagnostic["uncertain_operations"][0]["operation"])
 
     def test_inaccessible_operation_does_not_offer_recovery(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()
@@ -682,8 +946,9 @@ class StatusDiagnosisTests(unittest.TestCase):
         diagnostic = diagnosis.attach_budget(running, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
         self.assertEqual("observe", diagnostic["next_action"])
         completed = {**result, "status": "completed"}
-        diagnostic = diagnosis.attach_budget(completed, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
-        self.assertEqual("none", diagnostic["next_action"])
+        projected = diagnosis.attach_budget(completed, "/run/contract.json", workflow, journal, runtime)
+        self.assertEqual(("uncertain", "completed", "inspect-evidence"),
+                         (projected["status"], projected["recorded_status"], projected["diagnosis"]["next_action"]))
         no_repo = {"status": "stopped", "contract_path": "/run/contract.json"}
         diagnostic = diagnosis.attach_budget(no_repo, "/run/contract.json", workflow, journal, runtime)["diagnosis"]
         self.assertIn("read_excludes", diagnostic["budget_error"])

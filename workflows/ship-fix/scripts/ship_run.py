@@ -246,6 +246,10 @@ def main(argv=None, *, prepared_callback=None):
                     detail = nested
                 scope_keys = ("stage", "repo", "slice_id", "phase_id")
                 context_layer, detail = max(enumerate(layers), key=lambda item: (sum(item[1].get(key) is not None for key in scope_keys), item[0]))
+                revalidation = next(((index, layer) for index, layer in enumerate(layers)
+                                     if layer.get("completion_revalidation") is True), None)
+                if revalidation is not None:
+                    context_layer, detail = revalidation
                 def recorded_budgets(layer):
                     budgets = {}
                     for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries",
@@ -302,10 +306,16 @@ def main(argv=None, *, prepared_callback=None):
                     process_status = process.get("status") if isinstance(process, dict) else None
                     return (process_status == "running" or
                             (observation.get("status") in {"running", "uncertain"} and process_status != "exited"))
-                unconfirmed = any(isinstance(item, dict) and
-                                  (item.get("error") == "Worker outcome is unconfirmed"
-                                   or unconfirmed_observation(item.get("observation")))
-                                  for item in unresolved)
+                def unresolved_live(item):
+                    if not isinstance(item, dict):
+                        return False
+                    observation = item.get("observation")
+                    process = observation.get("process") if isinstance(observation, dict) else None
+                    if (isinstance(observation, dict) and observation.get("status") != "finished"
+                            and isinstance(process, dict) and process.get("status") == "exited"):
+                        return False
+                    return item.get("error") == "Worker outcome is unconfirmed" or unconfirmed_observation(observation)
+                unconfirmed = any(unresolved_live(item) for item in unresolved)
                 unconfirmed = unconfirmed or any(unconfirmed_observation(layer.get(key))
                                                  for layer in layers for key in ("observation", "dependency_observation"))
                 busy_controls = [(index, layer) for index, layer in enumerate(layers)
@@ -314,17 +324,20 @@ def main(argv=None, *, prepared_callback=None):
                 unconfirmed = unconfirmed or bool(busy_controls)
                 bare_operations = [(index, layer) for index, layer in enumerate(layers)
                                    if (index > 0 or layer.get("status") == "running" or layer.get("reason") in
-                                       {"Bootstrap worker outcome requires reconciliation", "Bootstrap worker has no confirmed terminal evidence"})
+                                       {"Bootstrap worker outcome requires reconciliation", "Bootstrap worker has no confirmed terminal evidence"}
+                                       or (layer.get("status") == "uncertain" and isinstance(layer.get("dependency_observation"), dict)
+                                           and layer["dependency_observation"].get("operation") != layer.get("phase_id")))
                                    and layer.get("status") in {"running", "uncertain"} and isinstance(layer.get("phase_id"), str)
                                    and not isinstance(layer.get("observation"), dict)
-                                   and not isinstance(layer.get("dependency_observation"), dict)]
+                                   and (not isinstance(layer.get("dependency_observation"), dict)
+                                        or layer["dependency_observation"].get("operation") != layer["phase_id"])]
                 unconfirmed = unconfirmed or bool(bare_operations)
                 busy_locks = [(index, layer) for index, layer in enumerate(layers)
                               if layer.get("status") == "running" and layer.get("reason") in
                               {"Check worker lock is busy", "Slice check worker lock is busy"}]
                 unconfirmed = unconfirmed or bool(busy_locks)
                 active_operations = [{"layer": index, "kind": key,
-                                      "operation": observation.get("operation") or layer.get("phase_id"),
+                                      "operation": observation.get("operation") or (layer.get("phase_id") if key == "observation" else None),
                                       "scope": {name: layer[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in layer},
                                       "observation": observation}
                                      for index, layer in enumerate(layers) for key in ("observation", "dependency_observation")
@@ -337,12 +350,29 @@ def main(argv=None, *, prepared_callback=None):
                                           "reason": layer["reason"], "observation": None} for index, layer in busy_locks)
                 active_operations.extend({"layer": index, "kind": "controller-control", "operation": None,
                                           "reason": layer["reason"], "observation": None} for index, layer in busy_controls)
+                uncertain_operations = []
+                def collect_uncertain(node, index, **provenance):
+                    def add(kind, operation, observation):
+                        process = observation.get("process") if isinstance(observation, dict) else None
+                        if (isinstance(observation, dict) and observation.get("status") != "finished"
+                                and isinstance(process, dict) and process.get("status") == "exited"):
+                            uncertain_operations.append({"layer": index, "kind": kind, "operation": operation,
+                                                         "observation": observation, **provenance})
+                    for key in ("observation", "dependency_observation"):
+                        observation = node.get(key)
+                        operation = observation.get("operation") if isinstance(observation, dict) else None
+                        add(key, operation or (node.get("phase_id") if key == "observation" else None), observation)
+                    items = node.get("unresolved_operations")
+                    if isinstance(items, list):
+                        for item in items:
+                            if isinstance(item, dict):
+                                add("unresolved", item.get("operation"), item.get("observation"))
                 for index, layer in enumerate(layers):
+                    collect_uncertain(layer, index)
                     items = layer.get("unresolved_operations")
                     if isinstance(items, list):
                         for item in items:
-                            if isinstance(item, dict) and (item.get("error") == "Worker outcome is unconfirmed"
-                                                           or unconfirmed_observation(item.get("observation"))):
+                            if unresolved_live(item):
                                 active_operations.append({"layer": index, "kind": "unresolved", "operation": item.get("operation"),
                                                           "observation": item.get("observation"), "reason": item.get("error")})
                     controllers = layer.get("controller_observations")
@@ -360,6 +390,8 @@ def main(argv=None, *, prepared_callback=None):
                                                           "bootstrap_operation": entry.get("operation")})
                                 break
                             seen.add(id(node))
+                            collect_uncertain(node, index, bootstrap_operation=entry.get("operation"),
+                                              controller_layer=depth)
                             scope = {name: node[name] for name in ("stage", "repo", "slice_id", "phase_id") if name in node}
                             def add_active(kind, operation, observation=None, reason=None):
                                 active_operations.append({"layer": index, "controller_layer": depth, "kind": kind,
@@ -370,20 +402,22 @@ def main(argv=None, *, prepared_callback=None):
                             for key in ("observation", "dependency_observation"):
                                 observation = node.get(key)
                                 if unconfirmed_observation(observation):
-                                    add_active(key, observation.get("operation") or node.get("phase_id"), observation)
+                                    operation = observation.get("operation") or (node.get("phase_id") if key == "observation" else None)
+                                    add_active(key, operation, observation)
                             items = node.get("unresolved_operations")
                             if isinstance(items, list):
                                 for item in items:
-                                    if isinstance(item, dict) and (item.get("error") == "Worker outcome is unconfirmed"
-                                                                   or unconfirmed_observation(item.get("observation"))):
+                                    if unresolved_live(item):
                                         add_active("unresolved", item.get("operation"), item.get("observation"), item.get("error"))
                             if node.get("status") in {"running", "stopping"}:
                                 add_active("controller-phase" if depth and node.get("phase_id") else "controller", node.get("phase_id"))
                             elif (node.get("status") == "uncertain" and
                                   ((isinstance(node.get("phase_id"), str) and
-                                    not (isinstance(node.get("observation"), dict)
-                                         and isinstance(node["observation"].get("process"), dict)
-                                         and node["observation"]["process"].get("status") == "exited"))
+                                    not any(isinstance(node.get(key), dict) and isinstance(node[key].get("process"), dict)
+                                            and node[key]["process"].get("status") == "exited"
+                                            and (node[key].get("operation") == node.get("phase_id") or
+                                                 (key == "observation" and "operation" not in node[key]))
+                                            for key in ("observation", "dependency_observation")))
                                    or node.get("reason") == "Supervisor control operation is in progress")):
                                 add_active("controller", node.get("phase_id"), reason=node.get("reason"))
                             nested = node.get("last_result")
@@ -432,6 +466,8 @@ def main(argv=None, *, prepared_callback=None):
                     current["diagnosis"]["recorded_contexts"] = contexts
                 if active_operations:
                     current["diagnosis"]["active_operations"] = active_operations
+                if uncertain_operations:
+                    current["diagnosis"]["uncertain_operations"] = uncertain_operations
                 parsed_deadlines = []
                 for deadline in deadlines:
                     try:
@@ -635,7 +671,11 @@ def main(argv=None, *, prepared_callback=None):
         if current.get("status") == "completed":
             value = supervisor.workflow.contract(str(contract))
             checked = supervisor.schedule.completion_status(contract, value)
-            current = {**({"at": current["at"]} if "at" in current else {}), **checked}
+            if checked.get("status") == "completed":
+                # Keep the controller's operation observations for diagnosis after revalidation.
+                current = {**current, **checked}
+            else:
+                current = {**checked, "last_result": current, "completion_revalidation": True}
         return supervisor.load("status_diagnosis").attach_budget(current, contract, supervisor.workflow,
                                                                   supervisor.journal, supervisor.runtime)
     if args.command == "stop":

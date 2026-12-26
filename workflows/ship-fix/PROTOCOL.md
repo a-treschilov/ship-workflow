@@ -492,10 +492,15 @@ with its originating layer and scope. Active unresolved bootstrap attempts and t
 the originating bootstrap operation. A stopped or interrupted controller still requires observation while an
 operation is unconfirmed. A stale operation observation may be replaced by a current finished result only after
 the original controller binding is verified. Missing, unbound or uncertain-exit evidence requires inspection;
-separate bootstrap observations remain active until their controller identity is independently joined.
-An unavailable budget audit also requires evidence inspection before resuming; running
-operations still require observation and that error alone does not change a completed `status` result's
-`none` action. For `auto-status`, controller observation and budget diagnosis must use the same selected contract
+separate bootstrap observations remain separately recorded until their controller identity is independently joined. If a
+recorded `completed` status conflicts with an unconfirmed operation, the result reports `uncertain`, retains
+`recorded_status: completed` and requires reconciliation. A bound, confirmed result may clear only its own stale
+observation; a different live or unverified operation keeps the result uncertain. An exited process with an
+unconfirmed result is retained in `uncertain_operations`; when a current inspection establishes that the process
+ended, `ended_operations` records that observation without presenting the outcome as settled.
+An unavailable budget or deadline audit requires evidence inspection; a recorded completion remains uncertain
+until that audit is available. Running operations still require observation. For `auto-status`, controller
+observation and budget diagnosis must use the same selected contract
 bytes and the caller's inherited read policy, including for historical bootstrap responses without a receipt.
 If the binding changes or a completed result's budget or deadline audit fails, report it as uncertain and require
 evidence inspection; do not select a replacement contract for diagnosis after an observation error.

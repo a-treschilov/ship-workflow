@@ -456,10 +456,19 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
                 diagnostic = diagnosis.attach_budget(result, str(path), supervisor.workflow, journal, supervisor.runtime)["diagnosis"]
             self.assertEqual("resume", diagnostic["next_action"])
             self.assertEqual("bound-test", diagnostic["settled_operations"][0]["recorded"]["operation"])
+            with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+                completed = diagnosis.attach_budget({**result, "status": "completed"}, str(path), supervisor.workflow,
+                                                    journal, supervisor.runtime)
+            self.assertEqual(("completed", "none"), (completed["status"], completed["diagnosis"]["next_action"]))
         with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
             diagnostic = diagnosis.attach_budget(result, str(path), supervisor.workflow, journal, supervisor.runtime)["diagnosis"]
         self.assertEqual("inspect-evidence", diagnostic["next_action"])
         self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
+        with patch.object(supervisor.workflow, "review_budget_status", return_value=budget):
+            completed = diagnosis.attach_budget({**result, "status": "completed"}, str(path), supervisor.workflow,
+                                                journal, supervisor.runtime)
+        self.assertEqual(("uncertain", "completed", "inspect-evidence"),
+                         (completed["status"], completed["recorded_status"], completed["diagnosis"]["next_action"]))
         binding = directory / "bound-test-worker-binding.json"
         binding.write_text('{}')
         with workflow.state.controller_binding.scope(path, (), expected), \

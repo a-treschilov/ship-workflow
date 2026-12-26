@@ -470,7 +470,7 @@ review and supported repair steps carry it into status without changing their re
 malformed and interrupted observations as well as real blocked reviewer and author operations when changing it.
 `status_diagnosis.py` projects the recorded status and counters for the CLI without modifying run state. If budget
 auditing fails it reports the error and requires evidence inspection, retaining observation for active operations;
-the budget error alone does not change a completed `status` result's action. `auto-status` binds controller
+an unauditable recorded completion is reported as uncertain. `auto-status` binds controller
 observation and budget diagnosis to the same selected contract bytes and inherited policy, including legacy
 responses; failed binding or a failed completed-result audit requires reconciliation instead of completion.
 Guard recovery adapters against read exclusions

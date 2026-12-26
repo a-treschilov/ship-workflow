@@ -38,6 +38,25 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("uncertain", result["status"])
         supervisor_loader.assert_not_called()
 
+    def test_controller_completion_observation_retains_recorded_operation(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        fake = SimpleNamespace(status=lambda _: {"status": "completed", "stage": "gates", "repo": "api",
+                                                "phase_id": "gate-1"},
+            workflow=SimpleNamespace(contract=lambda *args, **kwargs: {}),
+            schedule=SimpleNamespace(completion_status=lambda *args, **kwargs:
+                                     {"status": "completed", "certificate_path": "/run/cert"}))
+        with patch.object(bootstrap, "guard_helper_imports"), patch.object(bootstrap, "supervisor_module", return_value=fake):
+            observed = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+        self.assertEqual(("completed", "gate-1", "/run/cert"),
+                         (observed["status"], observed["phase_id"], observed["certificate_path"]))
+        with patch.object(bootstrap, "guard_helper_imports"), patch.object(bootstrap, "supervisor_module", return_value=fake), \
+             patch.object(fake.schedule, "completion_status", return_value={"status": "blocked", "stage": "archive"}):
+            observed = bootstrap.controller_result(self.project, "fix", {"contract_path": str(contract)}, ())
+        self.assertEqual(("blocked", "archive", "gate-1"),
+                         (observed["status"], observed["stage"], observed["last_result"]["phase_id"]))
+
     def test_helper_import_guard_rejects_symlink_to_excluded_target(self):
         installation = self.project / "fixture-install"
         library, scripts = installation / "lib", installation / "scripts"
@@ -149,6 +168,18 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         nested["unresolved_operations"] = [{"error": "Worker outcome is unconfirmed"}]
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", "observe", 0), (result["status"], result["diagnosis"]["next_action"], calls))
+        nested["unresolved_operations"] = [{"error": "Worker outcome is unconfirmed", "observation": {
+            "status": "uncertain", "process": {"status": "exited"}}}]
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("uncertain", "inspect-evidence", 0),
+                         (result["status"], result["diagnosis"]["next_action"], calls))
+        self.assertIsNone(result["diagnosis"]["uncertain_operations"][0]["operation"])
+        nested["unresolved_operations"][0]["observation"]["status"] = "running"
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
+        nested["unresolved_operations"][0]["observation"]["status"] = "absent"
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
         nested["unresolved_operations"] = [{"error": "malformed evidence"}]
         result, calls = observe(nested, AssertionError("must not inspect budget"))
         self.assertEqual(("uncertain", "inspect-evidence", 0), (result["status"], result["diagnosis"]["next_action"], calls))
@@ -165,6 +196,52 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertEqual("service unavailable", result["diagnosis"]["operation_reason"])
         self.assertEqual("/observed/diagnostic", result["diagnosis"]["evidence"]["diagnostic_path"])
         self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
+        nested["controller_observation"] = {"status": "blocked", "stage": "archive",
+            "reason": "Archive needs reconciliation", "completion_revalidation": True,
+            "last_result": {"status": "completed", "stage": "gates", "repo": "api", "phase_id": "gate-1",
+                            "observation": {"status": "running"}}}
+        result, calls = observe(nested, AssertionError("must not inspect budget"))
+        self.assertEqual(("archive", "observe", 0),
+                         (result["diagnosis"]["stage"], result["diagnosis"]["next_action"], calls))
+        self.assertEqual("Archive needs reconciliation", result["diagnosis"]["operation_reason"])
+        nested_controller = {"status": "uncertain", "phase_id": "gate-1", "dependency_observation": {
+            "status": "uncertain", "operation": "gate-1", "process": {"status": "exited"}}}
+        separate = {"status": "uncertain", "controller_observation_error": "receipt mismatch",
+                    "controller_observations": [{"operation": "bootstrap-1", "controller": nested_controller}]}
+        result, calls = observe(separate, AssertionError("must not inspect budget"))
+        self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
+        self.assertEqual("bootstrap-1", result["diagnosis"]["uncertain_operations"][0]["bootstrap_operation"])
+        nested_controller["dependency_observation"]["operation"] = "other"
+        result, calls = observe(separate, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        self.assertEqual("other", result["diagnosis"]["uncertain_operations"][0]["operation"])
+        nested_controller["dependency_observation"].pop("operation")
+        result, calls = observe(separate, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        self.assertIsNone(result["diagnosis"]["uncertain_operations"][0]["operation"])
+        dependency = {"status": "uncertain", "operation": "gate-1", "process": {"status": "exited"}}
+        ordinary = {"status": "uncertain", "controller_observation_error": "receipt mismatch", "last_result": {
+            "status": "uncertain", "stage": "gates", "phase_id": "gate-1", "dependency_observation": dependency}}
+        result, calls = observe(ordinary, AssertionError("must not inspect budget"))
+        self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
+        dependency["operation"] = "other"
+        result, calls = observe(ordinary, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        dependency.pop("operation")
+        result, calls = observe(ordinary, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        root = {**ordinary["last_result"], "controller_observation_error": "receipt mismatch"}
+        result, calls = observe(root, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        dependency["operation"] = "other"
+        result, calls = observe(root, AssertionError("must not inspect budget"))
+        self.assertEqual(("observe", 0), (result["diagnosis"]["next_action"], calls))
+        dependency["operation"] = "gate-1"
+        result, calls = observe(root, AssertionError("must not inspect budget"))
+        self.assertEqual(("inspect-evidence", 0), (result["diagnosis"]["next_action"], calls))
+        nested["controller_observation"] = {"status": "blocked", "stage": "gates", "repo": "api",
+                                             "phase_id": "gate-1", "reason": "service unavailable",
+                                             "diagnostic_path": "/observed/diagnostic"}
         nested["controller_observation"]["unresolved_operations"] = [
             {"operation": "gate-1", "error": "Worker outcome is unconfirmed"}]
         result, calls = observe(nested, AssertionError("must not inspect budget"))
@@ -1483,7 +1560,8 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([BootstrapPreintentRetryTests("test_controller_observation_must_not_import_excluded_supervisor"),
+    return unittest.TestSuite([BootstrapPreintentRetryTests("test_controller_completion_observation_retains_recorded_operation"),
+                               BootstrapPreintentRetryTests("test_controller_observation_must_not_import_excluded_supervisor"),
                                BootstrapPreintentRetryTests("test_controller_observation_must_not_import_inherited_excluded_supervisor"),
                                BootstrapPreintentRetryTests("test_helper_import_guard_rejects_symlink_to_excluded_target"),
                                BootstrapPreintentRetryTests("test_helper_import_guard_rejects_permitted_symlink_and_scan_failure"),

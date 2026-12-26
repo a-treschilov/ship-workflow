@@ -23,12 +23,14 @@
   while retaining the conflict reason and reconciliation guidance.
 - Reconcile stale operation activity only against its currently verified controller binding; retain separate
   bootstrap observations and require evidence inspection for missing or unbound operation records.
+- Report recorded completion as uncertain while it conflicts with unconfirmed operations, preserving the original
+  status and restoring completion only after the conflicting observation is bound and confirmed.
 - Bind auto-status observation and budget diagnosis to the same contract and inherited read policy; report a
   failed binding or an unauditable completed result as uncertain.
 - Include retirement and worker-diagnostic evidence when pre-intent slice author or repair launches exhaust
   their technical retry budget.
 - Require evidence inspection before resuming or recovering when status cannot audit recovery, repository or
-  slice repair budgets, while preserving active observation and completed-run guidance.
+  slice repair budgets; keep observing active work and report an unauditable completion as uncertain.
 - Require evidence inspection instead of suggesting new work after an expired or invalid recorded deadline.
 - Reconcile bootstrap attempt history before reporting completion or restarting, and expose unresolved recovery
   requests and unconfirmed workers in status guidance.

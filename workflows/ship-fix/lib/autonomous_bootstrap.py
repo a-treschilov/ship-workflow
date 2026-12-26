@@ -95,7 +95,9 @@ def _controller_result_bound(project, workflow, recorded, policies, contract, re
         binding = {"inherited_policy": policies, "expected_sha256": selected_sha}
         value = supervisor.workflow.contract(str(contract), **binding)
         completion_binding = {"inherited_policy": policies, "expected_contract_sha256": selected_sha}
-        current = supervisor.schedule.completion_status(contract, value, **completion_binding)
+        checked = supervisor.schedule.completion_status(contract, value, **completion_binding)
+        current = ({**current, **checked} if checked.get("status") == "completed" else
+                   {**checked, "last_result": current, "completion_revalidation": True})
     if journal.file_sha256(contract) != selected_sha:
         raise ValueError("Bootstrap target contract changed during observation")
     result = {**current, "contract_path": str(contract)}
