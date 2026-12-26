@@ -436,8 +436,10 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         with self.assertRaisesRegex(ValueError, "interpreter differs"):
             ledger.probe.preflight(self.contract, after_id, after["argv"], after["cwd"], None, after["locks"],
                                    after["deadline"], execution=True)
-        with self.assertRaisesRegex(ValueError, "interpreter differs"):
-            ledger.recover(self.contract, blocked["blocker"], reason)
+        unresolved = ledger.recover(self.contract, blocked["blocker"], reason)
+        self.assertEqual("uncertain", unresolved["status"], unresolved)
+        self.assertTrue(unresolved["reconciliation_required"], unresolved)
+        self.assertIn("interpreter differs", unresolved["reason"])
         self.assertFalse((operations / (after_id + "-worker-request.json")).exists())
         after["argv"] = before["argv"]
         (operations / (after_id + "-recovery-probe-task.json")).write_text(json.dumps(after))
