@@ -731,6 +731,12 @@ validates the narrow task against that derivation. Operation dispatch
 and result verification remain to be connected. A guardian's process-group exit alone does not establish that an
 escaped descendant exited, so the current internal reservation cannot consume budget without stronger containment
 or independent evidence.
+For future platform-specific containment, [Linux cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html)
+can report whether a controlled subtree still contains live processes; such a proof must also establish that workers
+cannot migrate outside the controlled subtree. It cannot retroactively prove containment for an older operation.
+On macOS, the documented [launchd process-group cleanup](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5)
+only covers processes still in the job's group and therefore does not establish that an escaped descendant exited.
+Neither mechanism is currently implemented as a reservation proof in this package.
 `slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
 publish a phase or authorize retry attempts.
 Before enabling that path, thread the caller's effective inherited read policy through the checkpoint,
