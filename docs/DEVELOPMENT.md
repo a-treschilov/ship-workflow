@@ -590,6 +590,22 @@ This interface is a design constraint, not an implemented command: in particular
 import must first be made policy-safe, and path identity must remain pinned across validation and use. Test caller
 policy mismatch, aliases and symlink swaps, multiple matching histories, missing receipts, contract replacement,
 live workers, old preflight records and exhausted budgets before enabling it.
+
+A future bound recovery interface should accept the following inputs as one caller-owned selection:
+
+| Input | Purpose |
+| --- | --- |
+| Absolute contract path and original SHA-256 | Select the same run and contract bytes. |
+| Absolute bootstrap directory and original repository mapping | Tie the selection to the host's original bootstrap. |
+| Original read policy, including inherited exclusions | Enforce the caller's restrictions before opening protected paths or importing helpers. |
+| Blocker ID and description of the concrete correction | Select the recorded cause and the change to be independently observed. |
+
+The host must supply these inputs from its active supervision context; a copied run record alone cannot authenticate
+them. A successful response should identify the recorded recovery and whether the request rejoined an existing one,
+along with its observation, budget and next permitted action. An unconfirmed worker, changed identity, inaccessible
+evidence or exhausted deadline must remain a reconciliation result. This proposed interface does not add CLI flags
+or authorize an operation in the current version.
+
 Internally, `autonomous_bootstrap.status(..., expected_target=(contract_path, contract_sha256))` now requires a
 matching authenticated bootstrap target receipt before opening the contract for controller observation, including
 reconciliation paths. The caller must still guard imports and supply the original trusted policy and target; this
