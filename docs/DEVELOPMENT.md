@@ -736,7 +736,10 @@ can report whether a controlled subtree still contains live processes; such a pr
 cannot migrate outside the controlled subtree. It cannot retroactively prove containment for an older operation.
 On macOS, the documented [launchd process-group cleanup](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5)
 only covers processes still in the job's group and therefore does not establish that an escaped descendant exited.
-Neither mechanism is currently implemented as a reservation proof in this package.
+The [XNU coalition documentation](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
+also describes its management interfaces as reserved for launchd or kernel tests, so they cannot be assumed to provide
+a supported general-purpose containment boundary for this package.
+None of these mechanisms is currently implemented as a reservation proof in this package.
 `slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
 publish a phase or authorize retry attempts.
 Before enabling that path, thread the caller's effective inherited read policy through the checkpoint,
