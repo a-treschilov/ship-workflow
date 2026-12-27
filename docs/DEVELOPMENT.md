@@ -636,6 +636,14 @@ without recreating it. It rechecks current worker binding, source, selected chec
 at the publication boundary. The caller must retain the original controller binding and deadline and must stop on
 changed or unauditable evidence. This internal interface is not a public resume command and does not itself run an
 observation loop.
+
+A future phase-end recovery must derive the boundary from the original task, dispatch, phase start and confirmed
+worker result. It must take the same repository, gate-selection, applicable recovery-history and run locks in the
+documented order, and recheck the selected check, worker binding, source, sealed inputs and original deadline
+immediately before publishing the boundary. A competing request must validate and reuse an identical published
+boundary; a conflicting or uncertain publication requires reconciliation. Calling the ordinary phase helper and
+checking its output afterward is insufficient because it cannot revalidate those inputs at the publication link.
+
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,
