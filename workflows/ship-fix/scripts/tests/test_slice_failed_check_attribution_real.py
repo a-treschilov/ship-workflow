@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 import os
+import signal
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -987,6 +988,113 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             reservation.reserve(self.project, self.contract, "api", result["attribution_path"],
                                 result["attribution_sha256"], attribution=attribution)
         self.assertEqual(before, workflow.history(self.run / "api"))
+
+    def test_unavailable_live_attribution_rejoins_original_worker_without_spending_budget(self):
+        self.fail_early = True
+        self.prepare_integrated()
+        (self.project / "whole-repo-pre-review").touch()
+        failed = self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")
+        self.assertEqual("failed", failed["phase_status"], failed)
+        self.install_attributor("early.tests")
+        entered, release = self.root / "attributor-entered", self.root / "attributor-release"
+        operation, worker_process = [None], [None]
+        def finish_worker():
+            release.touch()
+            worker = worker_process[0]
+            if worker is None:
+                return
+            try:
+                worker.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                # The test executable runs in its own process group. Stop that
+                # group first so the guardian can release its inherited locks.
+                process_path = self.run / "operations" / (operation[0] + "-process.json")
+                if entered.exists() and process_path.exists():
+                    group = int(entered.read_text())
+                    recorded = json.loads(process_path.read_text())
+                    if recorded.get("group") == group:
+                        try:
+                            command = subprocess.run(["ps", "-p", str(group), "-o", "command="],
+                                                     capture_output=True, text=True, check=True).stdout
+                            if str(self.executable) in command and os.getpgid(group) == group:
+                                os.killpg(group, signal.SIGKILL)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.terminate()
+                    try:
+                        worker.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        worker.kill()
+                        worker.wait(timeout=5)
+                self.fail("Attribution worker did not exit after being released")
+        self.addCleanup(finish_worker)
+        executable = self.executable.read_text()
+        self.assertIn("import json,sys\n", executable)
+        self.executable.write_text(executable.replace(
+            "import json,sys\n", "import json,sys,pathlib,time,os\n"
+            + f"pathlib.Path({str(entered)!r}).write_text(str(os.getpid()))\n"
+            + f"while pathlib.Path({str(self.root)!r}).exists() and not pathlib.Path({str(release)!r}).exists(): time.sleep(0.05)\n"
+            + f"if not pathlib.Path({str(self.root)!r}).exists(): sys.exit(1)\n", 1))
+        original_start = attribution.phase.start
+        def tracked_start(*args, **kwargs):
+            operation[0] = args[2]
+            return original_start(*args, **kwargs)
+        original_agent_start = attribution.phase.agent_operation.start
+        def tracked_agent_start(*args, **kwargs):
+            worker = original_agent_start(*args, **kwargs)
+            worker_process[0] = worker
+            return worker
+        with patch.object(attribution.phase, "start", side_effect=tracked_start), \
+             patch.object(attribution.phase.agent_operation, "start", side_effect=tracked_agent_start):
+            started = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="pre-review", verify_models=False)
+        self.assertEqual("running", started["status"], started)
+        identifier = started["phase_id"]
+        self.assertEqual(identifier, operation[0])
+        task_path = self.run / "operations" / (identifier + "-task.json")
+        task_bytes = task_path.read_bytes()
+        history_before = workflow.history(self.run / "api")
+        budget_before = workflow.validate_history(str(self.contract), "api")["gate_fix_budget"]
+        slices_before = {name: (workflow.history(self.run / "api" / "slices" / name),
+                                workflow.review_budget_status(str(self.contract), "api", name))
+                         for name in ("a", "b")}
+        self.assertGreater(budget_before["remaining_attempts"], 0)
+        retries_before = set((self.run / "operations/controller-recovery").rglob("attempt-*.json"))
+        try:
+            until = time.monotonic() + 30
+            while not entered.exists() and time.monotonic() < until:
+                time.sleep(.05)
+            self.assertTrue(entered.exists(), "Attribution worker did not reach its live observation point")
+            observed = attribution.journal.inspect_current(self.run / "operations", identifier)
+            self.assertEqual("running", observed["status"], observed)
+            with patch.object(attribution.phase.agent_operation, "inspect", side_effect=OSError("journal unavailable")), \
+                 patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+                inaccessible = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                                   kind="pre-review", verify_models=False)
+            self.assertEqual(("uncertain", identifier, "observe"),
+                             (inaccessible["status"], inaccessible["phase_id"], inaccessible["next_action"]))
+            self.assertTrue(inaccessible["reconciliation_required"])
+            self.assertTrue(inaccessible["observation"]["possibly_live"])
+            self.assertEqual(task_bytes, task_path.read_bytes())
+            with patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+                rejoined = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                              kind="pre-review", verify_models=False)
+            self.assertEqual(("running", identifier), (rejoined["status"], rejoined["phase_id"]))
+        finally:
+            release.touch()
+        with patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+            result = self.run_attribution("pre-review")
+        self.assertEqual(("attributed", identifier), (result["status"], result["phase_id"]))
+        self.assertEqual(task_bytes, task_path.read_bytes())
+        self.assertEqual(history_before, workflow.history(self.run / "api"))
+        self.assertEqual(budget_before, workflow.validate_history(str(self.contract), "api")["gate_fix_budget"])
+        for name, (history, budget) in slices_before.items():
+            self.assertEqual(history, workflow.history(self.run / "api" / "slices" / name))
+            self.assertEqual(budget, workflow.review_budget_status(str(self.contract), "api", name))
+        self.assertEqual(retries_before, set((self.run / "operations/controller-recovery").rglob("attempt-*.json")))
 
     def test_attribution_preflight_refusal_preserves_operation_for_reconciliation(self):
         self.fail_early = True
