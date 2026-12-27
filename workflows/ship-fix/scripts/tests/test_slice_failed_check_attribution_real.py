@@ -1163,5 +1163,6 @@ def load_tests(loader, tests, pattern):
                                SliceFailedAttributionTests("test_historical_v1_authorization_with_exact_intent_remains_auditable"),
                                SliceFailedAttributionTests("test_independent_gate_attribution_binds_failure_and_original_writer"),
                                SliceFailedAttributionTests("test_independent_pre_review_attribution_binds_failure_and_original_writer"),
+                               SliceFailedAttributionTests("test_unavailable_live_attribution_rejoins_original_worker_without_spending_budget"),
                                SliceFailedAttributionTests("test_attribution_preflight_refusal_preserves_operation_for_reconciliation"),
                                SliceFailedAttributionTests("test_author_check_binds_real_guardian_until_process_group_exit")])
