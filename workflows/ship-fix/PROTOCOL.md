@@ -555,7 +555,9 @@ or modify the installed workflow during an active run. Existing permissions and 
 After a correction has actually changed the blocking condition, check the controller and worker status; while a
 worker is live or uncertain, rejoin it rather than dispatching a replacement. Once the controller is stopped, use
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract CONTRACT_PATH` as a standalone
-helper invocation and observe the same run. For a bootstrap interruption before the controller exists, repeat the
+helper invocation only when the diagnosed next action permits it and the direct-command limitations above do not
+apply. A stopped integrated-slice attribution requires reconciliation until its original policy can be authenticated.
+Observe the same run. For a bootstrap interruption before the controller exists, repeat the
 identical `auto` request only when its recorded
 state permits rejoining. Follow every resulting review, gate and independent assessment; the correction is not proof.
 If the same blocker recurs without a new actionable cause or there is no permitted correction, stop retrying and
