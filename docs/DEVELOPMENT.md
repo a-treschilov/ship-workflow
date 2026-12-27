@@ -740,6 +740,12 @@ The [XNU coalition documentation](https://github.com/apple-oss-distributions/xnu
 also describes its management interfaces as reserved for launchd or kernel tests, so they cannot be assumed to provide
 a supported general-purpose containment boundary for this package.
 None of these mechanisms is currently implemented as a reservation proof in this package.
+A future containment proof needs to bind a unique operating-system boundary to the original dispatch and task
+before the worker can create descendants. The independent observer must verify that the worker cannot migrate out
+of that boundary and that the boundary and its descendants are empty before authorizing a new writer. The proof
+must be retained with the original operation and checked again at reservation; an unavailable boundary, an
+unverifiable historical operation or a changed boundary remains blocked. It must not be inferred from a process
+group exit or used to change first-touch baselines or reset a budget.
 `slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
 publish a phase or authorize retry attempts.
 Before enabling that path, thread the caller's effective inherited read policy through the checkpoint,
