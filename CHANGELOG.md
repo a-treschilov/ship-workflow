@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Keep an inaccessible, missing or unbound failed-check observation visible as a possibly live operation; a
+  terminal result from an unverified worker does not prove that the original worker has exited.
 - Join a recovery reservation after lock contention even when an unsuccessful observation completes during the wait,
   avoiding an extra recovery attempt for a concurrent request. Ambiguous lock ownership is reported without spending
   another attempt; a missing lock or possible publication after lock replacement requires reconciliation.

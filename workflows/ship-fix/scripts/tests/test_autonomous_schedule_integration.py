@@ -174,6 +174,25 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         self.assertTrue(saved["reconciliation_required"])
         self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
 
+    def test_inaccessible_or_unbound_check_preserves_possibly_live_operation_in_status(self):
+        attribution = schedule.load("slice_failed_check_attribution")
+        diagnosis = supervisor.load("status_diagnosis")
+        for observation in ({"status": "unavailable", "reason": "journal cannot be inspected"},
+                            {"status": "absent"},
+                            {"status": "invalid-observation"},
+                            {"status": []},
+                            {"status": "uncertain", "binding_status": "unverified",
+                             "observation": {"status": "finished"}}):
+            with self.subTest(observation=observation):
+                error = attribution.UnconfirmedFailedCheck("auto-gates-fixture", observation)
+                result = {**attribution.unconfirmed_status(error), "repo": "api", "check_stage": "gates"}
+                diagnosed = diagnosis.attach(result)["diagnosis"]
+                self.assertEqual("uncertain", result["status"])
+                self.assertTrue(result["reconciliation_required"])
+                self.assertEqual("observe", diagnosed["next_action"])
+                self.assertEqual("auto-gates-fixture", diagnosed["active_operations"][0]["operation"])
+                self.assertTrue(diagnosed["observation"]["possibly_live"])
+
     def test_attribution_preserves_unverified_worker_observation(self):
         attribution = schedule.load("slice_failed_check_attribution")
         context = {"state_sha256": "a" * 64, "phase_id": "failed-check", "failure_paths": {},
@@ -186,8 +205,9 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         with patch.object(attribution, "prepare", return_value=(context, None)), \
              patch.object(attribution, "confirmed_failed_check"), patch.object(attribution, "prompt", return_value="task"), \
              patch.object(attribution.runtime, "guard"), patch.object(attribution.workflow, "guarded_exists", return_value=False), \
-             patch.object(attribution.phase, "artifact_exists", side_effect=[False, True] * 4), \
-             patch.object(attribution.phase.agent_operation, "inspect", side_effect=[observation, no_process, nested_unknown, running_outer]):
+             patch.object(attribution.phase, "artifact_exists", side_effect=[False, True] * 7), \
+             patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")), \
+             patch.object(attribution.phase.agent_operation, "inspect", side_effect=[observation, no_process, nested_unknown, running_outer, {"status": "absent"}, OSError("journal unavailable"), {"status": []}]):
             result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
                                          kind="gates", verify_models=False)
             unknown = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
@@ -196,17 +216,33 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
                                               kind="gates", verify_models=False)
             live = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
                                        kind="gates", verify_models=False)
-        self.assertEqual(observation, result["observation"])
+            absent = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                         kind="gates", verify_models=False)
+            inaccessible = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                               kind="gates", verify_models=False)
+            malformed = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                            kind="gates", verify_models=False)
+        self.assertEqual({**observation, "possibly_live": True}, result["observation"])
         self.assertEqual(("api", "gates", "observe"), (result["repo"], result["check_stage"], result["next_action"]))
         self.assertTrue(result["reconciliation_required"])
         self.assertEqual("observe", unknown["next_action"])
         self.assertEqual("observe", conflicting["next_action"])
         self.assertEqual("observe", live["next_action"])
+        self.assertEqual(("uncertain", "api", "gates", "observe"),
+                         (absent["status"], absent["repo"], absent["check_stage"], absent["next_action"]))
+        self.assertTrue(absent["reconciliation_required"])
+        diagnosed = supervisor.load("status_diagnosis").attach(absent)["diagnosis"]
+        self.assertEqual(absent["phase_id"], diagnosed["active_operations"][0]["operation"])
+        self.assertEqual(("uncertain", "observe", "journal unavailable"),
+                         (inaccessible["status"], inaccessible["next_action"], inaccessible["observation"]["reason"]))
+        self.assertEqual(("uncertain", "observe", "Invalid attribution worker observation"),
+                         (malformed["status"], malformed["next_action"], malformed["observation"]["reason"]))
         directory, config, lock = self.controller_recovery_fixture(2)
-        with patch.object(supervisor.schedule, "step", return_value=conflicting):
+        with patch.object(supervisor.schedule, "step", return_value=inaccessible):
             supervisor.worker(config, lock)
         saved = json.loads((directory / "supervisor-status.json").read_text())
-        self.assertEqual(("observe", nested_unknown), (saved["next_action"], saved["observation"]))
+        self.assertEqual(("observe", inaccessible["observation"]),
+                         (saved["next_action"], saved["observation"]))
         self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
 
     def test_supervisor_stops_before_first_scheduler_step(self):

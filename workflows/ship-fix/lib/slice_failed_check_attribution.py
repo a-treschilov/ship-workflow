@@ -53,7 +53,15 @@ def confirmed_failed_check(contract, operation_id, *, expected_sha256=None):
 
 def possibly_live(observation):
     if not isinstance(observation, dict):
-        return False
+        return True
+    # An observation of a different or unverified worker cannot establish that
+    # the originally dispatched worker has exited, even if it contains a
+    # terminal result. Likewise, an inaccessible or missing journal does not
+    # prove that the process which owned it has stopped.
+    status = observation.get("status")
+    if observation.get("binding_status") == "unverified" or not isinstance(status, str) or status not in {
+            "running", "uncertain", "finished"}:
+        return True
     process = observation.get("process")
     process_status = process.get("status") if isinstance(process, dict) else None
     if observation.get("status") == "running" or (isinstance(process, dict) and process_status != "exited"):
@@ -71,6 +79,8 @@ def possibly_live(observation):
 def unconfirmed_status(error):
     observation = error.observation if isinstance(error.observation, dict) else {"status": "unavailable"}
     live = possibly_live(observation)
+    if live:
+        observation = {**observation, "possibly_live": True}
     return {"status": "uncertain" if live else "blocked", "stage": "slice-check-attribution",
             "phase_id": error.operation, "reason": str(error), "observation": observation,
             "reconciliation_required": True, "next_action": "observe" if live else "inspect-evidence"}
@@ -253,9 +263,21 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
                                  phase_fields={"action": kind})
             return {"status": "running", "stage": "slice-check-attribution", "phase_id": identifier,
                     "worker_pid": worker["worker_pid"]}
-        observed = phase.agent_operation.inspect(operations, identifier)
+        try:
+            observed = phase.agent_operation.inspect(operations, identifier)
+            if not isinstance(observed, dict) or observed.get("status") not in (
+                    "running", "uncertain", "absent", "result", "recovered-result", "process-failed",
+                    "invalid-result", "incomplete-result"):
+                raise ValueError("Invalid attribution worker observation")
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return {**unconfirmed_status(UnconfirmedFailedCheck(
+                        identifier, {"status": "unavailable", "reason": str(error)},
+                        "Attribution worker operation cannot be verified")),
+                    "repo": repo, "check_stage": kind}
         if observed.get("status") in {"running", "uncertain"}:
             live = possibly_live(observed)
+            if live:
+                observed = {**observed, "possibly_live": True}
             return {"status": observed["status"], "stage": "slice-check-attribution", "repo": repo,
                     "check_stage": kind, "phase_id": identifier, "observation": observed,
                     "reason": observed.get("reason") or ("Attribution worker is running" if live else
@@ -263,8 +285,9 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
                     "next_action": "observe" if live else "inspect-evidence",
                     "reconciliation_required": observed["status"] == "uncertain"}
         if observed.get("status") == "absent":
-            return {"status": "blocked", "stage": "slice-check-attribution", "phase_id": identifier,
-                    "reason": "Attribution worker did not publish an intent"}
+            return {**unconfirmed_status(UnconfirmedFailedCheck(
+                        identifier, observed, "Attribution worker did not publish an intent")),
+                    "repo": repo, "check_stage": kind}
         process = observed.get("process")
         error = process.get("error") if isinstance(process, dict) else None
         if isinstance(error, str) and error.startswith("Agent preflight failed: "):

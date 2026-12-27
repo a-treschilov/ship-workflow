@@ -163,7 +163,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
              patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
             unavailable = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
                                               kind=kind, verify_models=False)
-        self.assertEqual(("blocked", "inspect-evidence"), (unavailable["status"], unavailable["next_action"]))
+        self.assertEqual(("uncertain", "observe"), (unavailable["status"], unavailable["next_action"]))
         self.assertIn("operation unavailable", unavailable["observation"]["reason"])
         original_confirm = attribution.confirmed_failed_check
         original_seal = attribution.workflow.seal_files
@@ -204,12 +204,13 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                 result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
                                              kind=kind, verify_models=False)
                 expected = (("uncertain", "observe") if observed["status"] == "running" else
-                            ("uncertain", "observe") if observed.get("observation", {}).get("process") else
+                            ("uncertain", "observe") if observed.get("binding_status") == "unverified" else
                             ("blocked", "inspect-evidence"))
                 self.assertEqual((expected[0], failed["phase_id"], expected[1]),
                                  (result["status"], result["phase_id"], result["next_action"]))
                 self.assertTrue(result["reconciliation_required"])
-                self.assertEqual(observed, result["observation"])
+                self.assertEqual({**observed, **({"possibly_live": True} if expected[0] == "uncertain" else {})},
+                                 result["observation"])
             self.assertFalse(list((self.run / "operations").glob("auto-slice-check-attribution-*-task.json")))
 
     def historical_authorization_and_reservation(self, fixture, *, binding):

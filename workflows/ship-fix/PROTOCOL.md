@@ -638,7 +638,9 @@ result for the failed check under its current controller binding; a process exit
 reconciliation. The confirmed result is sealed into the attribution task and rechecked before worker execution; an
 existing task with different evidence requires reconciliation instead of a new worker. Historical attribution records
 retain their original audit rules. An unconfirmed attribution worker retains its operation observation, repository,
-check stage and next action in controller status. Its attribution must cite the failed
+check stage and next action in controller status. An inaccessible or missing operation observation, or one whose
+worker binding cannot be verified, does not establish that the original worker has stopped; status reports the
+operation as possibly live and recommends observation. Its attribution must cite the failed
 check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
 their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
 attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
