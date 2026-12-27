@@ -13,7 +13,9 @@ from types import SimpleNamespace
 
 EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
                  "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
-                 "observation", "dependency_observation", "check_id", "check_stage", "blocker", "failed_phase_id", "attribution_path",
+                 "observation", "previous_observation", "failed_check_observation", "dispatch_observation",
+                 "dependency_observation", "check_id", "check_stage", "blocker",
+                 "failed_phase_id", "failed_phase_status", "attribution_path",
                  "attribution_sha256", "routing", "reservation_path", "authorization_path", "authorization_sha256",
                  "handoff_observations", "handoff_path", "handoff_sha256", "diagnostic_path", "descriptor_path",
                  "controller_recovery_path", "gate_path", "publication_path", "unresolved_operations",
@@ -279,7 +281,10 @@ def describe(result):
             if not unconfirmed:
                 action = "inspect-evidence"
     elif status in {"stopped", "interrupted"}:
-        action = "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "resume"
+        attribution = any(layer.get("stage") == "slice-check-attribution" and layer.get("observation_only") is True
+                          for layer in layers)
+        action = ("observe" if unconfirmed else "inspect-evidence") if attribution else (
+            "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "resume")
     elif status == "not-started":
         action = "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "start"
     elif status == "completed":
@@ -414,6 +419,16 @@ def require_activity_inspection(result, diagnostic, matched, message):
 def finalize(result):
     """Keep a recorded completion visible without reporting it as settled while work is unconfirmed."""
     result = enforce_deadline(result)
+    if result.get("status") in {"stopped", "interrupted"}:
+        current = result
+        for _ in range(64):
+            if not isinstance(current, dict):
+                break
+            if current.get("stage") == "slice-check-attribution" and current.get("observation_only") is True:
+                diagnostic = result["diagnosis"]
+                diagnostic["next_action"] = "observe" if diagnostic.get("active_operations") else "inspect-evidence"
+                break
+            current = current.get("last_result")
     if (result.get("status") == "completed" and
             any(key in result["diagnosis"] for key in ("deadline_error", "deadline_audit_error", "budget_error"))):
         result["diagnosis"]["completion_conflict"] = True

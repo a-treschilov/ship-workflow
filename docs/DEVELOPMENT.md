@@ -599,8 +599,16 @@ stage, phase, state and evidence binding and re-observe that exact operation. It
 while the operation remains unresolved: the scheduler may otherwise select a different action when state changes.
 Missing or changed task, intent, binding or evidence requires reconciliation, not a new dispatch. Before returning
 to normal scheduling, independently validate the terminal operation evidence and current lifecycle state again;
-retain possibly live observations on stop or deadline and do not charge a technical retry for polling. This is a
-future interface, not an implemented automatic continuation.
+retain possibly live observations on stop or deadline and do not charge a technical retry for polling. The active
+supervisor implements this loop only for a selected integrated-slice attribution with its original deadline and
+without read exclusions. It stops conservatively for exclusions because the helper's transitive imports are not yet
+fully policy-audited. Before dispatch and before each observation, it records the original operation and requires
+reconciliation if interrupted; the guard also inspects attribution operation records when the status is missing.
+Inaccessible records remain possibly live. Direct start cannot safely enumerate those records without the original
+policy and may miss a live attribution when status is missing; the focused expected-failure test records this gap.
+A stopped attribution cannot be resumed through the public start path until the original policy binding can be
+authenticated. Generic failed checks, uncertain
+controller restart and public recovery remain future work.
 The experimental attribution helper accepts `observe_phase_id` and `failed_phase_id` together to inspect one
 already recorded attribution without invoking the gate scheduler or starting a replacement worker. It reconstructs
 the failed check from its selected task, bound operation, phase boundaries and per-check evidence before comparing

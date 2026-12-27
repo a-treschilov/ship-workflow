@@ -14,6 +14,15 @@ spec.loader.exec_module(diagnosis)
 
 
 class StatusDiagnosisTests(unittest.TestCase):
+    def test_stopped_attribution_never_recommends_unbound_resume(self):
+        prior = {"status": "running", "stage": "slice-check-attribution", "phase_id": "attribution",
+                 "observation_only": True, "observation": {"status": "running"}}
+        result = diagnosis.attach({"status": "stopped", "last_result": prior})
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        result["diagnosis"].pop("active_operations", None)
+        result["diagnosis"]["next_action"] = "resume"
+        self.assertEqual("inspect-evidence", diagnosis.finalize(result)["diagnosis"]["next_action"])
+
     def setUp(self):
         # These projection tests use mocked filesystems; real locking is exercised by integration tests.
         def history(contract, value, ledger, workflow, journal, runtime, *, bound, observe=None):

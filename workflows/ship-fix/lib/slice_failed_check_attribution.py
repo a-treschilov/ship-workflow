@@ -391,11 +391,12 @@ def attribution_reconciliation(identifier, failed_phase_id, repo, kind, reason, 
 
 
 def advance(project_root, contract_path, repo, host, executable, *, kind, verify_models=True,
-            observe_phase_id=None, failed_phase_id=None):
+            observe_phase_id=None, failed_phase_id=None, before_dispatch=None, selected_failed_phase_id=None):
     observing = observe_phase_id is not None or failed_phase_id is not None
     try:
         return _advance(project_root, contract_path, repo, host, executable, kind=kind, verify_models=verify_models,
-                        observe_phase_id=observe_phase_id, failed_phase_id=failed_phase_id)
+                        observe_phase_id=observe_phase_id, failed_phase_id=failed_phase_id, before_dispatch=before_dispatch,
+                        selected_failed_phase_id=selected_failed_phase_id)
     except (OSError, ValueError, TypeError, KeyError) as error:
         if not observing:
             raise
@@ -404,7 +405,7 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
 
 
 def _advance(project_root, contract_path, repo, host, executable, *, kind, verify_models=True,
-             observe_phase_id=None, failed_phase_id=None):
+             observe_phase_id=None, failed_phase_id=None, before_dispatch=None, selected_failed_phase_id=None):
     """Start or rejoin one independent attribution; do not authorize any repair."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
@@ -412,6 +413,8 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
     observing = observe_phase_id is not None or failed_phase_id is not None
     if observing and (not isinstance(observe_phase_id, str) or not isinstance(failed_phase_id, str)):
         raise ValueError("Observation requires the original attribution and failed-check operations")
+    if selected_failed_phase_id is not None and (observing or not isinstance(selected_failed_phase_id, str)):
+        raise ValueError("Selected failed check requires a fresh attribution")
     if observing:
         journal.validate_identifier(observe_phase_id)
         journal.validate_identifier(failed_phase_id)
@@ -432,6 +435,8 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
         return {**status, "repo": repo, "check_stage": kind}
     value = workflow.contract(str(contract))
     deadline = journal.autonomous_deadline(str(contract)) if observing else None
+    if observing and deadline is None:
+        raise ValueError("Observation requires the original autonomous deadline")
     def deadline_block():
         if not observing:
             return None
@@ -447,8 +452,9 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
     if expired is not None:
         return expired
     try:
-        context, result = (prepare(project, contract, value, repo, kind, failed_phase_id=failed_phase_id)
-                           if observing else prepare(project, contract, value, repo, kind))
+        selected = failed_phase_id if observing else selected_failed_phase_id
+        context, result = (prepare(project, contract, value, repo, kind, failed_phase_id=selected)
+                           if selected is not None else prepare(project, contract, value, repo, kind))
     except UnconfirmedFailedCheck as error:
         return unconfirmed(error)
     if context is None:
@@ -459,6 +465,8 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
         {"phase": context["phase_id"], "failures": context["failure_paths"]})
     if observing and identifier != observe_phase_id:
         raise ValueError("Recorded attribution does not match the current failed-check evidence")
+    if not observing and before_dispatch is not None:
+        before_dispatch(repo, kind, identifier, context["phase_id"])
     operations = contract.parent / "operations"
     task_path = operations / (identifier + "-task.json")
     end_path = contract.parent / "telemetry" / (identifier + "-end.json")
@@ -559,14 +567,14 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
     expired = deadline_block()
     if expired is not None:
         return expired
-    if observing:
-        require_current_attribution(contract, identifier)
+    terminal_observation = require_current_attribution(contract, identifier) if observing else None
     result = finish(project, contract, value, repo, kind, identifier, context, body,
                     **({"observe_deadline": deadline, "verify_current_binding": True} if observing else {}))
     if observing and result.get("reconciliation_required") is True and result.get("phase_id") != identifier:
         return unconfirmed(UnconfirmedFailedCheck(result.get("phase_id"), result.get("observation"),
                                                   result.get("reason", "Failed check requires reconciliation")))
-    return {**result, "failed_phase_id": failed_phase_id} if observing else result
+    return ({**result, "failed_phase_id": failed_phase_id, "observation": terminal_observation}
+            if observing else result)
 
 
 def finish(project, contract, value, repo, kind, identifier, context, body, *, observe_deadline=None,

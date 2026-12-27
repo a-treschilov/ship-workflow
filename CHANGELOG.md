@@ -4,9 +4,13 @@
 
 ### Improvements
 
-- Add an internal, controller-bound observation path for an existing integrated-slice attribution, without
-  dispatching another check or worker. It only publishes an already sealed phase result; automatic continuation and
-  publication of a missing phase end remain unavailable.
+- Observe an existing integrated-slice attribution in the active controller without dispatching another check or
+  worker, within its original deadline. Observation stops for read exclusions until helper imports are auditable.
+  Publication requires an already sealed phase end; public recovery, uncertain restart and missing phase-end
+  publication remain unavailable.
+- Preserve an attribution dispatch or observation across interruption, and prevent guard restart while its operation
+  is unconfirmed or inaccessible. Keep the failed check's observation separate from the attribution worker's
+  observation. Direct start still requires a trusted original policy to handle a missing status safely.
 - Keep an inaccessible, missing or unbound failed-check observation visible as a possibly live operation; a
   terminal result from an unverified worker does not prove that the original worker has exited.
 - Join a recovery reservation after lock contention even when an unsuccessful observation completes during the wait,

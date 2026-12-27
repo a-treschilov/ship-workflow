@@ -117,6 +117,44 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         self.assertTrue(result["reconciliation_required"])
         self.assertEqual("/run/auth.json", result["authorization_path"])
 
+    def test_running_attribution_does_not_inherit_the_failed_check_observation(self):
+        value = {"slice_schedules": {"api": {"path": "schedule"}},
+                 "telemetry_policy": {"agent_slice_implementation_required": True}}
+        check_observation = {"status": "finished", "result": {"exit_code": 1}}
+        failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase",
+                  "observation": check_observation}
+        checker = type("Checker", (), {"advance": lambda *args, **kwargs: {
+            "status": "running", "stage": "slice-check-attribution", "phase_id": "attribution-phase"}})()
+        with patch.object(schedule, "load", return_value=checker):
+            result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
+                                                       str(self.executable), "gates", failed)
+        self.assertEqual(check_observation, result["failed_check_observation"])
+        self.assertEqual({"status": "unavailable", "possibly_live": True}, result["observation"])
+        self.assertEqual(("check-phase", "attribution-phase"), (result["failed_phase_id"], result["phase_id"]))
+        self.assertEqual("failed", result["failed_phase_status"])
+        self.assertNotIn("phase_status", result)
+        diagnosis = schedule.load("status_diagnosis").attach(result)["diagnosis"]
+        self.assertEqual("attribution-phase", diagnosis["operation"])
+        self.assertEqual("observe", diagnosis["next_action"])
+        self.assertEqual(check_observation, diagnosis["evidence"]["failed_check_observation"])
+
+    def test_attribution_uses_selected_failed_check_and_dispatch_marker(self):
+        value = {"slice_schedules": {"api": {"path": "schedule"}},
+                 "telemetry_policy": {"agent_slice_implementation_required": True}}
+        check_observation = {"status": "finished", "result": {"exit_code": 1}}
+        failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase",
+                  "observation": check_observation}
+        recorded = []
+        def advance(*args, **kwargs):
+            self.assertEqual("check-phase", kwargs["selected_failed_phase_id"])
+            kwargs["before_dispatch"]("api", "gates", "attribution-phase", "check-phase")
+            return {"status": "running", "stage": "slice-check-attribution", "phase_id": "attribution-phase"}
+        checker = type("Checker", (), {"advance": staticmethod(advance)})()
+        with patch.object(schedule, "load", return_value=checker):
+            schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
+                str(self.executable), "gates", failed, before_dispatch=lambda *args: recorded.append(args))
+        self.assertEqual([("api", "gates", "attribution-phase", "check-phase", check_observation)], recorded)
+
     def test_multi_repo_initialization_precedes_implementation_and_refuses_late_capture(self):
         value = {"repos": ["api", "service"], "initialize_all_repos": True}
         api_state = [(1, self.run / "api/state-1.json", {"status": "initialized"})]

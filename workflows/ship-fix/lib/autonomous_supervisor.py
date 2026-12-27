@@ -34,6 +34,35 @@ runtime = schedule.runtime
 workflow = schedule.workflow
 
 
+def attribution_observation_request(record):
+    """Select only the exact persisted integrated-check attribution operation."""
+    if not isinstance(record, dict) or record.get("stage") != "slice-check-attribution":
+        return None
+    identifier, failed, repo = record.get("phase_id"), record.get("failed_phase_id"), record.get("repo")
+    if not isinstance(identifier, str) or not isinstance(failed, str) or not isinstance(repo, str) or not repo:
+        return None
+    match = re.fullmatch(r"auto-slice-check-attribution-([0-9a-f]{64})-[0-9a-f]{64}", identifier)
+    if not match:
+        return None
+    failed_match = re.fullmatch(r"auto-(pre-review|gates)-" + match.group(1) + r"(?:-retry-[1-9][0-9]*)?", failed)
+    if not failed_match:
+        return None
+    kind = failed_match.group(1)
+    if record.get("check_stage") not in (None, kind):
+        return None
+    return {"repo": repo, "kind": kind, "phase_id": identifier, "failed_phase_id": failed}
+
+
+def deadline_elapsed(value):
+    if value is None:
+        return False
+    try:
+        parsed = journal.parse_deadline(value)
+        return parsed is None or datetime.now(timezone.utc) >= parsed
+    except (ValueError, TypeError, OverflowError):
+        return True
+
+
 def paths(contract, *, inherited_policy=(), expected_sha256=None):
     contract = Path(contract)
     if not contract.is_absolute() or contract.name != "contract.json":
@@ -156,6 +185,15 @@ def atomic_status(directory, directory_path, contract, value, *, inherited_polic
             pass
 
 
+def retain_unresolved_attribution(directory, record):
+    if not journal.exists_at(directory, "supervisor-status.json"):
+        return record
+    previous, _ = journal.read_at(directory, "supervisor-status.json")
+    if journal.unresolved_attribution_status(previous, include_running=True) is None:
+        return record
+    return {**record, "last_result": previous, "reconciliation_required": True, "next_action": "observe"}
+
+
 def start(project_root, contract_path, host, executable, *, expected_status=None, expected_contract_sha256=None,
           inherited_policy=()):
     """Start one detached controller for an already prepared autonomous contract."""
@@ -203,6 +241,16 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         if isinstance(saved, dict) and saved.get("reconciliation_required") is True:
                             os.close(lock)
                             return saved
+                        if (isinstance(saved, dict) and saved.get("status") == "stopped"
+                                and journal.unresolved_attribution_status(saved, include_running=True) is not None):
+                            os.close(lock)
+                            return {**saved, "reconciliation_required": True, "next_action": "observe",
+                                    "reason": "Attribution resume requires the original controller policy binding"}
+                        if (journal.unresolved_attribution_status(saved) is not None
+                                or (isinstance(saved, dict) and saved.get("status") != "stopped" and
+                                    journal.unresolved_attribution_status(saved, include_running=True) is not None)):
+                            os.close(lock)
+                            return {**saved, "reconciliation_required": True, "next_action": "observe"}
                     if expected_status is not None:
                         previous = (expected_status.get("last_result") if expected_status.get("status") == "interrupted"
                                     else None if expected_status.get("status") == "not-started" else expected_status)
@@ -447,6 +495,42 @@ def worker(config, lock, *, inherited_policy=()):
         saved, _ = journal.read_at(parent, "supervisor-config.json")
         if saved != config or journal.file_sha256(contract) != config["contract_sha256"]:
             raise ValueError("Supervisor configuration or contract changed")
+        previous = None
+        if journal.exists_at(parent, "supervisor-status.json"):
+            previous, _ = journal.read_at(parent, "supervisor-status.json")
+            unresolved = journal.unresolved_attribution_status(previous)
+            if unresolved is not None:
+                previous = unresolved
+            elif isinstance(previous, dict) and previous.get("status") == "stopped":
+                previous = previous.get("last_result")
+            else:
+                interrupted = journal.unresolved_attribution_status(previous, include_running=True)
+                if interrupted is not None:
+                    previous = {**interrupted, "status": "uncertain", "reconciliation_required": True,
+                                "next_action": "observe", "reason": "Interrupted attribution requires reconciliation"}
+        pending = None
+        if (isinstance(previous, dict) and previous.get("stage") == "slice-check-attribution"
+                and (previous.get("status") in {"running", "uncertain"} or previous.get("observation_only") is True)):
+            if (previous.get("status") == "running" and previous.get("reconciliation_required") is not True
+                    and previous.get("deadline_at") is not None and not deadline_elapsed(previous["deadline_at"])
+                    and attribution_observation_request(previous) is not None):
+                pending = {**previous, "observation_only": True}
+            else:
+                if previous.get("status") == "running":
+                    reason = (previous.get("reason", "Attribution requires reconciliation")
+                              if previous.get("reconciliation_required") is True else
+                              "Original autonomous deadline is unavailable, reached or invalid"
+                              if previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])
+                              else "Attribution operation identity requires reconciliation")
+                    previous = {**previous, "status": "uncertain", "reconciliation_required": True,
+                                "reason": reason, "next_action": "observe"}
+                    if not isinstance(previous.get("observation"), dict):
+                        previous["observation"] = {"status": "unavailable", "possibly_live": True}
+                elif previous.get("status") == "uncertain":
+                    previous = {**previous, "reconciliation_required": True}
+                atomic_status(parent, directory, contract, previous, inherited_policy=inherited_policy,
+                              expected_sha256=config["contract_sha256"])
+                return
         while True:
             control = lock_file(parent, "supervisor-control.lock")
             try:
@@ -470,14 +554,123 @@ def worker(config, lock, *, inherited_policy=()):
                                   expected_sha256=config["contract_sha256"])
                     return
                 try:
-                    result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"],
-                                           inherited_policy=inherited_policy,
-                                           expected_contract_sha256=config["contract_sha256"])
+                    dispatch_marker = [None]
+                    if pending is None:
+                        def before_attribution(repo, kind, identifier, failed, deadline_at, failed_observation=None):
+                            marker = {"status": "uncertain", "stage": "slice-check-attribution", "repo": repo,
+                                      "check_stage": kind, "phase_id": identifier, "failed_phase_id": failed,
+                                      "deadline_at": deadline_at, "observation_only": True,
+                                      "observation": {"status": "unavailable", "possibly_live": True},
+                                      "reconciliation_required": True, "next_action": "observe",
+                                      "reason": "Attribution dispatch was interrupted; evidence requires reconciliation",
+                                      "at": datetime.now(timezone.utc).isoformat()}
+                            if isinstance(failed_observation, dict):
+                                marker["failed_check_observation"] = failed_observation
+                            if attribution_observation_request(marker) is None or dispatch_marker[0] is not None:
+                                raise ValueError("Invalid or repeated attribution dispatch binding")
+                            dispatch_marker[0] = marker
+                            atomic_status(parent, directory, contract, marker, inherited_policy=inherited_policy,
+                                          expected_sha256=config["contract_sha256"])
+                        result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"],
+                                               inherited_policy=inherited_policy,
+                                               expected_contract_sha256=config["contract_sha256"],
+                                               attribution_dispatch=before_attribution)
+                        if dispatch_marker[0] is not None and (
+                                not isinstance(result, dict) or result.get("stage") != "slice-check-attribution"
+                                or result.get("phase_id") != dispatch_marker[0]["phase_id"]
+                                or result.get("failed_phase_id") != dispatch_marker[0]["failed_phase_id"]):
+                            returned = result if isinstance(result, dict) else {"status": "unavailable"}
+                            result = {**dispatch_marker[0], "reason": "Attribution dispatch result requires reconciliation",
+                                      "dispatch_observation": returned}
+                            observation = returned.get("observation")
+                            if isinstance(observation, dict):
+                                operation = observation.get("operation") or returned.get("phase_id")
+                                dependency = {**observation, "operation": operation}
+                                result["dependency_observation"] = dependency
+                                result["unresolved_operations"] = [{"operation": operation,
+                                                                     "observation": dependency}]
+                    else:
+                        request = attribution_observation_request(pending)
+                        try:
+                            marker = {**pending, "status": "uncertain", "observation_only": True,
+                                      "reconciliation_required": True, "next_action": "observe",
+                                      "reason": "Attribution observation was interrupted; evidence requires reconciliation",
+                                      "at": datetime.now(timezone.utc).isoformat()}
+                            atomic_status(parent, directory, contract, marker, inherited_policy=inherited_policy,
+                                          expected_sha256=config["contract_sha256"])
+                            with workflow.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+                                value = workflow.contract(str(contract), inherited_policy=inherited_policy,
+                                                          expected_sha256=config["contract_sha256"])
+                                if workflow.read_policy(value):
+                                    raise ValueError("Attribution observer imports cannot yet be audited under read_excludes")
+                                runtime.guard(contract, [Path(__file__).with_name("slice_failed_check_attribution.py")],
+                                              inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
+                                attribution = load("slice_failed_check_attribution")
+                                observed = attribution.advance(config["project_root"], str(contract), request["repo"],
+                                    config["host"], config["executable"], kind=request["kind"], verify_models=False,
+                                    observe_phase_id=request["phase_id"], failed_phase_id=request["failed_phase_id"])
+                                expected_path = str(contract.parent / request["repo"] / "failed-check-attribution"
+                                                    / (request["phase_id"] + ".json"))
+                                if (not isinstance(observed, dict)
+                                        or observed.get("status") not in {"running", "uncertain", "blocked", "attributed"}
+                                        or observed.get("phase_id") != request["phase_id"]
+                                        or observed.get("failed_phase_id") != request["failed_phase_id"]
+                                        or (observed.get("status") == "attributed" and
+                                            (observed.get("attribution_path") != expected_path
+                                             or not isinstance(observed.get("attribution_sha256"), str)
+                                             or re.fullmatch(r"[0-9a-f]{64}", observed["attribution_sha256"]) is None))):
+                                    raise ValueError("Attribution observer returned a different operation or invalid result")
+                                if observed["status"] == "attributed":
+                                    if workflow.guarded_sha(expected_path, value) != observed["attribution_sha256"]:
+                                        raise ValueError("Published attribution changed before controller continuation")
+                                    observed = {**observed, "observation": attribution.require_current_attribution(
+                                        contract, request["phase_id"])}
+                        except Exception as error:
+                            observed = {"status": "uncertain", "reason": "Attribution observation requires reconciliation: " + str(error),
+                                        "observation": {"status": "unavailable", "possibly_live": True},
+                                        "reconciliation_required": True, "next_action": "observe"}
+                        observation = observed.get("observation")
+                        if (isinstance(observation, dict) and isinstance(observation.get("operation"), str)
+                                and observation["operation"] != request["phase_id"]):
+                            observed = {**observed, "dependency_observation": observation,
+                                        "observation": {"status": "unavailable", "possibly_live": True}}
+                            observation = observed["observation"]
+                        if ((not isinstance(observation, dict) or observation.get("status") == "unavailable")
+                                and isinstance(pending.get("observation"), dict)):
+                            observed = {**observed, "previous_observation": pending["observation"]}
+                        if observed.get("status") == "uncertain":
+                            observed = {**observed, "reconciliation_required": True}
+                        result = {**pending, **observed, "observation_only": True}
+                        if observed.get("status") == "attributed":
+                            result = {**result, "status": "running", "observation_only": False,
+                                      "reason": "Attribution confirmed; revalidating lifecycle",
+                                      "reconciliation_required": False, "next_action": "observe"}
+                            pending = None
+                        elif result.get("status") == "running" and result.get("reconciliation_required") is not True:
+                            pending = result
+                    if result.get("stage") == "slice-check-attribution" and result.get("status") == "uncertain":
+                        result = {**result, "reconciliation_required": True,
+                                  "next_action": result.get("next_action") or "observe"}
+                    if (pending is None and result.get("stage") == "slice-check-attribution"
+                            and result.get("status") == "running"
+                            and result.get("observation_only") is not False
+                            and result.get("reconciliation_required") is not True):
+                        if attribution_observation_request(result) is None:
+                            result = {**result, "status": "uncertain", "reconciliation_required": True,
+                                      "reason": "Attribution operation identity requires reconciliation",
+                                      "next_action": "observe"}
+                        else:
+                            pending = {**result, "observation_only": True}
+                            result = pending
                 except BlockingIOError as error:
-                    result = {"status": "uncertain", "reason": str(error), "next_action": "observe"}
+                    result = ({**dispatch_marker[0], "reason": "Attribution dispatch requires reconciliation: " + str(error)}
+                              if dispatch_marker[0] is not None else
+                              {"status": "uncertain", "reason": str(error), "next_action": "observe"})
                 except Exception as error:
                     traceback.print_exc()
-                    if (isinstance(error, FileNotFoundError) and error.filename == config["executable"]
+                    if dispatch_marker[0] is not None:
+                        result = {**dispatch_marker[0], "reason": "Attribution dispatch requires reconciliation: " + str(error)}
+                    elif (isinstance(error, FileNotFoundError) and error.filename == config["executable"]
                             and error.strerror == "Selected host executable is missing or not executable"):
                         result = {"status": "blocked", "stage": "agent-dispatch", "reason": error.strerror}
                         for attribute in ("phase_id", "repo", "phase"):
@@ -495,6 +688,20 @@ def worker(config, lock, *, inherited_policy=()):
                                       "recovery_error": str(recovery_error)}
             finally:
                 os.close(control)
+            if pending is not None and result.get("deadline_at") is None:
+                result = {**result, "status": "uncertain", "reason": "Original autonomous deadline is unavailable",
+                          "reconciliation_required": True, "next_action": "observe"}
+                if not isinstance(result.get("observation"), dict):
+                    result["observation"] = {"status": "unavailable", "possibly_live": True}
+                pending = None
+            expired = (result.get("stage") == "slice-check-attribution"
+                       and deadline_elapsed(result.get("deadline_at")))
+            if expired:
+                result = {**result, "status": "uncertain",
+                          "reason": "Original autonomous deadline reached or invalid; attribution requires reconciliation",
+                          "reconciliation_required": True, "next_action": "observe"}
+                if not isinstance(result.get("observation"), dict):
+                    result["observation"] = {"status": "unavailable", "possibly_live": True}
             record = {key: result[key] for key in ("status", "repo", "slice_id", "stage", "lifecycle_status", "phase_id", "phase_status", "reason", "gate_path",
                                                     "deadline_at", "state_path", "review_path", "assessment_path", "matrix_path", "capsule_path", "applied_path", "certificate_path",
                                                     "evidence_paths", "checks", "gate_results", "repairable_failures", "precheck", "digest", "diagnostic_path", "diagnostic", "descriptor_path", "failure", "observation",
@@ -511,15 +718,17 @@ def worker(config, lock, *, inherited_policy=()):
                                                     "preparation_path", "preview_path", "destination_path",
                                                     "indexes_path", "index_candidates", "unresolved_indexes",
                                                     "selection_path", "index_update_paths", "archive_status", "archive_path",
-                                                    "publication_path", "reconciliation_required", "next_action")
+                                                    "publication_path", "reconciliation_required", "next_action",
+                                                    "unresolved_operations", "observation_only", "failed_check_observation",
+                                                    "previous_observation", "dispatch_observation")
                       if key in result}
             record["at"] = datetime.now(timezone.utc).isoformat()
             atomic_status(parent, directory, contract, record, inherited_policy=inherited_policy,
                           expected_sha256=config["contract_sha256"])
-            if result["status"] in {"blocked", "completed"} or result.get("reconciliation_required") is True:
+            if result["status"] in {"blocked", "completed"} or expired or result.get("reconciliation_required") is True:
                 return
             if result["status"] in {"running", "uncertain"}:
-                time.sleep(.5)
+                time.sleep(2 if pending is not None else .5)
 
 
 def start_anchor(config, *, inherited_policy=()):
@@ -803,8 +1012,9 @@ if __name__ == "__main__":
             directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
             with workflow.state.open_directory(directory) as parent:
                 reason = "Autonomous deadline reached" if str(error) == "Autonomous deadline reached" else "Supervisor deadline guard failed to start: " + str(error)
-                atomic_status(parent, directory, contract, {"status": "blocked", "reason": reason,
-                    "at": datetime.now(timezone.utc).isoformat()}, inherited_policy=inherited_policy,
+                blocked = retain_unresolved_attribution(parent, {"status": "blocked", "reason": reason,
+                    "at": datetime.now(timezone.utc).isoformat()})
+                atomic_status(parent, directory, contract, blocked, inherited_policy=inherited_policy,
                     expected_sha256=config["contract_sha256"])
         except Exception:
             traceback.print_exc()
@@ -820,7 +1030,8 @@ if __name__ == "__main__":
             contract = Path(config["contract_path"])
             directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
             with workflow.state.open_directory(directory) as parent:
-                atomic_status(parent, directory, contract, {**result, "at": datetime.now(timezone.utc).isoformat()},
+                recorded = retain_unresolved_attribution(parent, {**result, "at": datetime.now(timezone.utc).isoformat()})
+                atomic_status(parent, directory, contract, recorded,
                               inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
         if result is None or result["status"] != "blocked":
             worker(config, lock, inherited_policy=inherited_policy)

@@ -34,7 +34,7 @@ def atomic_status(directory, directory_path, contract, record, *, inherited_poli
     if record.get("status") in {"stopped", "blocked"} and journal.exists_at(directory, "supervisor-status.json"):
         try:
             previous, _ = journal.read_at(directory, "supervisor-status.json")
-        except json.JSONDecodeError:
+        except (OSError, ValueError, TypeError):
             previous = None
         if isinstance(previous, dict):
             if previous.get("status") in {"stopped", "blocked"} and isinstance(previous.get("last_result"), dict):
@@ -77,6 +77,47 @@ def anchor_alive(descriptor):
         return False
 
 
+def unresolved_attributions(directory, operations, contract, config, *, inherited_policy=()):
+    """Refuse a guard restart when an attribution operation cannot be confirmed finished."""
+    return journal.unresolved_attribution_operations(directory, operations, contract, config, runtime=runtime,
+                                                     inherited_policy=inherited_policy)
+
+
+def block_interrupted_terminal(directory, operations, contract, config, previous, *, inherited_policy=(), deadline=None):
+    marker = journal.unresolved_attribution_status(previous, include_running=True)
+    if marker is not None:
+        observation = marker.get("observation")
+        observation = ({**observation, "possibly_live": True} if isinstance(observation, dict)
+                       else {"status": "unavailable", "possibly_live": True})
+        unresolved = [{"operation": marker.get("phase_id"),
+                       "observation": observation}]
+    else:
+        unresolved = unresolved_attributions(directory, operations, contract, config, inherited_policy=inherited_policy)
+    if not unresolved:
+        return False
+    record = {"status": "blocked", "reason": "Attribution requires reconciliation after controller interruption",
+              "reconciliation_required": True, "next_action": "observe", "unresolved_operations": unresolved,
+              "at": datetime.now(timezone.utc).isoformat()}
+    if deadline is not None:
+        record["deadline_at"] = deadline.isoformat()
+    atomic_status(directory, operations, contract, record, inherited_policy=inherited_policy,
+        expected_sha256=config["contract_sha256"])
+    return True
+
+
+def block_unreadable_status(directory, operations, contract, config, error, *, inherited_policy=(), deadline=None):
+    unresolved = unresolved_attributions(directory, operations, contract, config, inherited_policy=inherited_policy)
+    record = {"status": "blocked", "reason": "Controller status requires reconciliation: " + str(error),
+              "reconciliation_required": True, "next_action": "observe" if unresolved else "inspect-evidence",
+              "at": datetime.now(timezone.utc).isoformat()}
+    if unresolved:
+        record["unresolved_operations"] = unresolved
+    if deadline is not None:
+        record["deadline_at"] = deadline.isoformat()
+    atomic_status(directory, operations, contract, record, inherited_policy=inherited_policy,
+                  expected_sha256=config["contract_sha256"])
+
+
 def restart_controller(directory, operations, contract, lock, guard_lock, config, old_pid, deadline, *, inherited_policy=()):
     """Hand the retained run lock to a new controller after an unexpected exit."""
     if journal.exists_at(directory, "supervisor-stop.json"):
@@ -88,6 +129,30 @@ def restart_controller(directory, operations, contract, lock, guard_lock, config
         atomic_status(directory, operations, contract, {"status": "blocked", "reason": "Autonomous deadline reached",
             "deadline_at": deadline.isoformat(), "at": datetime.now(timezone.utc).isoformat()},
             inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
+        return
+    runtime.guard(contract, [operations / "supervisor-status.json"], inherited_policy=inherited_policy,
+                  expected_sha256=config["contract_sha256"])
+    if journal.exists_at(directory, "supervisor-status.json"):
+        try:
+            previous, _ = journal.read_at(directory, "supervisor-status.json")
+        except (OSError, ValueError, TypeError) as error:
+            block_unreadable_status(directory, operations, contract, config, error, inherited_policy=inherited_policy,
+                                    deadline=deadline)
+            return
+        if journal.unresolved_attribution_status(previous, include_running=True) is not None:
+            atomic_status(directory, operations, contract,
+                {"status": "blocked", "reason": "Interrupted attribution requires reconciliation",
+                 "reconciliation_required": True, "next_action": "observe", "deadline_at": deadline.isoformat(),
+                 "at": datetime.now(timezone.utc).isoformat()},
+                inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
+            return
+    unresolved = unresolved_attributions(directory, operations, contract, config, inherited_policy=inherited_policy)
+    if unresolved:
+        atomic_status(directory, operations, contract,
+            {"status": "blocked", "reason": "Attribution operation requires reconciliation before controller restart",
+             "reconciliation_required": True, "next_action": "observe", "unresolved_operations": unresolved,
+             "deadline_at": deadline.isoformat(), "at": datetime.now(timezone.utc).isoformat()}, inherited_policy=inherited_policy,
+            expected_sha256=config["contract_sha256"])
         return
     token = secrets.token_hex(16)
     name = "supervisor-restart-" + token + ".json"
@@ -262,10 +327,21 @@ def run(arguments):
                 pass
         while group_alive(group):
             time.sleep(.05)
+        status_error = None
         try:
+            runtime.guard(contract, [operations / "supervisor-status.json"], inherited_policy=inherited_policy,
+                          expected_sha256=config["contract_sha256"])
             previous = journal.read_at(directory, "supervisor-status.json")[0] if journal.exists_at(directory, "supervisor-status.json") else None
-        except json.JSONDecodeError:
+        except (OSError, ValueError, TypeError) as error:
             previous = None
+            status_error = error
+        if status_error is not None:
+            block_unreadable_status(directory, operations, contract, config, status_error, inherited_policy=inherited_policy,
+                                    deadline=deadline)
+            return
+        if block_interrupted_terminal(directory, operations, contract, config, previous, inherited_policy=inherited_policy,
+                                      deadline=deadline):
+            return
         started = datetime.fromisoformat(arguments["started_at"].replace("Z", "+00:00"))
         terminal = False
         if (isinstance(previous, dict) and previous.get("status") in {"completed", "blocked", "stopped"}

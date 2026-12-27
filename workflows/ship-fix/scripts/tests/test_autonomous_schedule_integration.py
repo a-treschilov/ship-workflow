@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from autonomous_schedule_fixtures import planner
 from autonomous_schedule_fixtures import (
@@ -192,6 +192,449 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
                 self.assertEqual("observe", diagnosed["next_action"])
                 self.assertEqual("auto-gates-fixture", diagnosed["active_operations"][0]["operation"])
                 self.assertTrue(diagnosed["observation"]["possibly_live"])
+
+    def test_supervisor_observes_original_attribution_before_returning_to_scheduler(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "a" * 64, "b" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        failed = "auto-pre-review-" + state_hash
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "pre-review", "phase_id": identifier, "failed_phase_id": failed,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        attribution_path = Path(self.contract).parent / "api" / "failed-check-attribution" / (identifier + ".json")
+        attribution_path.parent.mkdir(parents=True, exist_ok=True)
+        attribution_path.write_text('{}')
+        seen = []
+        def observe(*args, **kwargs):
+            binding = supervisor.workflow.state.controller_binding.current()
+            self.assertEqual(config["contract_sha256"], binding["contract_sha256"])
+            self.assertEqual((identifier, failed), (kwargs["observe_phase_id"], kwargs["failed_phase_id"]))
+            seen.append(kwargs)
+            return ({"status": "running", "stage": "slice-check-attribution", "phase_id": identifier,
+                     "failed_phase_id": failed, "observation": {"status": "running"}} if len(seen) == 1 else
+                    {"status": "attributed", "stage": "slice-check-attribution", "phase_id": identifier,
+                     "failed_phase_id": failed, "attribution_path": str(attribution_path),
+                     "attribution_sha256": workflow.sha(attribution_path)})
+        observer = Mock(advance=Mock(side_effect=observe),
+                        require_current_attribution=Mock(return_value={"status": "finished"}))
+        original_load = supervisor.load
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        sleeps = []
+        def prevent_unbounded_polling(_):
+            sleeps.append(True)
+            if len(sleeps) == 5:
+                supervisor.journal.publish(directory / "supervisor-stop.json", {"requested": True})
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", side_effect=[initial, {"status": "blocked", "reason": "finished test"}]) as step, \
+             patch.object(supervisor.time, "sleep", side_effect=prevent_unbounded_polling):
+            supervisor.worker(config, lock)
+        self.assertEqual(2, len(seen))
+        self.assertEqual(2, step.call_count)
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+        self.assertEqual("finished test", json.loads((directory / "supervisor-status.json").read_text())["reason"])
+
+    def test_supervisor_stop_and_resume_retains_attribution_observation(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "c" * 64, "d" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        failed = "auto-gates-" + state_hash + "-retry-1"
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "gates", "phase_id": identifier, "failed_phase_id": failed,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        original_load = supervisor.load
+        observer = Mock(advance=Mock(return_value={"status": "blocked", "stage": "slice-check-attribution",
+                        "phase_id": identifier, "failed_phase_id": failed, "reason": "phase end requires reconciliation",
+                        "reconciliation_required": True, "next_action": "inspect-evidence"}))
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        def stop_after_first_step(_):
+            supervisor.journal.publish(directory / "supervisor-stop.json", {"requested": True})
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep", side_effect=stop_after_first_step):
+            supervisor.worker(config, lock)
+            stopped = json.loads((directory / "supervisor-status.json").read_text())
+            self.assertEqual("stopped", stopped["status"])
+            self.assertEqual(identifier, stopped["last_result"]["phase_id"])
+            self.assertTrue(stopped["last_result"]["observation_only"])
+            (directory / "supervisor-stop.json").unlink()
+            supervisor.worker(config, lock)
+        self.assertEqual(1, step.call_count)
+        self.assertEqual(1, observer.advance.call_count)
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("blocked", identifier, "inspect-evidence"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_supervisor_does_not_schedule_when_saved_attribution_identity_is_incomplete(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        previous = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                    "phase_id": "auto-slice-check-attribution-" + "a" * 64 + "-" + "b" * 64,
+                    "observation": {"status": "running"}}
+        supervisor.journal.publish(directory / "supervisor-status.json", {"status": "stopped", "last_result": previous})
+        with patch.object(supervisor.schedule, "step", side_effect=AssertionError("Unexpected scheduler step")) as step:
+            supervisor.worker(config, lock)
+        step.assert_not_called()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", previous["phase_id"], "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertTrue(saved["reconciliation_required"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_supervisor_does_not_schedule_after_attribution_operation_substitution(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "e" * 64, "f" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "pre-review", "phase_id": identifier,
+                   "failed_phase_id": "auto-pre-review-" + state_hash,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        observer = Mock(advance=Mock(return_value={"status": "attributed", "phase_id": "different-operation"}))
+        original_load = supervisor.load
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep"):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        observer.advance.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("different operation", saved["reason"])
+        self.assertTrue(saved["observation"]["possibly_live"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_supervisor_stops_after_attribution_evidence_changes(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "a" * 64, "b" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        failed = "auto-gates-" + state_hash
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "gates", "phase_id": identifier, "failed_phase_id": failed,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        changed = {"status": "uncertain", "phase_id": identifier, "failed_phase_id": failed,
+                   "reason": "Original attribution task changed", "reconciliation_required": True,
+                   "next_action": "observe", "observation": {"status": "unavailable", "possibly_live": True}}
+        observer = Mock(advance=Mock(side_effect=[changed, AssertionError("Must not poll restored evidence")]))
+        original_load = supervisor.load
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep"):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        observer.advance.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual("Original attribution task changed", saved["reason"])
+        self.assertTrue(saved["reconciliation_required"])
+        self.assertEqual(identifier, saved["phase_id"])
+
+    def test_supervisor_keeps_latest_observation_when_the_next_poll_fails(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "c" * 64, "d" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        failed = "auto-pre-review-" + state_hash
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "pre-review", "phase_id": identifier, "failed_phase_id": failed,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        detail = {"status": "running", "process": {"status": "running", "pid": 1234}}
+        unresolved = [{"operation": "dependent-check", "observation": {"status": "unavailable"}}]
+        running = {"status": "running", "phase_id": identifier, "failed_phase_id": failed,
+                   "observation": detail, "unresolved_operations": unresolved}
+        observer = Mock(advance=Mock(side_effect=[running, OSError("journal became unavailable")]))
+        original_load = supervisor.load
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep"):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        self.assertEqual(2, observer.advance.call_count)
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(detail, saved["previous_observation"])
+        self.assertEqual(unresolved, saved["unresolved_operations"])
+        self.assertTrue(saved["observation"]["possibly_live"])
+        self.assertTrue(saved["reconciliation_required"])
+
+    def test_interrupted_poll_requires_reconciliation_before_restart(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "e" * 64, "f" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "gates", "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        observer = Mock(advance=Mock(side_effect=KeyboardInterrupt))
+        original_load = supervisor.load
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor.worker(config, lock)
+            marker = json.loads((directory / "supervisor-status.json").read_text())
+            self.assertEqual(("uncertain", identifier, "observe"),
+                             (marker["status"], marker["phase_id"], marker["next_action"]))
+            self.assertTrue(marker["reconciliation_required"])
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        observer.advance.assert_called_once()
+        self.assertIn("interrupted", json.loads((directory / "supervisor-status.json").read_text())["reason"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_attribution_dispatch_is_recorded_before_an_interruption(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "a" * 64, "b" * 64
+        identifier, failed = "auto-slice-check-attribution-" + state_hash + "-" + suffix, "auto-gates-" + state_hash
+        deadline = (datetime.now().astimezone() + timedelta(hours=1)).isoformat()
+        failed_observation = {"status": "finished", "result": {"exit_code": 1}, "binding_status": "verified"}
+        def dispatch_then_interrupt(*args, **kwargs):
+            kwargs["attribution_dispatch"]("api", "gates", identifier, failed, deadline, failed_observation)
+            marker = json.loads((directory / "supervisor-status.json").read_text())
+            self.assertEqual(("uncertain", identifier, failed),
+                             (marker["status"], marker["phase_id"], marker["failed_phase_id"]))
+            self.assertTrue(marker["reconciliation_required"])
+            self.assertEqual(failed_observation, marker["failed_check_observation"])
+            raise KeyboardInterrupt
+        with patch.object(supervisor.schedule, "step", side_effect=dispatch_then_interrupt) as step:
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor.worker(config, lock)
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_dispatch_exception_does_not_consume_controller_retry(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "c" * 64, "d" * 64
+        identifier, failed = "auto-slice-check-attribution-" + state_hash + "-" + suffix, "auto-pre-review-" + state_hash
+        def dispatch_then_fail(*args, **kwargs):
+            kwargs["attribution_dispatch"]("api", "pre-review", identifier, failed,
+                (datetime.now().astimezone() + timedelta(hours=1)).isoformat())
+            raise OSError("dispatch handoff unavailable")
+        with patch.object(supervisor.schedule, "step", side_effect=dispatch_then_fail) as step, \
+             patch.object(supervisor.traceback, "print_exc"):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("dispatch handoff unavailable", saved["reason"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_dispatch_marker_fsync_error_does_not_consume_controller_retry(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "a" * 64, "b" * 64
+        identifier, failed = "auto-slice-check-attribution-" + state_hash + "-" + suffix, "auto-gates-" + state_hash
+        original_atomic, writes = supervisor.atomic_status, []
+        def fail_after_replace(*args, **kwargs):
+            original_atomic(*args, **kwargs)
+            writes.append(True)
+            if len(writes) == 1:
+                raise OSError("directory fsync failed")
+        def dispatch(*args, **kwargs):
+            kwargs["attribution_dispatch"]("api", "gates", identifier, failed,
+                (datetime.now().astimezone() + timedelta(hours=1)).isoformat())
+            self.fail("Dispatch must not proceed after an uncertain status write")
+        with patch.object(supervisor, "atomic_status", side_effect=fail_after_replace), \
+             patch.object(supervisor.schedule, "step", side_effect=dispatch) as step, \
+             patch.object(supervisor.traceback, "print_exc"):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("fsync", saved["reason"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_dispatch_preserves_unconfirmed_failed_check_observation(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "e" * 64, "f" * 64
+        identifier, failed = "auto-slice-check-attribution-" + state_hash + "-" + suffix, "auto-gates-" + state_hash
+        observation = {"status": "running", "process": {"status": "running", "pid": 1234}}
+        def dispatch_then_observe_check(*args, **kwargs):
+            kwargs["attribution_dispatch"]("api", "gates", identifier, failed,
+                (datetime.now().astimezone() + timedelta(hours=1)).isoformat())
+            return {"status": "uncertain", "stage": "slice-check-attribution", "phase_id": failed,
+                    "failed_phase_id": failed, "observation": observation, "reconciliation_required": True}
+        with patch.object(supervisor.schedule, "step", side_effect=dispatch_then_observe_check) as step:
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(identifier, saved["phase_id"])
+        self.assertEqual({**observation, "operation": failed}, saved["dependency_observation"])
+        self.assertEqual(observation, saved["dispatch_observation"]["observation"])
+        self.assertEqual(failed, saved["unresolved_operations"][0]["operation"])
+        self.assertTrue(saved["reconciliation_required"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_guard_status_wrapper_retains_interrupted_attribution(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "e" * 64, "f" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        marker = {"status": "uncertain", "stage": "slice-check-attribution", "repo": "api",
+                  "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                  "observation_only": True, "reconciliation_required": True, "next_action": "observe",
+                  "reason": "Attribution observation was interrupted"}
+        wrapped = {"status": "blocked", "reason": "Controller restart failed", "last_result": marker}
+        supervisor.journal.publish(directory / "supervisor-status.json", wrapped)
+        (directory / "supervisor.lock").chmod(0o600)
+        with patch.object(supervisor, "verify_controller_lock"), \
+             patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("Unexpected controller restart")) as launch:
+            refused = supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        launch.assert_not_called()
+        self.assertTrue(refused["reconciliation_required"])
+        self.assertEqual(marker, supervisor.journal.unresolved_attribution_status(refused))
+        with patch.object(supervisor.schedule, "step", side_effect=AssertionError("Unexpected scheduler step")) as step:
+            supervisor.worker(config, lock)
+        step.assert_not_called()
+        self.assertEqual(marker, json.loads((directory / "supervisor-status.json").read_text()))
+
+    def test_controller_restart_does_not_discard_running_attribution(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "c" * 64, "d" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        running = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                   "observation_only": True, "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        supervisor.journal.publish(directory / "supervisor-status.json", running)
+        with supervisor.workflow.state.open_directory(directory) as parent:
+            recorded = supervisor.retain_unresolved_attribution(parent, {"status": "running", "stage": "controller-recovery"})
+            self.assertTrue(recorded["reconciliation_required"])
+            supervisor.atomic_status(parent, directory, Path(self.contract), recorded)
+        with patch.object(supervisor.schedule, "step", side_effect=AssertionError("Unexpected scheduler step")) as step:
+            supervisor.worker(config, lock)
+        step.assert_not_called()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("Interrupted", saved["reason"])
+
+    def test_public_start_refuses_stopped_attribution_without_original_policy_binding(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "e" * 64, "f" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        prior = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                 "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                 "observation_only": True, "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        supervisor.journal.publish(directory / "supervisor-status.json", {"status": "stopped", "last_result": prior})
+        (directory / "supervisor.lock").chmod(0o600)
+        with patch.object(supervisor, "verify_controller_lock"), \
+             patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("Unexpected controller restart")) as launch:
+            refused = supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        launch.assert_not_called()
+        self.assertTrue(refused["reconciliation_required"])
+        self.assertIn("original controller policy", refused["reason"])
+
+    @unittest.expectedFailure
+    def test_public_start_detects_live_attribution_without_a_status_marker(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        identifier = "auto-slice-check-attribution-" + "a" * 64 + "-" + "b" * 64
+        (directory / (identifier + "-task.json")).write_text("{}")
+        (directory / "supervisor.lock").chmod(0o600)
+        with patch.object(supervisor, "verify_controller_lock"), \
+             patch.object(supervisor.journal, "inspect_current", side_effect=AssertionError("Unbound operation opened")) as inspect, \
+             patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("Unexpected controller restart")) as launch:
+            refused = supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        launch.assert_not_called()
+        inspect.assert_not_called()
+        self.assertEqual(("uncertain", "observe"), (refused["status"], refused["next_action"]))
+        self.assertTrue(refused["reconciliation_required"])
+        self.assertEqual(identifier, refused["unresolved_operations"][0]["operation"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_failed_check_observation_does_not_replace_attribution_observation(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "a" * 64, "b" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        failed = "auto-gates-" + state_hash
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "gates", "phase_id": identifier, "failed_phase_id": failed,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        attribution_detail = {"status": "running", "process": {"status": "running", "pid": 1234}}
+        failed_detail = {"status": "running", "operation": failed, "process": {"status": "running", "pid": 5678}}
+        running = {"status": "running", "phase_id": identifier, "failed_phase_id": failed,
+                   "observation": attribution_detail}
+        uncertain = {"status": "uncertain", "phase_id": identifier, "failed_phase_id": failed,
+                     "reconciliation_required": True, "next_action": "observe", "observation": failed_detail}
+        observer = Mock(advance=Mock(side_effect=[running, uncertain]))
+        original_load = supervisor.load
+        def load_module(name):
+            return observer if name == "slice_failed_check_attribution" else original_load(name)
+        with patch.object(supervisor, "load", side_effect=load_module), \
+             patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep"):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        self.assertEqual(2, observer.advance.call_count)
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(attribution_detail, saved["previous_observation"])
+        self.assertEqual(failed_detail, saved["dependency_observation"])
+        self.assertTrue(saved["observation"]["possibly_live"])
+
+    def test_expired_attribution_is_retained_without_a_new_operation(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "a" * 64, "b" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "gates", "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                   "deadline_at": (datetime.now().astimezone() - timedelta(seconds=1)).isoformat()}
+        with patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor.time, "sleep", side_effect=AssertionError("Must not poll after deadline")):
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("deadline", saved["reason"])
+        self.assertTrue(saved["reconciliation_required"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_restart_does_not_observe_without_original_deadline(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "c" * 64, "d" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        previous = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                    "check_stage": "gates", "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                    "observation_only": True}
+        supervisor.journal.publish(directory / "supervisor-status.json", {"status": "stopped", "last_result": previous})
+        with patch.object(supervisor.schedule, "step", side_effect=AssertionError("Unexpected scheduler step")) as step, \
+             patch.object(supervisor, "load", side_effect=AssertionError("Unexpected observation")) as load:
+            supervisor.worker(config, lock)
+        step.assert_not_called()
+        load.assert_not_called()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("deadline", saved["reason"])
+
+    def test_attribution_observer_stops_when_helper_import_policy_cannot_be_audited(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        state_hash, suffix = "e" * 64, "f" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + suffix
+        initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                   "check_stage": "gates", "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                   "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
+        sleeps = []
+        def prevent_unbounded_polling(_):
+            sleeps.append(True)
+            if len(sleeps) == 5:
+                supervisor.journal.publish(directory / "supervisor-stop.json", {"requested": True})
+        with patch.object(supervisor.schedule, "step", return_value=initial) as step, \
+             patch.object(supervisor, "load", side_effect=AssertionError("Unexpected helper import")) as load, \
+             patch.object(supervisor.time, "sleep", side_effect=prevent_unbounded_polling):
+            supervisor.worker(config, lock, inherited_policy=((str(self.project), ("private",)),))
+        step.assert_called_once()
+        load.assert_not_called()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("uncertain", identifier, "observe"),
+                         (saved["status"], saved["phase_id"], saved["next_action"]))
+        self.assertIn("read_excludes", saved["reason"])
+        self.assertTrue(saved["observation"]["possibly_live"])
 
     def test_attribution_preserves_unverified_worker_observation(self):
         attribution = schedule.load("slice_failed_check_attribution")

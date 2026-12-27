@@ -644,7 +644,16 @@ operation as possibly live and recommends observation. An internal observation p
 failed check and its original bound attribution without dispatching another operation. It can publish attribution
 only for an already sealed phase end, under the repository, gate-selection, applicable recovery-history and run
 locks, after rechecking the original deadline, source and sealed evidence. A missing phase end or an unavailable
-serialization lock requires reconciliation. This path is not yet a public or automatic continuation interface.
+serialization lock requires reconciliation. While an existing supervisor is active, it can observe this exact
+attribution until it is confirmed, stopped or the original deadline expires; it must not select another scheduler
+action while the outcome is unresolved. Before dispatch or observation, the supervisor records the selected
+operation and requires reconciliation if interrupted. Before a guard restart it also checks for an attribution
+operation whose completion cannot be confirmed, even if its status record is unavailable. An excluded or unreadable
+operation remains possibly live. Direct start cannot yet perform that scan safely when the original policy and status
+are unavailable; do not treat it as a safe continuation in that case. The supervisor stops
+observation when read exclusions apply because it cannot yet audit every dynamically loaded dependency. This does
+not provide a public recovery interface or
+automatic continuation after an uncertain controller restart.
 Its attribution must cite the failed
 check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
 their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the

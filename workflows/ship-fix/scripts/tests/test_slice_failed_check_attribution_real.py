@@ -1032,6 +1032,10 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                                                                       workflow.sha(self.contract))
         binding.__enter__()
         self.addCleanup(binding.__exit__, None, None, None)
+        original_deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+        deadline_patch = patch.object(attribution.journal, "autonomous_deadline", return_value=original_deadline)
+        deadline_patch.start()
+        self.addCleanup(deadline_patch.stop)
         (self.project / "whole-repo-pre-review").touch()
         failed = self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")
         self.assertEqual("failed", failed["phase_status"], failed)
@@ -1079,7 +1083,11 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             + f"while pathlib.Path({str(self.root)!r}).exists() and not pathlib.Path({str(release)!r}).exists(): time.sleep(0.05)\n"
             + f"if not pathlib.Path({str(self.root)!r}).exists(): sys.exit(1)\n", 1))
         original_start = attribution.phase.start
+        dispatch_binding = []
+        def mark_dispatch(repo, kind, identifier, failed_identifier):
+            dispatch_binding.append((repo, kind, identifier, failed_identifier))
         def tracked_start(*args, **kwargs):
+            self.assertEqual(("api", "pre-review", args[2], failed["phase_id"]), dispatch_binding[-1])
             operation[0] = args[2]
             return original_start(*args, **kwargs)
         original_agent_start = attribution.phase.agent_operation.start
@@ -1088,9 +1096,11 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             worker_process[0] = worker
             return worker
         with patch.object(attribution.phase, "start", side_effect=tracked_start), \
-             patch.object(attribution.phase.agent_operation, "start", side_effect=tracked_agent_start):
+             patch.object(attribution.phase.agent_operation, "start", side_effect=tracked_agent_start), \
+             patch.object(attribution.gates, "advance", side_effect=AssertionError("Unexpected failed-check dispatch")):
             started = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
-                                          kind="pre-review", verify_models=False)
+                                          kind="pre-review", verify_models=False, before_dispatch=mark_dispatch,
+                                          selected_failed_phase_id=failed["phase_id"])
         self.assertEqual("running", started["status"], started)
         identifier = started["phase_id"]
         self.assertEqual(identifier, operation[0])
@@ -1110,6 +1120,11 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             self.assertTrue(entered.exists(), "Attribution worker did not reach its live observation point")
             observed = attribution.journal.inspect_current(self.run / "operations", identifier)
             self.assertEqual("running", observed["status"], observed)
+            guard = load("supervisor_guard")
+            with guard.journal.open_directory(self.run / "operations") as directory:
+                unresolved = guard.unresolved_attributions(directory, self.run / "operations", Path(self.contract),
+                    {"contract_sha256": workflow.sha(self.contract)}, inherited_policy=inherited)
+            self.assertIn(identifier, [item["operation"] for item in unresolved])
             with patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")), \
                  patch.object(attribution.gates, "advance", side_effect=AssertionError("Unexpected check dispatch")):
                 no_binding = Context().run(attribution.advance, self.project, self.contract, "api", "codex",
@@ -1118,6 +1133,13 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             self.assertEqual(("uncertain", identifier, "observe"),
                              (no_binding["status"], no_binding["phase_id"], no_binding["next_action"]))
             self.assertIn("original controller binding", no_binding["reason"])
+            with patch.object(attribution.journal, "autonomous_deadline", return_value=None):
+                no_deadline = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                                  kind="pre-review", verify_models=False,
+                                                  observe_phase_id=identifier, failed_phase_id=failed["phase_id"])
+            self.assertEqual(("uncertain", identifier, "observe"),
+                             (no_deadline["status"], no_deadline["phase_id"], no_deadline["next_action"]))
+            self.assertIn("original autonomous deadline", no_deadline["reason"])
             expired_deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
             with patch.object(attribution.journal, "autonomous_deadline", return_value=expired_deadline), \
                  patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")), \
@@ -1212,6 +1234,10 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                 break
             time.sleep(.05)
         self.assertEqual("finished", terminal.get("status"), terminal)
+        with guard.journal.open_directory(self.run / "operations") as directory:
+            unresolved = guard.unresolved_attributions(directory, self.run / "operations", Path(self.contract),
+                {"contract_sha256": workflow.sha(self.contract)}, inherited_policy=inherited)
+        self.assertNotIn(identifier, [item["operation"] for item in unresolved])
         with patch.object(attribution, "require_current_attribution", side_effect=ValueError("worker binding changed")), \
              patch.object(attribution.phase, "finish", side_effect=AssertionError("Unexpected phase publication")), \
              patch.object(attribution.gates, "advance", side_effect=AssertionError("Unexpected check dispatch")):
@@ -1269,7 +1295,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         with attribution.workflow.state.controller_binding.scope(Path(self.contract), additional, workflow.sha(self.contract)), \
              patch.object(attribution.journal, "publish", side_effect=AssertionError("Unexpected attribution publication")):
             rejected = attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
-                                          context, body, verify_current_binding=True)
+                                          context, body, observe_deadline=original_deadline, verify_current_binding=True)
         self.assertTrue(rejected["reconciliation_required"])
         future = datetime.now(timezone.utc) + timedelta(seconds=30)
         def verify_before_publication(path, record, **kwargs):
@@ -1294,7 +1320,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         with patch.object(attribution.journal, "publish", side_effect=change_before_publication):
             with self.assertRaises(ValueError):
                 attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
-                                   context, body, verify_current_binding=True)
+                                   context, body, observe_deadline=original_deadline, verify_current_binding=True)
         source = self.repo / "a.txt"
         original_source = source.read_bytes()
         def change_source_before_publication(path, record, **kwargs):
@@ -1307,7 +1333,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         with patch.object(attribution.journal, "publish", side_effect=change_source_before_publication):
             with self.assertRaises(ValueError):
                 attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
-                                   context, body, verify_current_binding=True)
+                                   context, body, observe_deadline=original_deadline, verify_current_binding=True)
         end_path = self.run / "telemetry" / (identifier + "-end.json")
         original_end, original_seal = end_path.read_bytes(), attribution.workflow.seal_files
         def change_end_during_seal(paths, contract_value):
@@ -1322,7 +1348,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
              patch.object(attribution.journal, "publish", side_effect=AssertionError("Unexpected attribution publication")):
             with self.assertRaisesRegex(ValueError, "changed between validation and sealing"):
                 attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
-                                   context, body, verify_current_binding=True)
+                                   context, body, observe_deadline=original_deadline, verify_current_binding=True)
         gate_lock = self.run / "operations" / "gates-step.lock"
         saved_gate_lock = gate_lock.with_name(gate_lock.name + ".test-saved")
         def replace_lock_before_publication(path, record, **kwargs):
@@ -1338,7 +1364,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         with patch.object(attribution.journal, "publish", side_effect=replace_lock_before_publication):
             with self.assertRaisesRegex(ValueError, "serialization lock changed"):
                 attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
-                                   context, body, verify_current_binding=True)
+                                   context, body, observe_deadline=original_deadline, verify_current_binding=True)
         probe = load("recovery_probe")
         self.assertTrue(probe.ensure_history_lock(Path(self.contract), workflow=attribution.workflow,
                                                   journal=attribution.journal, runtime=attribution.runtime))
@@ -1350,7 +1376,7 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
             with patch.object(attribution.journal, "publish", side_effect=AssertionError("Unexpected attribution publication")):
                 with self.assertRaises(BlockingIOError):
                     attribution.finish(self.project, Path(self.contract), recovery_value, "api", "pre-review", identifier,
-                                       context, body, verify_current_binding=True)
+                                       context, body, observe_deadline=original_deadline, verify_current_binding=True)
         finally:
             os.close(lock_descriptor)
 

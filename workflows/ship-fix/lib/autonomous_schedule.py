@@ -105,7 +105,8 @@ def binding(contract, value, now, *, inherited_policy=(), expected_contract_sha2
     return deadline
 
 
-def step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(), expected_contract_sha256=None):
+def step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(), expected_contract_sha256=None,
+         attribution_dispatch=None):
     """Reconcile one eligible repository step; callers control the outer loop."""
     policies = runtime.normalize_policy(inherited_policy)
     policies, expected_contract_sha256 = runtime.state.controller_binding.merge(
@@ -125,11 +126,12 @@ def step(project_root, contract_path, host, executable, *, now=None, inherited_p
             expected_contract_sha256 = hashlib.sha256(handle.read()).hexdigest()
     with runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
         return _bound_step(project_root, contract_path, host, executable, now=now, inherited_policy=policies,
-                           expected_contract_sha256=expected_contract_sha256)
+                           expected_contract_sha256=expected_contract_sha256,
+                           **({"attribution_dispatch": attribution_dispatch} if attribution_dispatch is not None else {}))
 
 
 def _bound_step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(),
-                expected_contract_sha256=None):
+                expected_contract_sha256=None, attribution_dispatch=None):
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Scheduler needs absolute project and contract paths")
@@ -172,7 +174,8 @@ def _bound_step(project_root, contract_path, host, executable, *, now=None, inhe
                 if result is not None:
                     return {**result, "deadline_at": deadline.isoformat()}
             return _step(project, contract, value, host, executable, deadline, inherited_policy=inherited_policy,
-                         expected_contract_sha256=expected_contract_sha256)
+                         expected_contract_sha256=expected_contract_sha256,
+                         **({"attribution_dispatch": attribution_dispatch} if attribution_dispatch is not None else {}))
         finally:
             os.close(fd)
 
@@ -200,14 +203,28 @@ def supported_handoffs(value):
     return workflow.repo_handoffs.supports_autonomous(value)
 
 
-def attribute_sliced_failure(project, contract, value, repo, host, executable, kind, result):
+def attribute_sliced_failure(project, contract, value, repo, host, executable, kind, result, *, before_dispatch=None):
     """Independently identify scoped owners before any integrated-slice repair."""
     if (result.get("status") != "blocked" or result.get("phase_status") != "failed"
             or value.get("from_review") or not value.get("slice_schedules", {}).get(repo)
             or not value.get("telemetry_policy", {}).get("agent_slice_implementation_required")):
         return result
+    if before_dispatch is not None and not isinstance(result.get("phase_id"), str):
+        return {**result, "status": "uncertain", "reason": "Failed check identity requires reconciliation",
+                "reconciliation_required": True, "next_action": "observe"}
     attribution = load("slice_failed_check_attribution")
-    observed = attribution.advance(project, contract, repo, host, executable, kind=kind)
+    def mark_attribution(repo_id, check_kind, identifier, failed):
+        before_dispatch(repo_id, check_kind, identifier, failed, result.get("observation"))
+    observed = attribution.advance(project, contract, repo, host, executable, kind=kind,
+                                   **({"before_dispatch": mark_attribution, "selected_failed_phase_id": result.get("phase_id")}
+                                      if before_dispatch is not None else {}))
+    result = {**{key: item for key, item in result.items() if key != "phase_status"},
+              "failed_phase_status": result["phase_status"]}
+    if "observation" in result:
+        result = {**{key: item for key, item in result.items() if key != "observation"},
+                  "failed_check_observation": result["observation"]}
+    if observed.get("status") in {"running", "uncertain"} and "observation" not in observed:
+        observed = {**observed, "observation": {"status": "unavailable", "possibly_live": True}}
     if observed.get("status") == "attributed":
         # Preserve the independently checked routing and original-author scopes
         # before attempting any budget reservation or writer dispatch.
@@ -230,7 +247,11 @@ def attribute_sliced_failure(project, contract, value, repo, host, executable, k
     return {**result, "failed_phase_id": result.get("phase_id"), **observed}
 
 
-def _step(project, contract, value, host, executable, deadline, *, inherited_policy=(), expected_contract_sha256=None):
+def _step(project, contract, value, host, executable, deadline, *, inherited_policy=(), expected_contract_sha256=None,
+          attribution_dispatch=None):
+    def before_attribution(repo, kind, identifier, failed, failed_observation):
+        attribution_dispatch(repo, kind, identifier, failed, deadline.isoformat(), failed_observation)
+    attribution_hook = {"before_dispatch": before_attribution} if attribution_dispatch is not None else {}
     for index, repo in enumerate(value["repos"]):
         summary = workflow.digest(str(contract), repo, inherited_policy=inherited_policy,
                                   expected_sha256=expected_contract_sha256)
@@ -395,7 +416,8 @@ def _step(project, contract, value, host, executable, deadline, *, inherited_pol
             else:
                 result = (gates.advance(project, contract, repo, kind="pre-review", matrix_refresh=matrix_refresh)
                           if matrix_refresh else gates.advance(project, contract, repo, kind="pre-review"))
-                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "pre-review", result)
+                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "pre-review", result,
+                                                  **attribution_hook)
         elif current == "pre-review-passed":
             result = review.advance(project, contract, repo, host, executable, verify_models=True)
         elif current == "needs-fix" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
@@ -421,7 +443,8 @@ def _step(project, contract, value, host, executable, deadline, *, inherited_pol
                 result = gate_repair.advance(project, contract, repo, host, executable)
             else:
                 result = gates.advance(project, contract, repo)
-                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "gates", result)
+                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "gates", result,
+                                                  **attribution_hook)
         elif current == "gates-passed" and value.get("telemetry_policy", {}).get("agent_checker_required"):
             if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
                     and repo in value["acceptance"]["scenario_probes"]):

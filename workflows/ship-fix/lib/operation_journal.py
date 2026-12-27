@@ -50,6 +50,66 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def unresolved_attribution_status(record, *, include_running=False):
+    """Retain an interrupted attribution across nested supervisor status wrappers."""
+    for _ in range(64):
+        if not isinstance(record, dict):
+            return None
+        if (record.get("stage") == "slice-check-attribution" and record.get("observation_only") is True
+                and (record.get("reconciliation_required") is True
+                     or (include_running and record.get("status") == "running"))):
+            return record
+        record = record.get("last_result")
+    if isinstance(record, dict):
+        return {"status": "uncertain", "stage": "slice-check-attribution", "observation_only": True,
+                "reconciliation_required": True, "next_action": "observe",
+                "reason": "Nested controller status requires reconciliation"}
+    return None
+
+
+def unresolved_attribution_operations(directory, operations, contract, config, *, runtime, inherited_policy=()):
+    """Find attribution workers that cannot be confirmed finished under the selected policy."""
+    pattern = re.compile(r"(auto-slice-check-attribution-[0-9a-f]{64}-[0-9a-f]{64})(?:\.lock|-[A-Za-z0-9_.-]+)")
+    telemetry = Path(contract).parent / "telemetry"
+    try:
+        with runtime.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+            runtime.guard(contract, [operations, telemetry], inherited_policy=inherited_policy,
+                          expected_sha256=config["contract_sha256"])
+            policies = runtime.state.contract_read_policy(contract)
+            runtime.state.guard_excluded_paths(operations, policies, scope=True, pinned=bool(policies))
+            runtime.state.guard_excluded_paths(telemetry, policies, scope=True, pinned=bool(policies))
+            names = list(os.listdir(directory))
+            try:
+                with open_directory(telemetry) as telemetry_fd:
+                    names.extend(os.listdir(telemetry_fd))
+            except FileNotFoundError:
+                pass
+        identifiers = sorted({match.group(1) for name in names if (match := pattern.fullmatch(name))})
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [{"operation": None, "observation": {"status": "unavailable", "possibly_live": True, "reason": str(error)}}]
+    unresolved = []
+    try:
+        with runtime.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+            for identifier in identifiers:
+                try:
+                    runtime.guard(contract, [operations / (identifier + "-task.json"),
+                                             operations / (identifier + "-worker-request.json"),
+                                             operations / (identifier + "-intent.json")], inherited_policy=inherited_policy,
+                                  expected_sha256=config["contract_sha256"])
+                    observation = inspect_current(operations, identifier)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    observation = {"status": "unavailable", "reason": str(error)}
+                if (not isinstance(observation, dict) or observation.get("status") != "finished"
+                        or observation.get("binding_status") == "unverified"):
+                    observation = ({**observation, "possibly_live": True} if isinstance(observation, dict)
+                                   else {"status": "unavailable", "possibly_live": True})
+                    unresolved.append({"operation": identifier, "observation": observation})
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        unresolved.append({"operation": None, "observation": {"status": "unavailable", "possibly_live": True,
+                                                               "reason": str(error)}})
+    return unresolved
+
+
 def publish(path, value, *, policy_contract=None, inherited_policy=(), expected_contract_sha256=None, before_link=None):
     """Publish complete JSON exactly once, including across interrupted writes."""
     binding_module = sys.modules.get("ship_controller_binding:" + str(Path(__file__).resolve().with_name("controller_binding.py")))

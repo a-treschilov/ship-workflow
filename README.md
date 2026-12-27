@@ -240,8 +240,12 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 ```
 
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
-on resume. These commands operate on an existing contract; the default `/ship` and `/fix` entry points use
+on resume when the original binding can be verified. A stopped integrated-slice attribution requires reconciliation
+because the direct resume command cannot authenticate its original inherited policy. These commands operate on an
+existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
+If attribution status is missing, direct start cannot safely inspect operations without the original policy and may
+miss a live worker; retain the run and reconcile its evidence before starting it.
 Direct controller and recovery commands cannot yet accept a separately supplied inherited read policy before
 opening the contract. When such a policy applies, retain the run and follow the current limitations in the
 [protocol](workflows/ship-fix/PROTOCOL.md) before invoking them. `auto-status` also cannot safely load bootstrap
