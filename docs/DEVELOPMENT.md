@@ -602,9 +602,10 @@ A future bound recovery interface should accept the following inputs as one call
 
 The host must supply these inputs from its active supervision context; a copied run record alone cannot authenticate
 them. A successful response should identify the recorded recovery and whether the request rejoined an existing one,
-along with its observation, budget and next permitted action. An unconfirmed worker, changed identity, inaccessible
-evidence or exhausted deadline must remain a reconciliation result. This proposed interface does not add CLI flags
-or authorize an operation in the current version.
+along with its stage, repository or slice, operation, reason, available evidence, used and remaining budget, original
+deadline and next permitted action. An unconfirmed worker, changed identity, inaccessible evidence or exhausted
+deadline must remain a reconciliation result. This proposed interface does not add CLI flags or authorize an
+operation in the current version.
 
 Internally, `autonomous_bootstrap.status(..., expected_target=(contract_path, contract_sha256))` now requires a
 matching authenticated bootstrap target receipt before opening the contract for controller observation, including
