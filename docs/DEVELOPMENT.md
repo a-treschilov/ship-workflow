@@ -601,6 +601,17 @@ Missing or changed task, intent, binding or evidence requires reconciliation, no
 to normal scheduling, independently validate the terminal operation evidence and current lifecycle state again;
 retain possibly live observations on stop or deadline and do not charge a technical retry for polling. This is a
 future interface, not an implemented automatic continuation.
+The experimental attribution helper accepts `observe_phase_id` and `failed_phase_id` together to inspect one
+already recorded attribution without invoking the gate scheduler or starting a replacement worker. It reconstructs
+the failed check from its selected task, bound operation, phase boundaries and per-check evidence before comparing
+the original attribution task. It can publish attribution only when the original phase-end record is already sealed;
+creating that boundary through observation remains unsupported until its publication can revalidate the original
+inputs and deadline at the link boundary. Publication takes the repository lock, then nonblocking gate-selection,
+applicable anchored recovery-history and run locks; contention or a missing recovery lock requires reconciliation
+without recreating it. It rechecks current worker binding, source, selected check, sealed bytes and original deadline
+at the publication boundary. The caller must retain the original controller binding and deadline and must stop on
+changed or unauditable evidence. This internal interface is not a public resume command and does not itself run an
+observation loop.
 `ship_run.py start/status/stop/resume` exposes those primitives for a prepared contract. Start requires an
 identified host and executable; resume reuses the saved configuration. Test control from separate processes,
 including an in-flight operation and an invalid host executable. The first start also checks and, when needed,

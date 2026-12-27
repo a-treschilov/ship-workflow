@@ -1,10 +1,15 @@
 """Independently attribute a failed whole-repository check to accepted slice source."""
 
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from datetime import datetime, timezone
+from contextlib import contextmanager, ExitStack, nullcontext
+import fcntl
+import stat
 
 
 def load(name):
@@ -93,7 +98,163 @@ def inspect_attribution(contract, operations, identifier):
     return journal.inspect_current(operations, identifier)
 
 
-def prepare(project, contract, value, repo, kind):
+def require_current_attribution(contract, identifier):
+    observed = inspect_attribution(contract, contract.parent / "operations", identifier)
+    process = observed.get("process") if isinstance(observed, dict) else None
+    if (not isinstance(observed, dict) or observed.get("binding_status") == "unverified"
+            or not (observed.get("status") == "finished" or
+                    (observed.get("status") == "uncertain" and isinstance(process, dict)
+                     and process.get("status") == "exited"))):
+        raise ValueError("Original attribution worker binding or terminal result cannot be verified")
+    return observed
+
+
+@contextmanager
+def observation_publication_boundary(contract, value, deadline):
+    """Serialize an observation with gate selection, recovery and run history writers."""
+    operations = contract.parent / "operations"
+    gate_path = operations / "gates-step.lock"
+    recovery_path = operations / "same-run-recovery.lock"
+    anchor_path = operations / "same-run-recovery.lock-anchor"
+    recovery_enabled = (value.get("autonomy") or {}).get("recovery_retries", 0) > 0
+    paths = [contract.parent, operations, gate_path]
+    if recovery_enabled:
+        paths.extend((recovery_path, anchor_path))
+    runtime.guard(contract, paths)
+    with ExitStack() as stack:
+        directory = stack.enter_context(workflow.state.open_directory(operations))
+        gate = os.open(gate_path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, gate)
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recovery = None
+        if recovery_enabled:
+            recovery = os.open(recovery_path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, recovery)
+            fcntl.flock(recovery, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        root = stack.enter_context(workflow.state.open_directory(contract.parent))
+        fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def verify():
+            runtime.guard(contract, paths)
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Autonomous deadline reached while serializing attribution publication")
+            root_named = os.stat(contract.parent, follow_symlinks=False)
+            operations_named = os.stat(operations.name, dir_fd=root, follow_symlinks=False)
+            gate_info = os.fstat(gate)
+            gate_named = os.stat(gate_path.name, dir_fd=directory, follow_symlinks=False)
+            if (not os.path.samestat(root_named, os.fstat(root))
+                    or not os.path.samestat(operations_named, os.fstat(directory))
+                    or not stat.S_ISREG(gate_info.st_mode) or gate_info.st_uid != os.getuid()
+                    or stat.S_IMODE(gate_info.st_mode) & 0o077 or not os.path.samestat(gate_info, gate_named)):
+                raise ValueError("Attribution serialization lock changed")
+            if recovery is not None:
+                info = os.fstat(recovery)
+                named = os.stat(recovery_path.name, dir_fd=directory, follow_symlinks=False)
+                anchor = os.stat(anchor_path.name, dir_fd=directory, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) & 0o077 or not os.path.samestat(info, named)
+                        or not os.path.samestat(info, anchor)):
+                    raise ValueError("Recovery serialization lock changed")
+
+        verify()
+        yield verify
+
+
+def inspect_failed_phase(project, contract, value, repo, kind, identifier, previous_path, previous):
+    """Reconstruct one failed check from its existing evidence without dispatching work."""
+    if kind not in {"pre-review", "gates"} or not isinstance(identifier, str):
+        raise ValueError("Invalid failed check selection")
+    state_hash = workflow.guarded_sha(previous_path, value)
+    base = "auto-" + kind + "-" + state_hash
+    match = re.fullmatch(re.escape(base) + r"(?:-retry-([1-9][0-9]*))?", identifier)
+    if not match:
+        raise ValueError("Failed check does not bind the current repository state")
+    attempt = int(match.group(1) or 0)
+    selected = (gates.pre_review_attempt(contract, value, repo, state_hash) if kind == "pre-review"
+                else gates.gate_attempt(contract, value, repo, state_hash))
+    if attempt != selected:
+        raise ValueError("Failed check is not the selected current attempt")
+    operations = contract.parent / "operations"
+    task_path = operations / (identifier + "-gate-task.json")
+    output = operations / (identifier + "-stdout")
+    start_path = contract.parent / "telemetry" / (identifier + "-start.json")
+    end_path = contract.parent / "telemetry" / (identifier + "-end.json")
+    runtime.guard(contract, [task_path, output, start_path, end_path])
+    observed, _ = confirmed_failed_check(contract, identifier)
+    task = workflow.guarded_load(task_path, value)
+    if not isinstance(task, dict) or task.get("cwd") != str(project):
+        raise ValueError("Failed check task has the wrong project")
+    gates.preflight(str(contract), identifier, task.get("argv"), task["cwd"], None, task.get("locks"))
+    intent = observed.get("intent")
+    if (not isinstance(intent, dict) or intent.get("argv") != task.get("argv")
+            or intent.get("cwd") != task["cwd"] or intent.get("locks") != task.get("locks")
+            or intent.get("stdin_sha256") is not None or intent.get("policy_contract") != str(contract)):
+        raise ValueError("Failed check operation differs from its declared task")
+    start, start_sha = journal.read(start_path)
+    end, _ = journal.read(end_path)
+    identity = {"run_id": value["run_id"], "workflow": value["workflow"], "repo": repo,
+                "phase_id": identifier, "phase": kind}
+    if (not isinstance(start, dict) or not isinstance(end, dict) or start.get("event") != "phase-start"
+            or end.get("event") != "phase-end" or end.get("start_sha256") != start_sha
+            or end.get("status") != "failed"
+            or any(start.get(key) != expected or end.get(key) != expected for key, expected in identity.items())
+            or workflow.timestamp(start["at"]) < workflow.timestamp(previous["at"])
+            or workflow.timestamp(end["at"]) < workflow.timestamp(start["at"])):
+        raise ValueError("Failed check phase does not bind the current repository state")
+    group = "pre_review_checks" if kind == "pre-review" else "required_gates"
+    declared = {item["id"] for item in value[group][repo]}
+    evidence, failures = {}, []
+    out_dir = contract.parent / kind / repo / identifier
+    if kind == "pre-review":
+        with journal.open_regular(output) as handle:
+            raw = handle.read()
+        if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
+            raise ValueError("Failed check output changed during observation")
+        summary = json.loads(raw)
+        repos = summary.get("repos") if isinstance(summary, dict) else None
+        entry = repos.get(repo) if isinstance(repos, dict) else None
+        checks = entry.get("checks") if isinstance(entry, dict) else None
+        if (not isinstance(summary, dict) or summary.get("command") != "checks"
+                or summary.get("status") != "failed" or summary.get("exit_code") != 1
+                or not isinstance(repos, dict) or set(repos) != {repo}
+                or not isinstance(entry, dict) or entry.get("group") != group
+                or not isinstance(checks, dict) or set(checks) != declared):
+            raise ValueError("Failed pre-review summary does not match the declared checks")
+        for check_id, item in checks.items():
+            if not isinstance(item, dict):
+                raise ValueError("Invalid pre-review check observation")
+            reference = item.get("evidence")
+            if isinstance(reference, dict):
+                path = workflow.check_paths.artifact(out_dir, check_id, "-record.json")
+                runtime.guard(contract, [path])
+                if reference.get("path") != str(path) or workflow.guarded_sha(path, value) != reference.get("sha256"):
+                    raise ValueError("Pre-review evidence changed after check execution")
+                evidence[check_id] = str(path)
+            if item.get("status") == "failed":
+                path = evidence.get(check_id)
+                if item.get("selected") is not True or type(item.get("exit_code")) is not int or item["exit_code"] == 0 or not path:
+                    raise ValueError("Failed pre-review check lacks bound evidence")
+                record = workflow.guarded_load(path, value)
+                if record.get("exit_code") != item["exit_code"]:
+                    raise ValueError("Pre-review check exit code differs from its evidence")
+                workflow.gate_failure_proof(value, repo, path, previous)
+                failures.append({"id": check_id, "path": path, "sha256": workflow.guarded_sha(path, value)})
+        return {"status": "blocked", "phase_id": identifier, "phase_status": "failed", "checks": checks,
+                "evidence_paths": evidence, "repairable_failures": sorted(failures, key=lambda item: item["id"]),
+                "observation": observed}
+    checks = end.get("gate_results")
+    if not isinstance(checks, dict) or set(checks) != declared:
+        raise ValueError("Failed gate results do not match the declared checks")
+    for check_id in declared:
+        path = workflow.check_paths.artifact(out_dir, check_id, "-record.json")
+        runtime.guard(contract, [path])
+        if workflow.guarded_exists(path, value):
+            evidence[check_id] = str(path)
+    return {"status": "blocked", "phase_id": identifier, "phase_status": "failed", "gate_results": checks,
+            "evidence_paths": evidence, "observation": observed}
+
+
+def prepare(project, contract, value, repo, kind, *, failed_phase_id=None):
     """Reconstruct failed checks, accepted slice ownership and the frozen source."""
     if kind not in {"pre-review", "gates"} or repo not in value.get("slice_schedules", {}):
         raise ValueError("Failed-check attribution requires an integrated slice repository")
@@ -131,7 +292,8 @@ def prepare(project, contract, value, repo, kind):
         slices[identifier] = {"path": str(path), "sha256": digest, "author_agent_id": event["author_agent_id"]}
         for key in names.keys(touched):
             owners.setdefault(key, []).append(identifier)
-    result = gates.advance(project, contract, repo, kind=kind)
+    result = (gates.advance(project, contract, repo, kind=kind) if failed_phase_id is None else
+              inspect_failed_phase(project, contract, value, repo, kind, failed_phase_id, previous_path, previous))
     if result.get("status") != "blocked" or result.get("phase_status") != "failed":
         return None, result
     operation_id = result["phase_id"]
@@ -220,20 +382,83 @@ def prompt(contract, value, repo, kind, context):
             "Inputs (JSON):\n" + json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n")
 
 
-def advance(project_root, contract_path, repo, host, executable, *, kind, verify_models=True):
+def attribution_reconciliation(identifier, failed_phase_id, repo, kind, reason, observation=None):
+    observation = observation if isinstance(observation, dict) else {"status": "unavailable"}
+    return {"status": "uncertain", "stage": "slice-check-attribution", "repo": repo, "check_stage": kind,
+            "phase_id": identifier, "failed_phase_id": failed_phase_id, "reason": reason,
+            "observation": {**observation, "possibly_live": True},
+            "reconciliation_required": True, "next_action": "observe"}
+
+
+def advance(project_root, contract_path, repo, host, executable, *, kind, verify_models=True,
+            observe_phase_id=None, failed_phase_id=None):
+    observing = observe_phase_id is not None or failed_phase_id is not None
+    try:
+        return _advance(project_root, contract_path, repo, host, executable, kind=kind, verify_models=verify_models,
+                        observe_phase_id=observe_phase_id, failed_phase_id=failed_phase_id)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        if not observing:
+            raise
+        return attribution_reconciliation(observe_phase_id, failed_phase_id, repo, kind,
+                                          "Attribution observation requires reconciliation: " + str(error))
+
+
+def _advance(project_root, contract_path, repo, host, executable, *, kind, verify_models=True,
+             observe_phase_id=None, failed_phase_id=None):
     """Start or rejoin one independent attribution; do not authorize any repair."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Failed-check attribution requires absolute paths")
+    observing = observe_phase_id is not None or failed_phase_id is not None
+    if observing and (not isinstance(observe_phase_id, str) or not isinstance(failed_phase_id, str)):
+        raise ValueError("Observation requires the original attribution and failed-check operations")
+    if observing:
+        journal.validate_identifier(observe_phase_id)
+        journal.validate_identifier(failed_phase_id)
+        binding = runtime.state.controller_binding.current()
+        if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
+                or not isinstance(binding.get("contract_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", binding["contract_sha256"]) is None):
+            raise ValueError("Observation requires the original controller binding")
+    def unconfirmed(error):
+        status = unconfirmed_status(error)
+        if observing:
+            status = {**status, "status": "uncertain", "next_action": "observe", "reconciliation_required": True,
+                      "phase_id": observe_phase_id, "failed_phase_id": error.operation,
+                      "observation": {**status["observation"], "operation": error.operation},
+                      "unresolved_operations": [{"operation": observe_phase_id,
+                          "observation": {"status": "unavailable", "possibly_live": True},
+                          "error": "Attribution cannot be reconciled until its failed check is verified"}]}
+        return {**status, "repo": repo, "check_stage": kind}
     value = workflow.contract(str(contract))
+    deadline = journal.autonomous_deadline(str(contract)) if observing else None
+    def deadline_block():
+        if not observing:
+            return None
+        current = journal.autonomous_deadline(str(contract))
+        if current != deadline:
+            raise ValueError("Autonomous deadline binding changed during attribution observation")
+        if deadline is not None and datetime.now(timezone.utc) >= deadline:
+            return {**attribution_reconciliation(observe_phase_id, failed_phase_id, repo, kind,
+                        "Autonomous deadline reached while observing attribution"),
+                    "deadline_at": deadline.isoformat()}
+        return None
+    expired = deadline_block()
+    if expired is not None:
+        return expired
     try:
-        context, result = prepare(project, contract, value, repo, kind)
+        context, result = (prepare(project, contract, value, repo, kind, failed_phase_id=failed_phase_id)
+                           if observing else prepare(project, contract, value, repo, kind))
     except UnconfirmedFailedCheck as error:
-        return {**unconfirmed_status(error), "repo": repo, "check_stage": kind}
+        return unconfirmed(error)
     if context is None:
+        if observing:
+            raise ValueError("Recorded failed check no longer supports attribution")
         return result
     identifier = "auto-slice-check-attribution-" + context["state_sha256"] + "-" + workflow.state.digest(
         {"phase": context["phase_id"], "failures": context["failure_paths"]})
+    if observing and identifier != observe_phase_id:
+        raise ValueError("Recorded attribution does not match the current failed-check evidence")
     operations = contract.parent / "operations"
     task_path = operations / (identifier + "-task.json")
     end_path = contract.parent / "telemetry" / (identifier + "-end.json")
@@ -249,19 +474,26 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
                     observation = inspect_attribution(contract, operations, identifier)
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     observation = {"status": "unavailable", "reason": str(error)}
-                return unconfirmed_status(UnconfirmedFailedCheck(identifier, observation,
-                    "Existing attribution task differs from the current failed-check evidence"))
+                reason = "Existing attribution task differs from the current failed-check evidence"
+                if observing:
+                    return attribution_reconciliation(identifier, failed_phase_id, repo, kind, reason, observation)
+                return unconfirmed_status(UnconfirmedFailedCheck(identifier, observation, reason))
     try:
         confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
     except UnconfirmedFailedCheck as error:
-        return {**unconfirmed_status(error), "repo": repo, "check_stage": kind}
+        return unconfirmed(error)
     if not phase.artifact_exists(end_path):
         if not phase.artifact_exists(task_path):
+            if observing:
+                return {**unconfirmed_status(UnconfirmedFailedCheck(
+                            identifier, {"status": "unavailable"}, "Original attribution task is unavailable")),
+                        "repo": repo, "check_stage": kind, "failed_phase_id": failed_phase_id}
             if verify_models:
                 review.ensure_models(project, contract, host)
             worker = phase.start(project, contract, identifier, "static-check", repo, host, executable, body,
                                  phase_fields={"action": kind})
             return {"status": "running", "stage": "slice-check-attribution", "phase_id": identifier,
+                    "repo": repo, "check_stage": kind,
                     "worker_pid": worker["worker_pid"]}
         try:
             observed = phase.agent_operation.inspect(operations, identifier)
@@ -273,21 +505,28 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
             return {**unconfirmed_status(UnconfirmedFailedCheck(
                         identifier, {"status": "unavailable", "reason": str(error)},
                         "Attribution worker operation cannot be verified")),
-                    "repo": repo, "check_stage": kind}
+                    "repo": repo, "check_stage": kind,
+                    **({"failed_phase_id": failed_phase_id} if observing else {})}
         if observed.get("status") in {"running", "uncertain"}:
             live = possibly_live(observed)
             if live:
                 observed = {**observed, "possibly_live": True}
+            expired = deadline_block()
+            if expired is not None:
+                return {**expired, "observation": {**observed, "possibly_live": True}}
             return {"status": observed["status"], "stage": "slice-check-attribution", "repo": repo,
                     "check_stage": kind, "phase_id": identifier, "observation": observed,
+                    **({"failed_phase_id": failed_phase_id} if observing else {}),
                     "reason": observed.get("reason") or ("Attribution worker is running" if live else
                                                            "Attribution worker outcome is unconfirmed"),
                     "next_action": "observe" if live else "inspect-evidence",
-                    "reconciliation_required": observed["status"] == "uncertain"}
+                    "reconciliation_required": (observed["status"] == "uncertain"
+                                                or observed.get("binding_status") == "unverified")}
         if observed.get("status") == "absent":
             return {**unconfirmed_status(UnconfirmedFailedCheck(
                         identifier, observed, "Attribution worker did not publish an intent")),
-                    "repo": repo, "check_stage": kind}
+                    "repo": repo, "check_stage": kind,
+                    **({"failed_phase_id": failed_phase_id} if observing else {})}
         process = observed.get("process")
         error = process.get("error") if isinstance(process, dict) else None
         if isinstance(error, str) and error.startswith("Agent preflight failed: "):
@@ -296,25 +535,55 @@ def advance(project_root, contract_path, repo, host, executable, *, kind, verify
                 if journal.confirmed_pre_dispatch_failure(directory, identifier, raw):
                     return {"status": "blocked", "stage": "slice-check-attribution", "phase_id": identifier,
                             "reason": "Attribution preflight refused dispatch; recovery requires reconciliation",
-                            "observation": raw, "reconciliation_required": True, "next_action": "inspect-evidence"}
+                            "observation": raw, "reconciliation_required": True, "next_action": "inspect-evidence",
+                            **({"repo": repo, "check_stage": kind, "failed_phase_id": failed_phase_id}
+                               if observing else {})}
         try:
             phase.agent_operation.require_phase_status(observed, "passed")
             outcome = "passed"
         except ValueError:
             outcome = "blocked"
+        expired = deadline_block()
+        if expired is not None:
+            return expired
+        if observing:
+            require_current_attribution(contract, identifier)
+            return {"status": "blocked", "stage": "slice-check-attribution", "repo": repo, "check_stage": kind,
+                    "phase_id": identifier, "failed_phase_id": failed_phase_id, "observation": observed,
+                    "reason": "Confirmed attribution requires phase-end publication under the original binding",
+                    "reconciliation_required": True, "next_action": "inspect-evidence"}
         finished = phase.finish(project, contract, identifier, status=outcome)
         if finished["status"] != "recorded":
-            return {"status": finished["status"], "stage": "slice-check-attribution", "phase_id": identifier}
-    return finish(project, contract, value, repo, kind, identifier, context, body)
+            return {"status": finished["status"], "stage": "slice-check-attribution", "phase_id": identifier,
+                    **({"failed_phase_id": failed_phase_id, "repo": repo, "check_stage": kind} if observing else {})}
+    expired = deadline_block()
+    if expired is not None:
+        return expired
+    if observing:
+        require_current_attribution(contract, identifier)
+    result = finish(project, contract, value, repo, kind, identifier, context, body,
+                    **({"observe_deadline": deadline, "verify_current_binding": True} if observing else {}))
+    if observing and result.get("reconciliation_required") is True and result.get("phase_id") != identifier:
+        return unconfirmed(UnconfirmedFailedCheck(result.get("phase_id"), result.get("observation"),
+                                                  result.get("reason", "Failed check requires reconciliation")))
+    return {**result, "failed_phase_id": failed_phase_id} if observing else result
 
 
-def finish(project, contract, value, repo, kind, identifier, context, body):
+def finish(project, contract, value, repo, kind, identifier, context, body, *, observe_deadline=None,
+           verify_current_binding=False):
     locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
     deadline = journal.autonomous_deadline(str(contract))
+    if verify_current_binding and deadline != observe_deadline:
+        raise ValueError("Autonomous deadline binding changed before attribution publication")
     descriptors = journal.acquire_repository_locks(locks, deadline=deadline.isoformat() if deadline else None)
     try:
         try:
-            return finish_locked(project, contract, value, repo, kind, identifier, context, body)
+            boundary = (observation_publication_boundary(contract, value, deadline)
+                        if verify_current_binding else nullcontext(None))
+            with boundary as verify_locks:
+                return finish_locked(project, contract, value, repo, kind, identifier, context, body,
+                                     observe_deadline=observe_deadline, verify_current_binding=verify_current_binding,
+                                     verify_locks=verify_locks)
         except (OSError, ValueError):
             try:
                 confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
@@ -326,7 +595,47 @@ def finish(project, contract, value, repo, kind, identifier, context, body):
             os.close(descriptor)
 
 
-def finish_locked(project, contract, value, repo, kind, identifier, context, body):
+def finish_locked(project, contract, value, repo, kind, identifier, context, body, *, observe_deadline=None,
+                  verify_current_binding=False, verify_locks=None):
+    publication_hashes = None
+    def verify_observation_boundary():
+        if not verify_current_binding:
+            return
+        verify_locks()
+        current_deadline = journal.autonomous_deadline(str(contract))
+        if current_deadline != observe_deadline:
+            raise ValueError("Autonomous deadline binding changed before attribution publication")
+        if current_deadline is not None and datetime.now(timezone.utc) >= current_deadline:
+            raise ValueError("Autonomous deadline reached before attribution publication")
+        require_current_attribution(contract, identifier)
+        confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
+        workflow.check_seals(context["frozen_hashes"], value)
+        events = workflow.history(contract.parent / repo, value)
+        if (not events or str(events[-1][1]) != context["state_path"]
+                or workflow.guarded_sha(events[-1][1], value) != context["state_sha256"]):
+            raise ValueError("Integrated repository changed before attribution publication")
+        previous = events[-1][2]
+        scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
+        workflow.fresh(value, repo, context["source_manifest"], scope, previous.get("excludes", []))
+        attempt = (gates.pre_review_attempt(contract, value, repo, context["state_sha256"]) if kind == "pre-review"
+                   else gates.gate_attempt(contract, value, repo, context["state_sha256"]))
+        selected = "auto-" + kind + "-" + context["state_sha256"] + ("-retry-" + str(attempt) if attempt else "")
+        if selected != context["phase_id"]:
+            raise ValueError("Selected failed check changed before attribution publication")
+        for slice_id, reference in context["slices"].items():
+            history = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+            if (not history or str(history[-1][1]) != reference["path"]
+                    or workflow.guarded_sha(history[-1][1], value) != reference["sha256"]):
+                raise ValueError("Accepted slice changed before attribution publication")
+        if publication_hashes is not None:
+            workflow.check_seals(publication_hashes, value)
+        if journal.autonomous_deadline(str(contract)) != observe_deadline:
+            raise ValueError("Autonomous deadline binding changed before attribution publication")
+        if observe_deadline is not None and datetime.now(timezone.utc) >= observe_deadline:
+            raise ValueError("Autonomous deadline reached before attribution publication")
+        require_current_attribution(contract, identifier)
+        verify_locks()
+    verify_observation_boundary()
     workflow.check_seals(context["frozen_hashes"], value)
     events = workflow.history(contract.parent / repo, value)
     if not events or str(events[-1][1]) != context["state_path"] or workflow.guarded_sha(events[-1][1], value) != context["state_sha256"]:
@@ -345,11 +654,13 @@ def finish_locked(project, contract, value, repo, kind, identifier, context, bod
     start_path = contract.parent / "telemetry" / (identifier + "-start.json")
     end_path = contract.parent / "telemetry" / (identifier + "-end.json")
     dispatch_path = operations / (identifier + "-dispatch.json")
-    runtime.guard(contract, [start_path, end_path, dispatch_path])
+    task_path = operations / (identifier + "-task.json")
+    runtime.guard(contract, [start_path, end_path, dispatch_path, task_path])
     start, start_sha = journal.read(start_path)
-    end, _ = journal.read(end_path)
-    task = phase.agent_operation.load_task(operations, identifier, check_live_role=False)
-    dispatch, _ = journal.read(dispatch_path)
+    end, end_sha = journal.read(end_path)
+    task_record, task_sha = journal.read(task_path)
+    task = phase.agent_operation.load_task(operations, identifier, check_live_role=False, expected_task=task_record)
+    dispatch, dispatch_sha = journal.read(dispatch_path)
     phase.agent_operation.validate_dispatch(task, dispatch, start)
     anchor, prefix = phase.static_check_anchor(contract, repo, kind)
     identity = {"run_id": value["run_id"], "workflow": value["workflow"], "repo": repo, "phase_id": identifier,
@@ -399,13 +710,20 @@ def finish_locked(project, contract, value, repo, kind, identifier, context, bod
               "failure_paths": context["failure_paths"], "failed_retry": context["failed_retry"],
               "slice_states": context["slices"], "routing": routed,
               "artifact_hashes": workflow.seal_files([str(path) for path in paths], value)}
+    validated = ({str(start_path): start_sha, str(end_path): end_sha, str(task_path): task_sha,
+                  str(dispatch_path): dispatch_sha}, context["frozen_hashes"], end["agent_operation_artifact_hashes"])
+    for seals in validated:
+        if any(record["artifact_hashes"].get(path) != digest for path, digest in seals.items()):
+            raise ValueError("Attribution evidence changed between validation and sealing")
+    publication_hashes = record["artifact_hashes"]
     directory = contract.parent / repo / "failed-check-attribution"
     path = directory / (identifier + ".json")
     runtime.guard(contract, [directory, path])
     with workflow.state.open_directory(directory, create=True):
         pass
     try:
-        journal.publish(path, record, policy_contract=str(contract))
+        journal.publish(path, record, policy_contract=str(contract),
+                        **({"before_link": verify_observation_boundary} if verify_current_binding else {}))
     except FileExistsError:
         existing, _ = journal.read(path)
         if existing != record:

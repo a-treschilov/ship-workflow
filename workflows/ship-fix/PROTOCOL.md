@@ -640,7 +640,12 @@ existing task with different evidence requires reconciliation instead of a new w
 retain their original audit rules. An unconfirmed attribution worker retains its operation observation, repository,
 check stage and next action in controller status. An inaccessible or missing operation observation, or one whose
 worker binding cannot be verified, does not establish that the original worker has stopped; status reports the
-operation as possibly live and recommends observation. Its attribution must cite the failed
+operation as possibly live and recommends observation. An internal observation path can revalidate one selected
+failed check and its original bound attribution without dispatching another operation. It can publish attribution
+only for an already sealed phase end, under the repository, gate-selection, applicable recovery-history and run
+locks, after rechecking the original deadline, source and sealed evidence. A missing phase end or an unavailable
+serialization lock requires reconciliation. This path is not yet a public or automatic continuation interface.
+Its attribution must cite the failed
 check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
 their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
 attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
