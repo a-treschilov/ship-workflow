@@ -577,7 +577,10 @@ After a correction has actually changed the blocking condition, check the contro
 worker is live or uncertain, rejoin it rather than dispatching a replacement. Once the controller is stopped, use
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract CONTRACT_PATH` as a standalone
 helper invocation only when the diagnosed next action permits it and the direct-command limitations above do not
-apply. A stopped integrated-slice attribution requires reconciliation until its original policy can be authenticated.
+apply. An orderly stopped integrated-slice attribution observation can be resumed with the bound `resume` inputs
+when the original policy has no read exclusions and the original deadline is valid. The controller re-observes the
+same operation without dispatching a replacement; an interrupted dispatch or ambiguous operation requires
+reconciliation.
 Observe the same run. For a bootstrap interruption before the controller exists, repeat the
 identical `auto` request only when its recorded
 state permits rejoining. Follow every resulting review, gate and independent assessment; the correction is not proof.

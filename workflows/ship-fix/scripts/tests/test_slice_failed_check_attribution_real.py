@@ -55,6 +55,116 @@ schedule = load("autonomous_schedule")
 
 
 class SliceFailedAttributionTests(AutonomousSliceImplementationTests):
+    def test_bound_resume_rejoins_stopped_live_attribution(self):
+        self.fail_early = True
+        self.prepare_integrated()
+        selected = workflow.sha(self.contract)
+        binding = attribution.workflow.state.controller_binding.scope(Path(self.contract), (), selected)
+        binding.__enter__()
+        self.addCleanup(binding.__exit__, None, None, None)
+        (self.project / "whole-repo-pre-review").touch()
+        failed = self.run_step(gates, (self.project, self.contract, "api"), kind="pre-review")
+        self.assertEqual("failed", failed["phase_status"], failed)
+        self.install_attributor("early.tests")
+        entered, release = self.root / "attributor-entered", self.root / "attributor-release"
+        executable = self.executable.read_text().replace(
+            "import json,sys\n", "import json,sys,pathlib,time\n"
+            + f"pathlib.Path({str(entered)!r}).touch()\n"
+            + f"while pathlib.Path({str(self.root)!r}).exists() and not pathlib.Path({str(release)!r}).exists(): time.sleep(0.05)\n", 1)
+        self.executable.write_text(executable)
+        self.addCleanup(lambda: release.touch() if release.parent.exists() else None)
+        supervisor = load("autonomous_supervisor")
+        deadline = supervisor.schedule.binding(Path(self.contract), workflow.contract(self.contract), datetime.now(timezone.utc))
+        with attribution.workflow.state.controller_binding.scope(Path(self.contract), (), selected):
+            started = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="pre-review", verify_models=False,
+                                          selected_failed_phase_id=failed["phase_id"])
+        self.assertEqual("running", started["status"], started)
+        identifier = started["phase_id"]
+        until = time.monotonic() + 30
+        while not entered.exists() and time.monotonic() < until:
+            time.sleep(.05)
+        self.assertTrue(entered.exists(), "Attribution worker did not start")
+        operations = self.run / "operations"
+        for index, (cleanup, _, _) in enumerate(self._cleanups):
+            if cleanup == self.temp.cleanup:
+                del self._cleanups[index]
+                break
+        else:
+            self.fail("Temporary fixture cleanup is missing")
+        def cleanup_run():
+            release.touch()
+            supervisor.stop(self.contract)
+            until = time.monotonic() + 60
+            while time.monotonic() < until:
+                held = []
+                try:
+                    for name in ("supervisor.lock", "supervisor-guard.lock"):
+                        descriptor = os.open(operations / name, os.O_RDWR | os.O_NOFOLLOW)
+                        held.append(descriptor)
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    observation = attribution.journal.inspect_current(operations, identifier)
+                    if observation.get("status") == "finished":
+                        self.temp.cleanup()
+                        return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    for descriptor in held:
+                        os.close(descriptor)
+                time.sleep(.1)
+            self.temp._finalizer.detach()
+            self.fail("Controller or attribution worker did not stop; fixture retained at " + str(self.root))
+        self.addCleanup(cleanup_run)
+        task = operations / (identifier + "-task.json")
+        original_task = task.read_bytes()
+        original_history = workflow.history(self.run / "api")
+        original_budget = workflow.validate_history(self.contract, "api")["gate_fix_budget"]
+        for name in ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock"):
+            (operations / name).touch(mode=0o600)
+        controller, control, guard = ((operations / name).stat() for name in
+            ("supervisor.lock", "supervisor-control.lock", "supervisor-guard.lock"))
+        config = {"schema_version": 1, "project_root": str(self.project), "contract_path": self.contract,
+                  "contract_sha256": selected, "host": "codex", "executable": str(self.executable),
+                  "lock_device": controller.st_dev, "lock_inode": controller.st_ino,
+                  "control_device": control.st_dev, "control_inode": control.st_ino,
+                  "guard_device": guard.st_dev, "guard_inode": guard.st_ino}
+        supervisor.journal.publish(operations / "supervisor-config.json", config)
+        supervisor.journal.publish(operations / "supervisor-guard-binding.json",
+                                   {"schema_version": 1, "device": guard.st_dev, "inode": guard.st_ino})
+        previous = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                    "check_stage": "pre-review", "phase_id": identifier, "failed_phase_id": failed["phase_id"],
+                    "deadline_at": deadline.isoformat(), "observation_only": True,
+                    "observation": {"status": "running", "operation": identifier}}
+        supervisor.journal.publish(operations / "supervisor-status.json", {"status": "stopped", "last_result": previous})
+        supervisor.journal.publish(operations / "supervisor-stop.json", {"requested": True})
+        runner = self.project / ".agents/workflows/ship-fix/scripts/ship_run.py"
+        repositories = [{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]
+        policy = {"read_excludes": self.c.get("read_excludes", {}),
+                  "inherited_read_policy": self.c.get("inherited_read_policy")}
+        command = [sys.executable, "-I", "-B", str(runner), "resume", "--contract", self.contract,
+                   "--contract-sha256", selected, "--controller-config-sha256", workflow.sha(operations / "supervisor-config.json"),
+                   "--repositories", json.dumps(repositories), "--read-policy", json.dumps(policy)]
+        status_command = list(command)
+        status_command[4] = "status"
+        status = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, status.returncode, status.stderr)
+        self.assertEqual("resume", json.loads(status.stdout)["diagnosis"]["next_action"], status.stdout)
+        resumed = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, resumed.returncode, resumed.stderr)
+        self.assertEqual("running", json.loads(resumed.stdout)["status"], resumed.stdout)
+        release.touch()
+        published = self.run / "api" / "failed-check-attribution" / (identifier + ".json")
+        until = time.monotonic() + 120
+        while not published.exists() and time.monotonic() < until:
+            time.sleep(.1)
+        self.assertTrue(published.exists(), "Controller did not publish the original attribution")
+        self.assertTrue((self.run / "telemetry" / (identifier + "-end.json")).exists())
+        self.assertEqual(original_task, task.read_bytes())
+        self.assertEqual([task], list(operations.glob("auto-slice-check-attribution-*-task.json")))
+        self.assertEqual(original_history, workflow.history(self.run / "api"))
+        self.assertEqual(original_budget, workflow.validate_history(self.contract, "api")["gate_fix_budget"])
+
     def test_authorization_run_lock_respects_original_deadline(self):
         self.prepare_run()
         deadline = datetime.now(timezone.utc) + timedelta(milliseconds=150)
@@ -1506,6 +1616,7 @@ class ObservationStopBoundaryTests(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite([ObservationStopBoundaryTests("test_orders_first_start_and_refuses_missing_saved_lock"),
+                               SliceFailedAttributionTests("test_bound_resume_rejoins_stopped_live_attribution"),
                                SliceFailedAttributionTests("test_authorization_run_lock_respects_original_deadline"),
                                SliceFailedAttributionTests("test_historical_v1_authorization_and_reservation_remain_auditable"),
                                SliceFailedAttributionTests("test_historical_v1_authorization_with_exact_intent_remains_auditable"),

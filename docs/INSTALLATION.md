@@ -24,7 +24,9 @@ hashes, original repositories and read policy. `start` returns `controller_confi
 start response may expose it as well. If controller evidence exists, the legacy unbound command requires
 reconciliation. After the correction is recorded, bound `resume` with the same four inputs revalidates the original
 preflight operation and continues the same run. The same bound resume interface supports a confirmed unavailable
-pre-review or gates dependency correction. Direct resume cannot revalidate a bound worker observation. The check must actually pass before work continues. Historical contracts without the separate recovery
+pre-review or gates dependency correction. It can also rejoin an orderly stopped integrated-slice attribution
+observation without read exclusions; it does not dispatch a replacement worker. Direct resume cannot revalidate a
+bound worker observation. The check must actually pass before work continues. Historical contracts without the separate recovery
 allowance retain their original limits. See the
 [recovery procedure](../workflows/ship-fix/PROTOCOL.md#autonomous-blocker-diagnosis-and-recovery).
 For a diagnosed unavailable dependency, bound `recover` accepts the same four original selection inputs and the

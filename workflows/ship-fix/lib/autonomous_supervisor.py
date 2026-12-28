@@ -54,6 +54,26 @@ def attribution_observation_request(record):
     return {"repo": repo, "kind": kind, "phase_id": identifier, "failed_phase_id": failed}
 
 
+def stopped_attribution_observation(record):
+    """Select an orderly stopped observer, never an interrupted dispatch."""
+    if (not isinstance(record, dict) or record.get("status") != "stopped"
+            or record.get("reconciliation_required") is True):
+        return None
+    previous = record.get("last_result")
+    if (not isinstance(previous, dict) or previous.get("status") != "running"
+            or previous.get("observation_only") is not True
+            or previous.get("reconciliation_required") is True
+            or previous.get("unresolved_operations") or previous.get("dependency_observation")
+            or previous.get("dispatch_observation") or previous.get("last_result") is not None
+            or previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])
+            or attribution_observation_request(previous) is None):
+        return None
+    observation = previous.get("observation")
+    if isinstance(observation, dict) and observation.get("operation") not in (None, previous["phase_id"]):
+        return None
+    return previous
+
+
 def deadline_elapsed(value):
     if value is None:
         return False
@@ -614,6 +634,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     saved = None
                     preflight_resume = False
                     dependency_resume = False
+                    attribution_resume = False
                     if status_exists:
                         try:
                             saved, _ = journal.read_at(parent, "supervisor-status.json")
@@ -624,7 +645,9 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             os.close(lock)
                             return unavailable_controller_status("Saved controller status is invalid; operation requires reconciliation",
                                                                  recorded=saved)
-                        if has_unresolved_attribution(saved):
+                        attribution_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                                              and stopped_attribution_observation(saved) is not None)
+                        if has_unresolved_attribution(saved) and not attribution_resume:
                             os.close(lock)
                             return {**saved, "status": "uncertain", "recorded_status": saved["status"],
                                     "last_result": saved,
@@ -637,20 +660,20 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         dependency_resume = (expected_config_sha256 is not None and saved.get("status") == "blocked"
                             and saved.get("stage") in {"pre-review", "gates"}
                             and saved.get("reason") == "Declared check dependency is unavailable")
-                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume):
+                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume):
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
                         if isinstance(saved, dict) and saved.get("reconciliation_required") is True:
                             os.close(lock)
                             return saved
-                        if (isinstance(saved, dict) and saved.get("status") == "stopped"
+                        if (not attribution_resume and isinstance(saved, dict) and saved.get("status") == "stopped"
                                 and journal.unresolved_attribution_status(saved, include_running=True) is not None):
                             os.close(lock)
                             return {**saved, "reconciliation_required": True, "next_action": "observe",
                                     "reason": "Attribution resume requires the original controller policy binding"}
-                        if (journal.unresolved_attribution_status(saved) is not None
+                        if (not attribution_resume and (journal.unresolved_attribution_status(saved) is not None
                                 or (isinstance(saved, dict) and saved.get("status") != "stopped" and
-                                    journal.unresolved_attribution_status(saved, include_running=True) is not None)):
+                                    journal.unresolved_attribution_status(saved, include_running=True) is not None))):
                             os.close(lock)
                             return {**saved, "reconciliation_required": True, "next_action": "observe"}
                     if expected_status is not None:
@@ -737,8 +760,8 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             return guard_failure("Supervisor guard lock changed; start requires reconciliation")
                     finally:
                         os.close(guard_lock)
-                    def verify_preflight_resume():
-                        if not (preflight_resume or dependency_resume):
+                    def verify_preflight_resume(*, allow_stop=False):
+                        if not (preflight_resume or dependency_resume or attribution_resume):
                             return
                         verify_request_lock(parent, request)
                         verify_control_lock(parent, control)
@@ -749,9 +772,17 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         if (current_config_hash != expected_config_sha256 or not isinstance(current_config, dict)
                                 or current_config.get("contract_sha256") != expected_contract_sha256
                                 or current_config.get("project_root") != str(project) or current_status != saved
-                                or journal.exists_at(parent, "supervisor-stop.json")):
+                                or (not allow_stop and journal.exists_at(parent, "supervisor-stop.json"))):
                             raise ValueError("Original controller selection or stop request changed")
                         with runtime.state.controller_binding.scope(contract, inherited_policy, expected_contract_sha256):
+                            if attribution_resume:
+                                previous = stopped_attribution_observation(current_status)
+                                original_deadline = journal.autonomous_deadline(str(contract))
+                                if (previous is None or original_deadline is None
+                                        or journal.parse_deadline(previous["deadline_at"]) != original_deadline
+                                        or workflow.read_policy(value)):
+                                    raise ValueError("Original attribution observation cannot be safely resumed")
+                                return
                             if dependency_resume:
                                 diagnosis = load("status_diagnosis")
                                 ledger = load("recovery_ledger")
@@ -791,7 +822,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             if not isinstance(marker, dict) or marker.get("prior_phase") != saved["phase_id"]:
                                 raise ValueError("Preflight recovery names a different failed operation")
                     try:
-                        verify_preflight_resume()
+                        verify_preflight_resume(allow_stop=attribution_resume)
                     except (OSError, ValueError, TypeError, KeyError) as error:
                         if guard_anchor is not None:
                             os.close(guard_anchor)

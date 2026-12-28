@@ -745,7 +745,52 @@ def bound_status(contract_text, contract_sha256, config_sha256, repositories_tex
         with bootstrap.state.capture_open(guarded) as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != contract_sha256:
                 raise ValueError("Caller-selected contract changed during observation")
-        return supported_bound_actions(result)
+        return supported_stopped_attribution_action(supported_bound_actions(result), current, supervisor, contract, policies)
+
+
+def supported_stopped_attribution_action(result, current, supervisor, contract, policies):
+    """Recommend only the observation-only resume supported under this binding."""
+    saved = selected_controller_status(current)
+    previous = supervisor.stopped_attribution_observation(saved)
+    diagnostic = result.get("diagnosis")
+    operations = ((diagnostic.get("active_operations", []) + diagnostic.get("uncertain_operations", []))
+                  if isinstance(diagnostic, dict) else [])
+    def selected_operation(item):
+        if not isinstance(item, dict):
+            return False
+        if item.get("operation") == previous.get("phase_id"):
+            return True
+        return (item.get("layer") == 0 and item.get("kind") == "observation"
+                and item.get("operation") is None and item.get("observation") == current.get("observation")
+                and current.get("reason") == "Attribution resume requires the original controller policy binding"
+                and current.get("observation") == {"status": "unavailable", "possibly_live": True})
+    if (previous is not None and not policies and isinstance(diagnostic, dict)
+            and not result.get("unresolved_operations")
+            and all(selected_operation(item) for item in operations)
+            and not any(diagnostic.get(key) for key in ("budget_error", "deadline_expired", "deadline_error", "deadline_audit_error"))
+            and (current.get("reason") == "Attribution resume requires the original controller policy binding"
+                 or (current.get("reason") == "Stop requested before controller dispatch"
+                     and isinstance(current.get("launch_observation"), dict)
+                     and current["launch_observation"].get("status") == "cancelled"))):
+        try:
+            deadline = supervisor.journal.autonomous_deadline(str(contract))
+            if deadline is not None and supervisor.journal.parse_deadline(previous["deadline_at"]) == deadline:
+                diagnostic["next_action"] = "resume"
+                diagnostic["next_action_reason"] = "Resume observation of the original attribution operation"
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return result
+
+
+def selected_controller_status(current):
+    """Unwrap only supervisor projections that explicitly retain the saved status."""
+    if (current.get("status") == "uncertain"
+            or (current.get("status") == "stopped"
+                and current.get("reason") == "Stop requested before controller dispatch"
+                and isinstance(current.get("launch_observation"), dict)
+                and current["launch_observation"].get("status") == "cancelled")):
+        return current.get("last_result")
+    return current
 
 
 def supported_bound_actions(result):
@@ -819,7 +864,7 @@ def bound_recover(contract_text, blocker, reason, contract_sha256, config_sha256
 
 
 def bound_resume(contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text):
-    """Resume a recorded correction using the host's original selection."""
+    """Resume a recorded correction or stopped observation under the original selection."""
     bootstrap, supervisor, contract, policies, guarded = bound_controller_selection(
         contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text)
     with bootstrap.state.controller_binding.scope(contract, policies, contract_sha256):
@@ -831,8 +876,9 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
                                        expected_contract_sha256=contract_sha256)
         unstarted = (current.get("status") in {"interrupted", "stopped"} and current.get("last_result") is None
                      and current.get("launch_observation", {}).get("status") in {"cancelled", "failed"})
-        saved = current.get("last_result") if current.get("status") == "uncertain" else current
-        if not unstarted and (not isinstance(saved, dict) or saved.get("status") != "blocked"
+        saved = selected_controller_status(current)
+        attribution_resume = supervisor.stopped_attribution_observation(saved) is not None
+        if not unstarted and not attribution_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
                 or saved.get("stage") not in {"preflight", "pre-review", "gates"}):
             return current
         if unstarted:
@@ -842,7 +888,8 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
             status_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-status.json"
             supervisor.runtime.guard(contract, [status_path], inherited_policy=policies, expected_sha256=contract_sha256)
             saved, _ = supervisor.journal.read(status_path)
-            if not isinstance(saved, dict) or any(saved.get(key) != observed.get(key) for key in ("status", "stage", "repo", "phase_id")):
+            if (not isinstance(saved, dict) or (attribution_resume and saved != observed)
+                    or any(saved.get(key) != observed.get(key) for key in ("status", "stage", "repo", "phase_id"))):
                 raise ValueError("Controller status changed after observation")
         config_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-config.json"
         supervisor.runtime.guard(contract, [config_path], inherited_policy=policies, expected_sha256=contract_sha256)
@@ -932,7 +979,10 @@ def main(argv=None, *, prepared_callback=None):
                 if (result.get("status") == "completed" and
                         (diagnosed["diagnosis"].get("budget_error") or diagnosed["diagnosis"].get("deadline_audit_error"))):
                     raise ValueError("Completed controller diagnosis could not be verified")
-                return supported_bound_actions(diagnosed) if args.controller_config_sha256 is not None else diagnosed
+                if args.controller_config_sha256 is not None:
+                    diagnosed = supported_bound_actions(diagnosed)
+                    diagnosed = supported_stopped_attribution_action(diagnosed, result, supervisor, selected, policies)
+                return diagnosed
         except (OSError, ValueError, TypeError, KeyError) as error:
             return unverified(result, error, diagnosis)
     if args.command in {"proposal-context", "propose"}:

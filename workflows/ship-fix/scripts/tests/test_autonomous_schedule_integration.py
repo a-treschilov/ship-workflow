@@ -2032,6 +2032,121 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
                          (saved["status"], saved["phase_id"], saved["next_action"]))
         self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
 
+    def test_bound_resume_only_reobserves_stopped_attribution(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        (directory / "supervisor.lock").chmod(0o600)
+        info = os.fstat(lock)
+        config.update(schema_version=1, lock_device=info.st_dev, lock_inode=info.st_ino)
+        self.bind_fixture_guard(directory, config)
+        deadline = supervisor.schedule.binding(Path(self.contract), workflow.contract(self.contract),
+                                               datetime.now().astimezone())
+        state_hash = "c" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + "d" * 64
+        previous = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                    "check_stage": "gates", "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                    "deadline_at": deadline.isoformat(), "observation_only": True,
+                    "observation": {"status": "running", "operation": identifier}}
+        saved = {"status": "stopped", "last_result": previous}
+        supervisor.journal.publish(directory / "supervisor-status.json", saved)
+        supervisor.journal.publish(directory / "supervisor-stop.json", {"requested": True})
+        selected, config_sha = workflow.sha(self.contract), workflow.sha(directory / "supervisor-config.json")
+        runner = self.project / ".agents/workflows/ship-fix/scripts/ship_run.py"
+        repositories = [{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]
+        policy = {"read_excludes": self.c.get("read_excludes", {}),
+                  "inherited_read_policy": self.c.get("inherited_read_policy")}
+        command = [sys.executable, "-I", "-B", str(runner), "resume", "--contract", self.contract,
+                   "--contract-sha256", selected, "--controller-config-sha256", config_sha,
+                   "--repositories", json.dumps(repositories), "--read-policy", json.dumps(policy)]
+        for index, (cleanup, _, _) in enumerate(self._cleanups):
+            if cleanup == self.temp.cleanup:
+                del self._cleanups[index]
+                break
+        else:
+            self.fail("Temporary fixture cleanup is missing")
+        self.addCleanup(self.cleanup_controller_fixture)
+        status_command = list(command)
+        status_command[4] = "status"
+        status = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, status.returncode, status.stderr)
+        self.assertEqual("observe", json.loads(status.stdout)["diagnosis"]["next_action"], status.stdout)
+        self.assertIn("budget_error", json.loads(status.stdout)["diagnosis"])
+        excluded_command = list(command)
+        excluded_command[excluded_command.index("--read-policy") + 1] = json.dumps(
+            {"read_excludes": {"api": ["private"]}, "inherited_read_policy": None})
+        excluded = subprocess.run(excluded_command, cwd=self.project, capture_output=True, text=True, timeout=60)
+        if excluded.returncode == 0:
+            self.assertEqual("uncertain", json.loads(excluded.stdout)["status"], excluded.stdout)
+        else:
+            self.assertIn("read_excludes", excluded.stderr)
+        self.assertTrue((directory / "supervisor-stop.json").exists())
+        status_path = directory / "supervisor-status.json"
+        original_status = status_path.read_bytes()
+        try:
+            status_path.write_text(json.dumps({**saved, "last_result": {**previous,
+                "deadline_at": (deadline + timedelta(seconds=1)).isoformat()}}))
+            changed = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, changed.returncode, changed.stderr)
+            self.assertEqual("uncertain", json.loads(changed.stdout)["status"], changed.stdout)
+            self.assertTrue((directory / "supervisor-stop.json").exists())
+        finally:
+            status_path.write_bytes(original_status)
+        entered, release = threading.Event(), threading.Event()
+        original_popen = supervisor.subprocess.Popen
+        def delayed_launch(*args, **kwargs):
+            entered.set()
+            if not release.wait(30):
+                raise TimeoutError("Stop was not observed")
+            return original_popen(*args, **kwargs)
+        with patch.object(supervisor.subprocess, "Popen", side_effect=delayed_launch), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(supervisor.start, self.project, self.contract, "codex", str(self.executable),
+                                 expected_status=saved, expected_contract_sha256=selected, expected_config_sha256=config_sha)
+            try:
+                self.assertTrue(entered.wait(30), "Controller launch did not begin")
+                self.assertEqual("stopping", supervisor.stop(self.contract)["status"])
+            finally:
+                release.set()
+            cancelled = future.result(timeout=30)
+        self.assertEqual("stopped", cancelled["status"], cancelled)
+        self.assertEqual("cancelled", json.loads((directory / "supervisor-launch/result-1.json").read_text())["outcome"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: subprocess.run(command, cwd=self.project, capture_output=True,
+                                                              text=True, timeout=90), range(2)))
+        self.assertTrue(all(result.returncode == 0 for result in results), [result.stderr for result in results])
+        responses = [json.loads(result.stdout) for result in results]
+        self.assertTrue(any(result.get("status") == "running" for result in responses), responses)
+        until = time.monotonic() + 60
+        while time.monotonic() < until:
+            recorded = json.loads((directory / "supervisor-status.json").read_text())
+            if recorded.get("status") == "uncertain" and self.controller_locks_free():
+                break
+            time.sleep(.1)
+        else:
+            self.fail("Observation did not settle on missing original attribution evidence")
+        self.assertEqual(identifier, recorded["phase_id"])
+        self.assertTrue(recorded["reconciliation_required"])
+        self.assertFalse(list(directory.glob("auto-slice-check-attribution-*-task.json")))
+        self.assertEqual(2, len(list((directory / "supervisor-launch").glob("intent-*.json"))))
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_stopped_attribution_requires_exact_unambiguous_operation(self):
+        state_hash = "c" * 64
+        identifier = "auto-slice-check-attribution-" + state_hash + "-" + "d" * 64
+        previous = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
+                    "check_stage": "gates", "phase_id": identifier, "failed_phase_id": "auto-gates-" + state_hash,
+                    "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat(),
+                    "observation_only": True, "observation": {"status": "running", "operation": identifier}}
+        self.assertEqual(previous, supervisor.stopped_attribution_observation({"status": "stopped", "last_result": previous}))
+        self.assertIsNone(supervisor.stopped_attribution_observation(
+            {"status": "stopped", "reconciliation_required": True, "last_result": previous}))
+        changes = ({"status": "uncertain"}, {"reconciliation_required": True}, {"observation_only": False},
+                   {"failed_phase_id": "auto-gates-" + "e" * 64}, {"deadline_at": "invalid"},
+                   {"observation": {"status": "running", "operation": "different"}},
+                   {"unresolved_operations": [{"operation": "different"}]}, {"dispatch_observation": {"status": "running"}})
+        for change in changes:
+            with self.subTest(change=change):
+                candidate = {"status": "stopped", "last_result": {**previous, **change}}
+                self.assertIsNone(supervisor.stopped_attribution_observation(candidate))
+
     def test_supervisor_does_not_schedule_when_saved_attribution_identity_is_incomplete(self):
         directory, config, lock = self.controller_recovery_fixture(2)
         previous = {"status": "running", "stage": "slice-check-attribution", "repo": "api",

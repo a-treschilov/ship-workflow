@@ -1,10 +1,12 @@
 """Check controller-join decisions without starting another worker."""
 
 import importlib.util
-from contextlib import contextmanager
+import hashlib
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location("ship_run_unit_subject", Path(__file__).resolve().parents[1] / "ship_run.py")
@@ -13,6 +15,65 @@ spec.loader.exec_module(subject)
 
 
 class ControllerJoinTests(unittest.TestCase):
+    def test_attribution_resume_hint_requires_original_binding_and_no_other_unresolved_work(self):
+        supervisor = Mock()
+        previous = {"deadline_at": "deadline", "phase_id": "attribution"}
+        supervisor.stopped_attribution_observation.return_value = previous
+        supervisor.journal.autonomous_deadline.return_value = "original"
+        supervisor.journal.parse_deadline.return_value = "original"
+        current = {"status": "uncertain", "reason": "Attribution resume requires the original controller policy binding",
+                   "last_result": {"status": "stopped"}}
+        result = {"diagnosis": {"next_action": "observe"}}
+        subject.supported_stopped_attribution_action(result, current, supervisor, Path("/run/contract.json"), ())
+        self.assertEqual("resume", result["diagnosis"]["next_action"])
+        for extra, policy, diagnostic in (({"unresolved_operations": [{"operation": "other"}]}, (), {}),
+                                          ({}, (("/repo", ("private",)),), {}),
+                                          ({}, (), {"active_operations": [{"operation": "other"}]}),
+                                          ({}, (), {"uncertain_operations": [{"operation": None}]}),
+                                          ({}, (), {"budget_error": "budget audit unavailable"})):
+            blocked = {"diagnosis": {"next_action": "observe", **diagnostic}, **extra}
+            subject.supported_stopped_attribution_action(blocked, current, supervisor, Path("/run/contract.json"), policy)
+            self.assertEqual("observe", blocked["diagnosis"]["next_action"])
+
+    def test_bound_resume_rejoins_stopped_attribution_after_cancelled_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            contract = Path(temporary) / "contract.json"
+            contract.write_text("{}")
+            digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+            bootstrap, supervisor = Mock(), Mock()
+            bootstrap.state.controller_binding.scope.return_value = nullcontext()
+            bootstrap.state.capture_open.side_effect = lambda path: open(path, "rb")
+            previous = {"status": "running", "stage": "slice-check-attribution", "phase_id": "first"}
+            saved = {"status": "stopped", "last_result": previous}
+            supervisor.status.return_value = {"status": "stopped", "reason": "Stop requested before controller dispatch",
+                                              "launch_observation": {"status": "cancelled"}, "last_result": saved}
+            supervisor.stopped_attribution_observation.side_effect = lambda record: previous if record == saved else None
+            supervisor.paths.return_value = Path(temporary) / "operations"
+            config = {"contract_path": str(contract), "project_root": temporary, "executable": "/host", "host": "codex"}
+            supervisor.journal.read.side_effect = [(saved, "status"), (config, "config")]
+            selection = (bootstrap, supervisor, contract, (), contract)
+            with patch.object(subject, "bound_controller_selection", return_value=selection), \
+                 patch.object(subject, "start_or_join", return_value={"status": "running"}) as start:
+                result = subject.bound_resume(str(contract), digest, "config", "[]", "{}")
+            self.assertEqual("running", result["status"])
+            self.assertEqual(saved, start.call_args.kwargs["previous"])
+
+    def test_bound_resume_rejects_replaced_stopped_attribution(self):
+        bootstrap, supervisor = Mock(), Mock()
+        bootstrap.state.controller_binding.scope.return_value = nullcontext()
+        previous = {"status": "running", "stage": "slice-check-attribution", "phase_id": "first"}
+        saved = {"status": "stopped", "last_result": previous}
+        changed = {"status": "stopped", "last_result": {**previous, "phase_id": "second"}}
+        supervisor.status.return_value = {"status": "uncertain", "last_result": saved}
+        supervisor.stopped_attribution_observation.return_value = previous
+        supervisor.paths.return_value = Path("/run/operations")
+        supervisor.journal.read.return_value = (changed, "ignored")
+        selection = (bootstrap, supervisor, Path("/run/contract.json"), (), Path("/run/contract.json"))
+        with patch.object(subject, "bound_controller_selection", return_value=selection):
+            with self.assertRaisesRegex(ValueError, "status changed"):
+                subject.bound_resume("/run/contract.json", "a" * 64, "b" * 64, "[]", "{}")
+        supervisor.start.assert_not_called()
+
     def test_conflicting_bootstrap_does_not_recommend_resuming_preflight(self):
         result = {"status": "uncertain", "reconciliation_required": True,
                   "controller_observation": {"status": "blocked"},

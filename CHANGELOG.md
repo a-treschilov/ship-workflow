@@ -21,8 +21,8 @@
   retain all affected worker locks across recovery publication, including mixed historical attempts.
 - Observe an existing integrated-slice attribution in the active controller without dispatching another check or
   worker, within its original deadline. Observation stops for read exclusions until helper imports are auditable.
-  A confirmed worker result can restore a missing phase end under the original binding; public recovery and
-  uncertain restart remain unavailable.
+  A confirmed worker result can restore a missing phase end under the original binding. Bound resume can rejoin an
+  orderly stopped observation without read exclusions; uncertain dispatch and recovery remain unavailable.
 - Preserve an attribution dispatch or observation across interruption, and prevent guard restart while its operation
   is unconfirmed or inaccessible. Keep the failed check's observation separate from the attribution worker's
   observation. Direct start still requires a trusted original policy to handle a missing status safely.

@@ -202,9 +202,9 @@ before restarting the original controller; it does not prove that uncooperative 
 For integrated-slice attribution, the active controller records the selected operation before dispatch and before
 each observation. The guard checks surviving attribution artifacts under the original policy before settling an
 interrupted controller; a confirmed observer can restore its missing phase end after revalidating its original binding,
-while uncertain evidence remains blocked without a new technical retry. The direct start path
-still cannot safely inspect a missing status without a trusted original policy, and a stopped attribution cannot
-yet be resumed through that path.
+while uncertain evidence remains blocked without a new technical retry. Bound resume can rejoin an orderly stopped
+attribution observation when the original policy has no read exclusions. The direct start path still cannot safely
+inspect a missing status or resume that observation without a trusted original policy.
 
 Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
 metrics use identified Codex wait results and real root requests within the session observation window.

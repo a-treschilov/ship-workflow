@@ -248,8 +248,8 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 ```
 
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
-on resume when the original binding can be verified. A stopped integrated-slice attribution requires reconciliation
-because the direct resume command cannot authenticate its original inherited policy. These commands operate on an
+on resume when the original binding can be verified. The direct resume command cannot authenticate the original
+inherited policy of a stopped integrated-slice attribution. These commands operate on an
 existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
 If controller status is unreadable or invalid, or is missing while its configuration exists, direct start requires
@@ -269,7 +269,7 @@ For bound `status`, `resume`, `recover` and `recover-preflight`, provide all of 
 checks that the controller and guard are inactive, preserves the existing deadline and budget, and joins a matching
 recorded correction. Its reason is an account of the correction; the check must actually pass on a later recheck.
 When controller evidence exists, unbound `recover-preflight` requires reconciliation. Legacy recovery without
-controller evidence retains its existing interface. Bound `resume` accepts the same four inputs after a recorded preflight correction or confirmed unavailable pre-review/gates dependency correction; it revalidates the original operation and correction before restarting the same controller.
+controller evidence retains its existing interface. Bound `resume` accepts the same four inputs after a recorded preflight correction or confirmed unavailable pre-review/gates dependency correction; it revalidates the original operation and correction before restarting the same controller. It can also resume observation of an orderly stopped integrated-slice attribution without starting a replacement worker when the original policy has no read exclusions. Uncertain or interrupted dispatches remain subject to reconciliation.
 Unbound controller commands cannot accept an inherited read policy before opening the contract.
 The host must guard the `ship_run.py` entry point before Python opens it; see the
 [protocol](workflows/ship-fix/PROTOCOL.md) for the helper-loading and trusted-namespace limits.

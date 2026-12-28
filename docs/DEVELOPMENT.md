@@ -595,8 +595,8 @@ reconciliation without fabricating a receipt or starting a replacement run. Pres
 retry accounting and historical validation when threading this binding through `recover-preflight`.
 Bound `status`, `resume`, `recover` and `recover-preflight` implement part of this interface using caller-retained
 contract and controller configuration hashes, repository mapping and policy. Bound `resume` supports recorded
-preflight corrections and confirmed unavailable pre-review/gates dependency corrections; other causes still require
-reconciliation.
+preflight corrections, confirmed unavailable pre-review/gates dependency corrections and an orderly stopped
+integrated-slice attribution observation without read exclusions; other causes still require reconciliation.
 The host must guard the entry point itself before Python opens it, and path identity must remain pinned across
 validation and use. Test caller policy mismatch, aliases and symlink swaps, multiple matching histories, missing
 receipts, contract replacement, live workers, old preflight records and exhausted budgets before enabling more paths.
@@ -662,8 +662,10 @@ failure before process creation. An unresolved intent prevents a duplicate launc
 a supported preflight or dependency correction against the later controller result. It relies on the trusted operations namespace; it cannot detect deletion of its last entry.
 Confirmed spawn failures consume the existing state-specific controller retry budget and keep their recovery evidence;
 an exhausted budget prevents another launch. A lost or ambiguous launch response remains unresolved.
-A stopped attribution cannot be resumed through the public start path until the original policy binding can be
-authenticated. Other failed checks and uncertain controller restarts require reconciliation.
+Bound `resume` may rejoin an orderly stopped attribution observation with the original policy, contract and controller
+binding, provided there are no read exclusions and the original deadline remains valid. It observes the selected
+operation only; an interrupted dispatch or ambiguous operation still requires reconciliation. Direct start cannot
+authenticate that selection. Other failed checks and uncertain controller restarts require reconciliation.
 The experimental attribution helper accepts `observe_phase_id` and `failed_phase_id` together to inspect one
 already recorded attribution without invoking the gate scheduler or starting a replacement worker. It reconstructs
 the failed check from its selected task, bound operation, phase boundaries and per-check evidence before comparing
