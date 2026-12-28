@@ -129,13 +129,13 @@ class ReviewPreintentRetryTests(AgentReviewTests):
         status = invoke("status")
         self.assertEqual("recover", status["diagnosis"]["next_action"], status)
         entered, release = threading.Event(), threading.Event()
-        original_verify = supervisor.verify_bound_reviewer_recovery
+        original_verify = supervisor.verify_bound_host_recovery
         def delayed_verification(*args, **kwargs):
             entered.set()
             if not release.wait(30):
                 raise TimeoutError("Stop was not observed")
             return original_verify(*args, **kwargs)
-        with patch.object(supervisor, "verify_bound_reviewer_recovery", side_effect=delayed_verification), \
+        with patch.object(supervisor, "verify_bound_host_recovery", side_effect=delayed_verification), \
              ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(supervisor.bound_dependency_recovery, self.project, self.contract, result["blocker"],
                                  "Restored reviewer executable", inherited_policy=(), expected_contract_sha256=selected,

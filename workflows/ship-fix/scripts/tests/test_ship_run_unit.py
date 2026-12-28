@@ -15,6 +15,21 @@ spec.loader.exec_module(subject)
 
 
 class ControllerJoinTests(unittest.TestCase):
+    def test_bound_resume_rejects_replaced_host_blocker(self):
+        bootstrap, supervisor = Mock(), Mock()
+        bootstrap.state.controller_binding.scope.return_value = nullcontext()
+        supervisor.stopped_attribution_observation.return_value = None
+        saved = {"status": "blocked", "stage": "implementation", "repo": "api", "phase_id": "same",
+                 "failure": "pre-intent", "blocker": "original"}
+        supervisor.status.return_value = saved
+        supervisor.paths.return_value = Path("/run/operations")
+        supervisor.journal.read.return_value = ({**saved, "blocker": "different"}, "ignored")
+        selection = (bootstrap, supervisor, Path("/run/contract.json"), (), Path("/run/contract.json"))
+        with patch.object(subject, "bound_controller_selection", return_value=selection):
+            with self.assertRaisesRegex(ValueError, "status changed"):
+                subject.bound_resume("/run/contract.json", "a" * 64, "b" * 64, "[]", "{}")
+        supervisor.start.assert_not_called()
+
     def test_bound_resume_does_not_restart_an_unrelated_review_blocker(self):
         bootstrap, supervisor = Mock(), Mock()
         bootstrap.state.controller_binding.scope.return_value = nullcontext()

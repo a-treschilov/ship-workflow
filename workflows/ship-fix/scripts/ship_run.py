@@ -826,7 +826,7 @@ def supported_bound_actions(result):
             and diagnostic.get("evidence", {}).get("recovery_result", {}).get("status") == "available"):
         return result
     if (isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume"
-            and result.get("status") == "blocked" and diagnostic.get("stage") == "review"
+            and result.get("status") == "blocked" and diagnostic.get("stage") in {"review", "implementation"}
             and diagnostic.get("evidence", {}).get("verified_retirement")
             and diagnostic.get("evidence", {}).get("recovery_result", {}).get("status") == "available"):
         return result
@@ -883,10 +883,10 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
                      and current.get("launch_observation", {}).get("status") in {"cancelled", "failed"})
         saved = selected_controller_status(current)
         attribution_resume = supervisor.stopped_attribution_observation(saved) is not None
-        reviewer_resume = (isinstance(saved, dict) and saved.get("stage") == "review"
-                           and saved.get("failure") == "pre-intent" and isinstance(saved.get("blocker"), str))
+        host_resume = (isinstance(saved, dict) and saved.get("stage") in {"review", "implementation"}
+                       and saved.get("failure") == "pre-intent" and isinstance(saved.get("blocker"), str))
         if not unstarted and not attribution_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
-                or (saved.get("stage") not in {"preflight", "pre-review", "gates"} and not reviewer_resume)):
+                or (saved.get("stage") not in {"preflight", "pre-review", "gates"} and not host_resume)):
             return current
         if unstarted:
             saved = None
@@ -895,7 +895,7 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
             status_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-status.json"
             supervisor.runtime.guard(contract, [status_path], inherited_policy=policies, expected_sha256=contract_sha256)
             saved, _ = supervisor.journal.read(status_path)
-            if (not isinstance(saved, dict) or (attribution_resume and saved != observed)
+            if (not isinstance(saved, dict) or ((attribution_resume or host_resume) and saved != observed)
                     or any(saved.get(key) != observed.get(key) for key in ("status", "stage", "repo", "phase_id"))):
                 raise ValueError("Controller status changed after observation")
         config_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-config.json"

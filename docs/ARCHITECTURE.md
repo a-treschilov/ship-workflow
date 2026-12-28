@@ -197,7 +197,7 @@ Controller status also retains the scheduler's lifecycle stage and available ope
 For new bound preflight workers, the request and intent seal the original lock identity. An active host can retain
 the start configuration hash and use it with the original contract selection and policy to reobserve an empirical
 failure or record a bounded preflight correction. The worker, repository, gate and run locks are retained through
-recovery publication; missing identities remain uncertain. Bound resume revalidates a recorded preflight, unavailable pre-review/gates dependency, or retired reviewer host correction
+recovery publication; missing identities remain uncertain. Bound resume revalidates a recorded preflight, unavailable pre-review/gates dependency, or retired initial-author or reviewer host correction
 before restarting the original controller; it does not prove that uncooperative writers cannot replace files between filesystem operations.
 For integrated-slice attribution, the active controller records the selected operation before dispatch and before
 each observation. The guard checks surviving attribution artifacts under the original policy before settling an

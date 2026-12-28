@@ -75,7 +75,8 @@ def stopped_attribution_observation(record):
 
 
 def verify_recorded_recovery_budget(value, saved, entries):
-    limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
+    autonomy = value.get("autonomy") or {}
+    limit = autonomy.get("recovery_retries", 0)
     recorded_limit = saved.get("recovery_retries_limit")
     used = saved.get("recovery_retries_used")
     minimum = saved.get("recovery_retries_used_at_least")
@@ -85,10 +86,19 @@ def verify_recorded_recovery_budget(value, saved, entries):
             or (minimum is not None and (type(minimum) is not int or minimum < 0 or minimum > len(entries)))
             or (type(used) is int and type(minimum) is int and minimum > used)):
         raise ValueError("Recorded recovery budget conflicts with the original ledger")
+    for name in ("technical_retries", "scope_reconciliation_retries"):
+        original = autonomy.get(name, 0)
+        recorded = saved.get(name + "_limit")
+        spent = saved.get(name + "_used")
+        if (type(original) is not int or original < 0
+                or (recorded is not None and (type(recorded) is not int or recorded != original))
+                or (spent is not None and (type(spent) is not int or spent < 0 or spent > original))
+                or (name == "technical_retries" and spent is not None and spent != original)):
+            raise ValueError("Recorded " + name + " budget conflicts with the original contract")
 
 
-def verify_bound_reviewer_recovery(contract, value, saved, *, require_correction):
-    """Recheck an exhausted reviewer launch and its existing recovery ledger."""
+def verify_bound_host_recovery(contract, value, saved, *, require_correction):
+    """Recheck an exhausted author or reviewer launch and its recovery ledger."""
     binding = runtime.state.controller_binding.current()
     runtime.guard(contract, [Path(__file__).with_name("status_diagnosis.py"),
                              Path(__file__).with_name("recovery_ledger.py")])
@@ -96,29 +106,29 @@ def verify_bound_reviewer_recovery(contract, value, saved, *, require_correction
     diagnosis = load("status_diagnosis")
     ledger = load("recovery_ledger")
     diagnostic = diagnosis.attach(saved)["diagnosis"]
-    entries, verified, error = diagnosis.retired_reviewer_snapshot(
-        contract, value, diagnostic, ledger, workflow, journal, runtime, bound=True)
+    entries, verified, error = diagnosis.retired_host_snapshot(
+        contract, value, diagnostic, ledger, workflow, journal, runtime, bound=True, recorded=saved)
     if error is not None:
         raise error
     if verified is None:
-        raise ValueError("Retired reviewer cannot be verified")
+        raise ValueError("Retired host operation cannot be verified")
     verify_recorded_recovery_budget(value, saved, entries)
     deadline = journal.autonomous_deadline(str(contract))
     if (deadline is None or saved.get("deadline_at") != deadline.isoformat()
             or datetime.now(timezone.utc) >= deadline):
-        raise ValueError("Original reviewer deadline cannot be verified")
+        raise ValueError("Original host operation deadline cannot be verified")
     if require_correction:
         matching = [entry for entry in entries if entry[0].get("blocker") == saved.get("blocker")]
         if (not matching or any(entry[3] is None for entry in entries)
                 or matching[-1][3].get("status") != "available"):
-            raise ValueError("Reviewer host correction is not confirmed available")
+            raise ValueError("Host correction is not confirmed available")
         audited = diagnosis.attach_budget(saved, str(contract), workflow, journal, runtime)["diagnosis"]
         evidence = audited.get("evidence", {})
         if (audited.get("next_action") != "resume" or audited.get("budget_error")
                 or audited.get("deadline_expired") or audited.get("deadline_audit_error")
                 or evidence.get("verified_retirement") != verified
                 or evidence.get("recovery_result", {}).get("result_path") != str(matching[-1][4])):
-            raise ValueError("Reviewer recovery budget or evidence requires reconciliation")
+            raise ValueError("Host recovery budget or evidence requires reconciliation")
     return verified, entries
 
 
@@ -683,7 +693,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     preflight_resume = False
                     dependency_resume = False
                     attribution_resume = False
-                    reviewer_resume = False
+                    host_resume = False
                     if status_exists:
                         try:
                             saved, _ = journal.read_at(parent, "supervisor-status.json")
@@ -709,14 +719,14 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         dependency_resume = (expected_config_sha256 is not None and saved.get("status") == "blocked"
                             and saved.get("stage") in {"pre-review", "gates"}
                             and saved.get("reason") == "Declared check dependency is unavailable")
-                        reviewer_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                        host_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
                             and saved.get("status") == "blocked"
-                            and saved.get("stage") == "review" and saved.get("failure") == "pre-intent"
+                            and saved.get("stage") in {"review", "implementation"} and saved.get("failure") == "pre-intent"
                             and isinstance(saved.get("blocker"), str))
-                        if expected_config_sha256 is not None and saved.get("stage") == "review" and not reviewer_resume:
+                        if expected_config_sha256 is not None and saved.get("stage") in {"review", "implementation"} and not host_resume:
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
-                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume or reviewer_resume):
+                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume or host_resume):
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
                         if isinstance(saved, dict) and saved.get("reconciliation_required") is True:
@@ -817,7 +827,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     finally:
                         os.close(guard_lock)
                     def verify_preflight_resume(*, allow_stop=False):
-                        if not (preflight_resume or dependency_resume or attribution_resume or reviewer_resume):
+                        if not (preflight_resume or dependency_resume or attribution_resume or host_resume):
                             return
                         verify_request_lock(parent, request)
                         verify_control_lock(parent, control)
@@ -839,8 +849,8 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                         or workflow.read_policy(value)):
                                     raise ValueError("Original attribution observation cannot be safely resumed")
                                 return
-                            if reviewer_resume:
-                                verify_bound_reviewer_recovery(contract, value, saved, require_correction=True)
+                            if host_resume:
+                                verify_bound_host_recovery(contract, value, saved, require_correction=True)
                                 return
                             if dependency_resume:
                                 diagnosis = load("status_diagnosis")
@@ -1004,7 +1014,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         guard=guard_launch, verify=lambda: verify_launch(check_status=True),
                         contract_sha256=config["contract_sha256"], config_sha256=config_sha256,
                         deadline_at=deadline.isoformat(), status_sha256=status_sha256,
-                        reconcile=bool(preflight_resume or dependency_resume or reviewer_resume))
+                        reconcile=bool(preflight_resume or dependency_resume or host_resume))
                 except (OSError, ValueError, TypeError) as error:
                     return unavailable_controller_status("Controller launch requires reconciliation: " + str(error),
                                                          recorded=saved)
@@ -1589,7 +1599,7 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                 and re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is not None
                                 and record.get("status") == "blocked"
                                 and (record.get("stage") in {"preflight", "pre-review", "gates"}
-                                     or (record.get("stage") == "review" and record.get("failure") == "pre-intent"
+                                     or (record.get("stage") in {"review", "implementation"} and record.get("failure") == "pre-intent"
                                          and isinstance(record.get("blocker"), str)))):
                             control = None
                             try:
@@ -1616,15 +1626,15 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                             projection = ({**record, "preflight_recovery_path": marker,
                                                 "preflight_recovery_retries_used": record["preflight_recovery_retries_used"] + 1}
                                                 if marker else record)
-                                        elif record["stage"] == "review":
-                                            original = verify_bound_reviewer_recovery(contract, value, record,
+                                        elif record["stage"] in {"review", "implementation"}:
+                                            original = verify_bound_host_recovery(contract, value, record,
                                                                                      require_correction=False)
                                             projection = record
                                             def verify():
-                                                current = verify_bound_reviewer_recovery(contract, value, record,
+                                                current = verify_bound_host_recovery(contract, value, record,
                                                                                          require_correction=False)
                                                 if current != original:
-                                                    raise ValueError("Reviewer recovery evidence changed during observation")
+                                                    raise ValueError("Host recovery evidence changed during observation")
                                                 return projection
                                         else:
                                             diagnosis = load("status_diagnosis")
@@ -1831,9 +1841,9 @@ def _bound_recovery(project_root, contract_path, repo, blocker, reason, *, inher
                     raise ValueError("Supervisor status does not name this preflight failure")
                 if blocker is not None and (record.get("status") != "blocked" or record.get("blocker") != blocker):
                     raise ValueError("Supervisor status does not name this blocked dependency")
-                reviewer_recovery = blocker is not None and record.get("stage") == "review"
-                if reviewer_recovery and record.get("failure") != "pre-intent":
-                    raise ValueError("Reviewer recovery requires a confirmed pre-intent retirement")
+                host_recovery = blocker is not None and record.get("stage") in {"review", "implementation"}
+                if host_recovery and record.get("failure") != "pre-intent":
+                    raise ValueError("Host recovery requires a confirmed pre-intent retirement")
                 if journal.exists_at(parent, "supervisor-stop.json"):
                     return {"status": "blocked", "reason": "Stop request must be reconciled before recovery",
                             "next_action": "inspect-evidence"}
@@ -1868,17 +1878,17 @@ def _bound_recovery(project_root, contract_path, repo, blocker, reason, *, inher
                         verify_host()
                     finally:
                         fcntl.flock(request, fcntl.LOCK_UN)
-                if reviewer_recovery:
+                if host_recovery:
                     try:
                         value = workflow.contract(str(contract))
-                        verify_bound_reviewer_recovery(contract, value, record, require_correction=False)
+                        verify_bound_host_recovery(contract, value, record, require_correction=False)
                         with host_gate():
                             pass
                     except (BlockingIOError, TimeoutError) as error:
-                        return {"status": "uncertain", "reason": "Reviewer recovery is being observed: " + str(error),
+                        return {"status": "uncertain", "reason": "Host recovery is being observed: " + str(error),
                                 "reconciliation_required": True, "next_action": "observe"}
                     except (OSError, ValueError, TypeError, KeyError) as error:
-                        return {"status": "uncertain", "reason": "Reviewer recovery requires reconciliation: " + str(error),
+                        return {"status": "uncertain", "reason": "Host recovery requires reconciliation: " + str(error),
                                 "reconciliation_required": True, "next_action": "inspect-evidence"}
                 try:
                     if blocker is None:
@@ -1892,7 +1902,7 @@ def _bound_recovery(project_root, contract_path, repo, blocker, reason, *, inher
                             inherited_policy=policies, expected_contract_sha256=expected_contract_sha256,
                             host_verifier=verify_host, host_gate=host_gate, controller_contended=controller_contended,
                             **({"host_history_verifier": lambda current, entries:
-                                verify_recorded_recovery_budget(current, record, entries)} if reviewer_recovery else {}))
+                                verify_recorded_recovery_budget(current, record, entries)} if host_recovery else {}))
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     if isinstance(error, ValueError) and str(error) in {"Preflight recovery budget exhausted", "Recovery budget exhausted"}:
                         return {"status": "blocked", "reason": str(error), "next_action": "inspect-evidence"}

@@ -748,8 +748,18 @@ def observe_bound_unavailable_check(project, contract, value, saved, ledger, *, 
         yield projection, verify
 
 
-def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime):
-    """Verify a retired reviewer and its unavailable probe before recommending recovery."""
+def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime, *, recorded=None):
+    return verify_retired_host(contract, value, diagnostic, ledger, workflow, journal, runtime,
+                               stage="review", prefix="auto-review-", check_id="reviewer.host-executable", recorded=recorded)
+
+
+def verify_retired_author(contract, value, diagnostic, ledger, workflow, journal, runtime, *, recorded=None):
+    return verify_retired_host(contract, value, diagnostic, ledger, workflow, journal, runtime,
+                               stage="implementation", prefix="auto-implement-", check_id="author.host-executable", recorded=recorded)
+
+
+def verify_retired_host(contract, value, diagnostic, ledger, workflow, journal, runtime, *, stage, prefix, check_id, recorded):
+    """Verify a retired operation and its unavailable host probe under the original binding."""
     binding = runtime.state.controller_binding.current()
     identifier = diagnostic.get("operation")
     evidence = diagnostic.get("evidence", {})
@@ -759,29 +769,29 @@ def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journ
     blocker = evidence.get("blocker")
     if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
             or not isinstance(binding.get("contract_sha256"), str)
-            or diagnostic.get("stage") != "review" or evidence.get("failure") != "pre-intent"
-            or not isinstance(identifier, str) or not identifier.startswith("auto-review-")
+            or diagnostic.get("stage") != stage or evidence.get("failure") != "pre-intent"
+            or not isinstance(identifier, str) or not identifier.startswith(prefix)
             or not isinstance(dependency, dict) or dependency.get("status") != "unavailable"
             or dependency.get("operation") != blocker or not isinstance(retirement, dict)):
-        raise ValueError("Retired reviewer recovery requires its original controller binding and observation")
+        raise ValueError("Retired host recovery requires its original controller binding and observation")
     task, _, path, digest = ledger.observation(Path(contract), value, blocker, "unavailable",
                                                 workflow=workflow, journal=journal, runtime=runtime,
                                                 verify_binding=True)
     if (task.get("phase_id") != identifier or task.get("repo") != diagnostic.get("repo")
-            or task.get("check_id") != "reviewer.host-executable" or task.get("boundary") != "before"
+            or task.get("check_id") != check_id or task.get("boundary") != "before"
             or dependency.get("path") != str(path) or dependency.get("sha256") != digest
             or retirement.get("path") != task.get("failure_path")):
-        raise ValueError("Reviewer recovery observation does not bind the retired operation")
+        raise ValueError("Host recovery observation does not bind the retired operation")
     marker = Path(retirement["path"])
     operations = Path(contract).parent / "operations"
     launch_path = operations / (identifier + "-worker-request.json")
     runtime.guard(contract, [marker, launch_path, operations / (identifier + "-worker-binding.json")])
     if workflow.guarded_sha(marker, value) != retirement.get("sha256"):
-        raise ValueError("Reviewer retirement evidence changed")
+        raise ValueError("Host retirement evidence changed")
     launch, _ = journal.read(launch_path)
     expected_binding = journal.worker_binding_record_hash(journal.worker_binding_record(identifier, binding))
     if not isinstance(launch, dict) or launch.get("worker_binding_sha256") != expected_binding:
-        raise ValueError("Reviewer retirement has no matching controller binding")
+        raise ValueError("Host retirement has no matching controller binding")
     original_deadline = journal.autonomous_deadline(str(contract))
     now = datetime.now(timezone.utc)
     if original_deadline is not None and original_deadline <= now:
@@ -794,7 +804,7 @@ def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journ
         directory = stack.enter_context(workflow.state.open_directory(run))
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if workflow.contract(str(contract)) != value:
-            raise ValueError("Contract changed during reviewer retirement verification")
+            raise ValueError("Contract changed during host retirement verification")
         workflow.require_slicer_work(str(contract), value)
         workflow.require(not workflow.guarded_exists(run / "setup-replacement.json", value),
                          "This setup run has been replaced")
@@ -804,14 +814,29 @@ def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journ
             verify_binding=True)
         if (confirmed != task or confirmed_path != path or confirmed_digest != digest
                 or workflow.guarded_sha(marker, value) != retirement["sha256"]):
-            raise ValueError("Reviewer recovery evidence changed during verification")
+            raise ValueError("Host recovery evidence changed during verification")
         ledger.probe.preflight(str(contract), blocker, task["argv"], task["cwd"], None, task["locks"],
                                task["deadline"], context=(workflow, journal, runtime, value))
+        if stage == "implementation":
+            adapter = ledger.probe.author_adapter(contract=contract, runtime=runtime)
+            counters = {}
+            adapter.declaration(Path(contract), value, task["repo"], Path(task["state_path"]), identifier, check_id,
+                                workflow=workflow, journal=journal, runtime=runtime, live=False,
+                                probe_argv=task["argv"], counters=counters)
+            projection_budget = diagnostic.get("budgets", {}).get("scope_reconciliation_retries", {})
+            spent = recorded.get("scope_reconciliation_retries_used") if isinstance(recorded, dict) else None
+            minimum = recorded.get("scope_reconciliation_retries_used_at_least") if isinstance(recorded, dict) else None
+            actual = counters["scope_reconciliation_retries_used"]
+            if ((spent is not None and (type(spent) is not int or spent != actual))
+                    or (minimum is not None and (type(minimum) is not int or minimum < 0 or minimum > actual))
+                    or (isinstance(projection_budget, dict) and projection_budget.get("used") is not None
+                        and projection_budget["used"] != actual)):
+                raise ValueError("Recorded scope-reconciliation budget conflicts with the original retry history")
     return {"path": str(marker), "sha256": retirement["sha256"], "blocker": blocker}
 
 
-def retired_reviewer_snapshot(contract, value, diagnostic, ledger, workflow, journal, runtime, *, bound):
-    """Audit the recovery ledger and retired reviewer as one serialized observation."""
+def retired_host_snapshot(contract, value, diagnostic, ledger, workflow, journal, runtime, *, bound, recorded=None):
+    """Audit the recovery ledger and selected retired host operation together."""
     operations = Path(contract).parent / "operations"
     lock_path = operations / "same-run-recovery.lock"
     try:
@@ -830,7 +855,8 @@ def retired_reviewer_snapshot(contract, value, diagnostic, ledger, workflow, jou
             entries = ledger.history(Path(contract), value, workflow=workflow, journal=journal, runtime=runtime,
                                      verify_binding=bound)
             try:
-                verified = verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime)
+                verifier = verify_retired_author if diagnostic.get("stage") == "implementation" else verify_retired_reviewer
+                verified = verifier(contract, value, diagnostic, ledger, workflow, journal, runtime, recorded=recorded)
                 ledger.verify_serialization_lock(directory, fd, lock_path.name)
                 return entries, verified, None
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -1067,12 +1093,12 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                 return after_id, journal.inspect(operations, after_id)
             candidate = (bound and operation_unavailable and
                          diagnostic.get("current_operation", {}).get("status") == "absent" and
-                         result.get("status") == "blocked" and diagnostic.get("stage") == "review" and
+                         result.get("status") == "blocked" and diagnostic.get("stage") in {"review", "implementation"} and
                          not diagnostic.get("active_operations") and not diagnostic.get("uncertain_operations"))
             if candidate:
                 try:
-                    entries, verified, error = retired_reviewer_snapshot(
-                        contract, value, diagnostic, ledger, workflow, journal, runtime, bound=bound)
+                    entries, verified, error = retired_host_snapshot(
+                        contract, value, diagnostic, ledger, workflow, journal, runtime, bound=bound, recorded=result)
                 except BlockingIOError:
                     diagnostic["budget_error"] = "Recovery history is being updated"
                     diagnostic["next_action"] = "observe"

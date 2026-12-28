@@ -270,7 +270,7 @@ checks that the controller and guard are inactive, preserves the existing deadli
 recorded correction. Its reason is an account of the correction; the check must actually pass on a later recheck.
 When controller evidence exists, unbound `recover-preflight` requires reconciliation. Legacy recovery without
 controller evidence retains its existing interface. Bound `resume` accepts the same four inputs after a recorded
-preflight correction, a confirmed unavailable pre-review/gates dependency correction, or a corrected retired reviewer
+preflight correction, a confirmed unavailable pre-review/gates dependency correction, or a corrected retired initial-author or reviewer
 host launch; it revalidates the original operation and correction before restarting the same controller. It can also
 resume observation of an orderly stopped integrated-slice attribution without starting a replacement worker when the
 original policy has no read exclusions. Uncertain or interrupted dispatches remain subject to reconciliation.
