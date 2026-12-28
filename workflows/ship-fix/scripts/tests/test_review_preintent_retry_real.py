@@ -42,7 +42,10 @@ class ReviewPreintentRetryTests(AgentReviewTests):
                   "phase_id": "auto-review-" + "a" * 64 + "-retry-1", "review_source_policy": "bound"}
         with self.assertRaisesRegex(ValueError, "requires a bound source"):
             recorder.phase_from_record("/tmp/run/contract.json", {**record, "review_source_policy": None}, "/tmp/out")
-        with patch.object(recorder, "_phase_from_record", side_effect=lambda *args, **kwargs: order.append("phase")):
+        def verify_phase(*args, **kwargs):
+            self.assertEqual(deadline, kwargs["recovery_deadline"])
+            order.append("phase")
+        with patch.object(recorder, "_phase_from_record", side_effect=verify_phase):
             recorder.phase_from_record("/tmp/run/contract.json", record, "/tmp/out")
         self.assertEqual(["repository", "boundary", "phase"], order)
 
@@ -375,6 +378,30 @@ class ReviewPreintentRetryTests(AgentReviewTests):
             self.assertFalse((self.run / "telemetry" / (identifier + "-retry-1-start.json")).exists())
         finally:
             os.close(worker_lock)
+        retry_id = identifier + "-retry-1"
+        retry_start = self.run / "telemetry" / (retry_id + "-start.json")
+        anchor, _ = autonomous_review.phase.review_anchor(Path(self.contract), "api", None)
+        phase_record = {**anchor, "review_source_policy": "bound", "phase_id": retry_id,
+                        "phase": "review", "event": "phase-start", "repo": "api",
+                        "at": datetime.now(timezone.utc).isoformat()}
+        expired_at_link = []
+
+        class ExpiredAtLink(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return original_deadline + timedelta(seconds=1)
+
+        clock = patch.object(workflow.phase_events, "datetime", ExpiredAtLink)
+        def expire_before_link():
+            expired_at_link.append(True)
+            clock.start()
+        try:
+            with self.assertRaisesRegex(ValueError, "Autonomous deadline expired"):
+                workflow.phase_from_record(self.contract, phase_record, str(retry_start), before_link=expire_before_link)
+        finally:
+            clock.stop()
+        self.assertEqual([True], expired_at_link)
+        self.assertFalse(retry_start.exists())
         result = {"status": "running"}
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
             result = autonomous_review.advance(*args)

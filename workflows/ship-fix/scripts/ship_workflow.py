@@ -4140,7 +4140,8 @@ def phase_from_flags(contract_path, out, *, phase_id, phase, event, repo=None, s
     return phase_from_record(contract_path, record, out)
 
 
-def phase_from_record(contract_path, record, out):
+def phase_from_record(contract_path, record, out, *, before_link=None, lock_deadline=None,
+                      use_environment_session=True):
     access = phase_events.PhaseAccess(
         bound=bound,
         check_related_budgets=check_related_budgets,
@@ -4170,7 +4171,8 @@ def phase_from_record(contract_path, record, out):
     recorder = phase_events.PhaseRecorder(state, _artifact_access, slicer, VERSION, END_REASONS, access,
                                          agent_implementation_proof_module.agent.operation_journal, repo_handoffs,
                                          failed_check_boundary)
-    return recorder.phase_from_record(contract_path, record, out)
+    return recorder.phase_from_record(contract_path, record, out, before_link=before_link, lock_deadline=lock_deadline,
+                                      use_environment_session=use_environment_session)
 
 
 def digest_access():

@@ -5,6 +5,7 @@ stage. Stopping the controller does not kill a running guarded operation.
 """
 
 from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack, contextmanager
 import fcntl
 import importlib.util
 import json
@@ -63,6 +64,131 @@ def deadline_elapsed(value):
         return True
 
 
+def unavailable_controller_status(reason, *, recorded=None):
+    result = {"status": "uncertain", "reason": reason, "reconciliation_required": True, "next_action": "observe",
+              "observation": {"status": "unavailable", "possibly_live": True}}
+    if recorded is not None:
+        if valid_controller_status(recorded):
+            result["last_result"] = recorded
+        else:
+            result["recorded_status_evidence"] = recorded
+    return result
+
+
+def missing_controller_lock_status(directory, reason):
+    try:
+        recorded = (journal.read_at(directory, "supervisor-status.json")[0]
+                    if journal.exists_at(directory, "supervisor-status.json") else None)
+    except (OSError, ValueError, TypeError):
+        recorded = None
+    return unavailable_controller_status(reason, recorded=recorded)
+
+
+def valid_controller_status(record):
+    """Reject malformed controller wrappers before they can authorize a restart."""
+    def valid_observation(observation):
+        for _ in range(64):
+            if observation is None:
+                return True
+            if not isinstance(observation, dict):
+                return False
+            if "possibly_live" in observation and type(observation["possibly_live"]) is not bool:
+                return False
+            for field in ("status", "binding_status"):
+                if field in observation and observation[field] is not None and not isinstance(observation[field], str):
+                    return False
+            process = observation.get("process")
+            if process is not None and (not isinstance(process, dict) or
+                    (process.get("status") is not None and not isinstance(process["status"], str))):
+                return False
+            observation = observation.get("observation")
+        return False
+
+    allowed = {"running", "stopping", "stopped", "interrupted", "uncertain", "blocked", "completed",
+               "initialized", "ready", "implemented", "edited-unverified", "preflight-blocked",
+               "pre-review-passed", "needs-fix", "reviewed", "reviewed-with-findings", "gates-passed",
+               "verified", "accepted", "slice-gate-passed", "handoff", "capped", "attributed", "observed",
+               "passed", "recorded", "prepared", "not-needed"}
+    for _ in range(64):
+        if not isinstance(record, dict) or not isinstance(record.get("status"), str) or record["status"] not in allowed:
+            return False
+        for field in ("reconciliation_required", "observation_only"):
+            if field in record and type(record[field]) is not bool:
+                return False
+        for field in ("stage", "repo", "slice_id", "phase_id", "next_action", "reason"):
+            if field in record and record[field] is not None and not isinstance(record[field], str):
+                return False
+        for field in ("observation", "dependency_observation", "previous_observation", "failed_check_observation",
+                      "dispatch_observation"):
+            if (field == "observation" and isinstance(record.get(field), str)
+                    and record.get("stage") in {"scenario-before", "scenario-after"}
+                    and record.get("scenario_observation") == record[field]
+                    and record[field] in {"reproduced", "not-reproduced", "unexpected-failure", "unavailable",
+                                          "interrupted", "failed", "unverified", "observed-success"}):
+                continue
+            if not valid_observation(record.get(field)):
+                return False
+        if "unresolved_operations" in record and (not isinstance(record["unresolved_operations"], list)
+                or not all(isinstance(item, dict) for item in record["unresolved_operations"])):
+            return False
+        if any(not valid_observation(item.get("observation")) for item in record.get("unresolved_operations", [])):
+            return False
+        if any(any(field in item and item[field] is not None and not isinstance(item[field], str)
+                   for field in ("operation", "error")) for item in record.get("unresolved_operations", [])):
+            return False
+        nested = record.get("last_result")
+        if nested is None:
+            return True
+        record = nested
+    return False
+
+
+def has_unresolved_attribution(record):
+    for _ in range(64):
+        if not isinstance(record, dict):
+            return False
+        if (record.get("stage") == "slice-check-attribution" and
+                (record.get("status") in {"running", "uncertain"} or record.get("observation_only") is True
+                 or record.get("reconciliation_required") is True)):
+            return True
+        record = record.get("last_result")
+    return True
+
+
+def has_unconfirmed_observation(record):
+    for depth in range(64):
+        if not isinstance(record, dict):
+            return False
+        if record.get("observation_only") is True or (depth > 0 and record.get("reconciliation_required") is True):
+            return True
+        if (record.get("status") in {"running", "uncertain"} and isinstance(record.get("phase_id"), str)
+                and not isinstance(record.get("observation"), dict)):
+            return True
+        if (isinstance(record.get("phase_id"), str) and record.get("reason") in {
+                "Scenario worker did not publish an intent; reconciliation is required",
+                "Static checker did not publish an intent; reconciliation is required"}):
+            return True
+        if (record.get("stage") in {"scenario-before", "scenario-after"}
+                and isinstance(record.get("observation"), str)):
+            return True
+        # A saved snapshot, even one labelled "finished" or "verified", is
+        # not a current observation under the original controller binding.
+        if any(isinstance(record.get(key), dict) for key in ("observation", "dependency_observation",
+               "previous_observation", "failed_check_observation", "dispatch_observation")):
+            return True
+        if record.get("unresolved_operations"):
+            return True
+        record = record.get("last_result")
+    return True
+
+
+def observed_operation_requires_reconciliation(record):
+    return {"status": "uncertain", "recorded_status": record["status"], "last_result": record,
+            "reason": "A recorded worker observation requires reconciliation before controller restart",
+            "reconciliation_required": True, "next_action": "observe",
+            "observation": {"status": "unavailable", "possibly_live": True}}
+
+
 def paths(contract, *, inherited_policy=(), expected_sha256=None):
     contract = Path(contract)
     if not contract.is_absolute() or contract.name != "contract.json":
@@ -75,14 +201,18 @@ def paths(contract, *, inherited_policy=(), expected_sha256=None):
     return directory
 
 
-def lock_file(directory, name):
-    fd = journal.descriptor_paths.open_shared_file(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    info = os.fstat(fd)
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) & 0o077):
+def lock_file(directory, name, *, create=True):
+    fd = (journal.descriptor_paths.open_shared_file(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+          if create else os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory))
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise ValueError("Invalid supervisor control file")
+        return fd
+    except BaseException:
         os.close(fd)
-        raise ValueError("Invalid supervisor control file")
-    return fd
+        raise
 
 
 def verify_controller_lock(directory, fd):
@@ -137,6 +267,57 @@ def verify_request_lock(directory, fd):
         raise ValueError("Supervisor request lock was replaced")
 
 
+def first_start_cancellation(parent, directory, contract, value, *, inherited_policy=(), expected_sha256=None):
+    """Verify a stop recorded while the first start still held its control lock."""
+    stop_path = directory / "supervisor-stop.json"
+    runtime.guard(contract, [stop_path], inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+    stop, stop_sha = journal.read_at(parent, stop_path.name)
+    name = "supervisor-first-cancelled-" + stop_sha + ".json"
+    runtime.guard(contract, [directory / name, directory / "supervisor-control.lock", directory / "scheduler-start.json"],
+                  inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+    record, _ = journal.read_at(parent, name)
+    control = os.stat("supervisor-control.lock", dir_fd=parent, follow_symlinks=False)
+    scheduler_sha = (journal.read_at(parent, "scheduler-start.json")[1]
+                     if journal.exists_at(parent, "scheduler-start.json") else None)
+    expected = {"schema_version": 1, "contract_sha256": workflow.guarded_sha(contract, value),
+                "stop_sha256": stop_sha, "scheduler_sha256": scheduler_sha,
+                "control_device": control.st_dev, "control_inode": control.st_ino}
+    if not isinstance(stop, dict) or not isinstance(stop.get("requested_at"), str) or record != expected:
+        raise ValueError("First-start cancellation cannot be verified")
+    return expected
+
+
+def record_first_start_cancellation(parent, directory, contract, value, request, control, *, inherited_policy=(), expected_sha256=None):
+    """Record that no controller was created while the first start held control."""
+    stop, stop_sha = journal.read_at(parent, "supervisor-stop.json")
+    if not isinstance(stop, dict) or not isinstance(stop.get("requested_at"), str):
+        raise ValueError("Invalid first-start stop request")
+    scheduler_sha = (journal.read_at(parent, "scheduler-start.json")[1]
+                     if journal.exists_at(parent, "scheduler-start.json") else None)
+    info = os.fstat(control)
+    record = {"schema_version": 1, "contract_sha256": workflow.guarded_sha(contract, value),
+              "stop_sha256": stop_sha, "scheduler_sha256": scheduler_sha,
+              "control_device": info.st_dev, "control_inode": info.st_ino}
+    name = "supervisor-first-cancelled-" + stop_sha + ".json"
+    runtime.guard(contract, [directory / name], inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+    def verify_cancel():
+        verify_request_lock(parent, request)
+        verify_control_lock(parent, control)
+        current_scheduler = (journal.read_at(parent, "scheduler-start.json")[1]
+                             if journal.exists_at(parent, "scheduler-start.json") else None)
+        if (journal.read_at(parent, "supervisor-stop.json")[1] != stop_sha or current_scheduler != scheduler_sha
+                or workflow.guarded_sha(contract, value) != record["contract_sha256"]
+                or any(journal.exists_at(parent, item) for item in
+                       ("supervisor.lock", "supervisor-status.json", "supervisor-config.json",
+                        "supervisor-guard-binding.json", "supervisor-guard.lock"))):
+            raise ValueError("First-start cancellation evidence changed")
+    journal.publish_at(parent, name, record,
+        guard=lambda item: runtime.guard(contract, [directory / item], inherited_policy=inherited_policy,
+                                         expected_sha256=expected_sha256), before_link=verify_cancel)
+    verify_cancel()
+    return {"status": "stopped", "reason": "Stop requested before controller creation", "stop_request_may_exist": True}
+
+
 def verify_guard_lock(directory, fd):
     named = os.stat("supervisor-guard.lock", dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
@@ -155,10 +336,48 @@ def verify_guard_lock(directory, fd):
                 raise ValueError("Supervisor guard lock was replaced")
 
 
-def publish_stop(parent, directory, contract):
+def legacy_guard_config(directory):
+    """Recognize configurations created before guard identity was recorded."""
+    if not journal.exists_at(directory, "supervisor-config.json"):
+        return False
+    config, _ = journal.read_at(directory, "supervisor-config.json")
+    return isinstance(config, dict) and "guard_device" not in config and "guard_inode" not in config
+
+
+def verify_guard_evidence(directory, *, config_exists, guard_bound, config_sha256, guard_sha256):
+    for name, exists, digest in (("supervisor-config.json", config_exists, config_sha256),
+                                 ("supervisor-guard-binding.json", guard_bound, guard_sha256)):
+        if journal.exists_at(directory, name) != exists:
+            raise ValueError("Supervisor guard evidence changed")
+        if exists and journal.read_at(directory, name)[1] != digest:
+            raise ValueError("Supervisor guard evidence changed")
+
+
+def verify_available_guard(directory, fd, *, config_exists, guard_bound, config_sha256, guard_sha256):
+    options = {"config_exists": config_exists, "guard_bound": guard_bound,
+               "config_sha256": config_sha256, "guard_sha256": guard_sha256}
+    verify_guard_evidence(directory, **options)
+    named = os.stat("supervisor-guard.lock", dir_fd=directory, follow_symlinks=False)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(named.st_mode) or not os.path.samestat(named, info):
+        raise ValueError("Supervisor guard lock was replaced")
+    if guard_bound:
+        verify_guard_lock(directory, fd)
+    elif config_exists:
+        config, _ = journal.read_at(directory, "supervisor-config.json")
+        if not isinstance(config, dict):
+            raise ValueError("Invalid supervisor configuration")
+        if "guard_device" in config or "guard_inode" in config:
+            if config.get("guard_device") != info.st_dev or config.get("guard_inode") != info.st_ino:
+                raise ValueError("Supervisor guard lock was replaced")
+    verify_guard_evidence(directory, **options)
+
+
+def publish_stop(parent, directory, contract, *, before_link=None):
     try:
+        options = {"before_link": before_link} if before_link is not None else {}
         journal.publish_at(parent, "supervisor-stop.json", {"requested_at": datetime.now(timezone.utc).isoformat()},
-                           guard=lambda name: runtime.guard(contract, [directory / name]))
+                           guard=lambda name: runtime.guard(contract, [directory / name]), **options)
     except FileExistsError:
         existing, _ = journal.read_at(parent, "supervisor-stop.json")
         if not isinstance(existing, dict) or not isinstance(existing.get("requested_at"), str):
@@ -194,12 +413,59 @@ def retain_unresolved_attribution(directory, record):
     return {**record, "last_result": previous, "reconciliation_required": True, "next_action": "observe"}
 
 
+def observe_controller_launch(parent, directory, contract, value, *, inherited_policy=(), expected_sha256=None):
+    """Check the last recorded launch without creating history or dispatching work."""
+    launch_dir = directory / "supervisor-launch"
+    module = Path(__file__).with_name("controller_launch_fence.py")
+    runtime.guard(contract, [launch_dir, module], inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+    policies = workflow.read_policy(value)
+    workflow.state.guard_excluded_paths(launch_dir, policies, scope=True, pinned=bool(policies))
+    if not workflow.guarded_exists(launch_dir, value):
+        return {"status": "absent"}
+    config, config_sha = journal.read_at(parent, "supervisor-config.json")
+    if (not isinstance(config, dict) or config.get("contract_sha256") != workflow.guarded_sha(contract, value)
+            or (expected_sha256 is not None and config.get("contract_sha256") != expected_sha256)):
+        raise ValueError("Controller configuration does not bind its launch history")
+    deadline = journal.autonomous_deadline(str(contract))
+    if deadline is None:
+        raise ValueError("Controller launch history has no original deadline")
+    status_record, status_sha = (journal.read_at(parent, "supervisor-status.json")
+                                 if journal.exists_at(parent, "supervisor-status.json") else (None, None))
+    fence = load("controller_launch_fence")
+    result = fence.observe(launch_dir, workflow=workflow, journal=journal,
+        guard=lambda name: runtime.guard(contract, [launch_dir / name], inherited_policy=inherited_policy,
+                                        expected_sha256=expected_sha256),
+        contract_sha256=config["contract_sha256"], config_sha256=config_sha,
+        deadline_at=deadline.isoformat(), status_sha256=status_sha)
+    if result.get("status") == "failed":
+        recovery = result.get("recovery")
+        if not isinstance(recovery, dict) or set(recovery) != {"status", "path", "sha256", "used", "limit"}:
+            raise ValueError("Failed launch has no auditable retry budget")
+        path = Path(recovery["path"])
+        root = directory / "controller-recovery"
+        if not path.is_absolute() or not path.is_relative_to(root):
+            raise ValueError("Failed launch retry evidence has an invalid path")
+        runtime.guard(contract, [path], inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+        attempt, digest = journal.read(path)
+        limit = value.get("autonomy", {}).get("technical_retries")
+        number = attempt.get("attempt") if isinstance(attempt, dict) else None
+        if (digest != recovery["sha256"] or type(number) is not int or type(limit) is not int
+                or attempt.get("event_key") != result["intent_sha256"] or attempt.get("contract_sha256") != config["contract_sha256"]
+                or recovery["limit"] != limit or recovery["used"] != min(number, limit)
+                or recovery["status"] != ("running" if number <= limit else "blocked")):
+            raise ValueError("Failed launch retry budget changed")
+    return result
+
+
 def start(project_root, contract_path, host, executable, *, expected_status=None, expected_contract_sha256=None,
-          inherited_policy=()):
+          inherited_policy=(), expected_config_sha256=None):
     """Start one detached controller for an already prepared autonomous contract."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or host not in {"codex", "claude"} or not Path(executable).is_absolute():
         raise ValueError("Supervisor requires an absolute project and executable and an identified host")
+    if expected_config_sha256 is not None and (not isinstance(expected_config_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is None or expected_contract_sha256 is None):
+        raise ValueError("Controller resume requires the original contract and configuration hashes")
     directory = paths(contract, inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     guard = Path(__file__).resolve().with_name("supervisor_guard.py")
     emergency = Path(__file__).resolve().with_name("supervisor_emergency_guard.py")
@@ -217,27 +483,163 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
     with workflow.state.open_directory(directory, create=True) as parent:
         request = acquire_request_lock(parent)
         try:
-            control = lock_file(parent, "supervisor-control.lock")
+            control_exists = journal.exists_at(parent, "supervisor-control.lock")
+            saved_control = any(journal.exists_at(parent, name) for name in
+                                ("supervisor-status.json", "supervisor-config.json", "supervisor-guard-binding.json",
+                                 "supervisor-guard.lock", "supervisor.lock", "supervisor-stop.json"))
+            if not control_exists and saved_control:
+                os.close(request)
+                return missing_controller_lock_status(parent, "Supervisor control lock is missing; start requires reconciliation")
+            control = lock_file(parent, "supervisor-control.lock", create=not control_exists)
+        except (OSError, ValueError, TypeError):
+            os.close(request)
+            return missing_controller_lock_status(parent, "Supervisor control lock cannot be verified; start requires reconciliation")
         except BaseException:
             os.close(request)
             raise
         try:
-            verify_control_lock(parent, control)
+            try:
+                verify_control_lock(parent, control)
+            except (OSError, ValueError, TypeError):
+                return missing_controller_lock_status(parent, "Supervisor control lock changed; start requires reconciliation")
             try:
                 fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ValueError("Supervisor is already running") from error
-            verify_control_lock(parent, control)
             try:
-                lock = lock_file(parent, "supervisor.lock")
+                verify_control_lock(parent, control)
+            except (OSError, ValueError, TypeError):
+                return missing_controller_lock_status(parent, "Supervisor control lock changed; start requires reconciliation")
+            try:
+                controller_exists = journal.exists_at(parent, "supervisor.lock")
+                prevalidated_first_start = False
+                if not controller_exists:
+                    try:
+                        status_exists = journal.exists_at(parent, "supervisor-status.json")
+                        config_exists = journal.exists_at(parent, "supervisor-config.json")
+                        guard_bound = journal.exists_at(parent, "supervisor-guard-binding.json")
+                        guard_exists = journal.exists_at(parent, "supervisor-guard.lock")
+                        stop_exists = journal.exists_at(parent, "supervisor-stop.json")
+                        if stop_exists and not (status_exists or config_exists or guard_bound or guard_exists):
+                            first_start_cancellation(parent, directory, contract, value,
+                                inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                            os.unlink("supervisor-stop.json", dir_fd=parent)
+                            stop_exists = False
+                        if status_exists or config_exists or guard_bound or guard_exists or stop_exists:
+                            recorded = journal.read_at(parent, "supervisor-status.json")[0] if status_exists else None
+                            return unavailable_controller_status("Saved supervisor lock is missing; operation requires reconciliation",
+                                                                 recorded=recorded)
+                    except (OSError, ValueError, TypeError) as error:
+                        return unavailable_controller_status("Saved supervisor evidence is unreadable: " + str(error))
+                    # Keep the control lock but release the short request lock
+                    # while validating a first start, so stop can record intent.
+                    os.close(request)
+                    request = None
+                    try:
+                        initial_deadline = schedule.binding(contract, value, datetime.now(timezone.utc),
+                                                            inherited_policy=inherited_policy,
+                                                            expected_contract_sha256=expected_contract_sha256)
+                        if datetime.now(timezone.utc) >= initial_deadline:
+                            raise ValueError("Autonomous deadline reached")
+                        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+                            raise ValueError("Selected host executable is missing or not executable")
+                        schedule.review.ensure_models(project, contract, host, inherited_policy=inherited_policy,
+                                                      expected_contract_sha256=expected_contract_sha256)
+                    except Exception:
+                        request = acquire_request_lock(parent)
+                        verify_request_lock(parent, request)
+                        verify_control_lock(parent, control)
+                        if journal.exists_at(parent, "supervisor-stop.json"):
+                            return record_first_start_cancellation(parent, directory, contract, value, request, control,
+                                inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                        raise
+                    request = acquire_request_lock(parent)
+                    verify_request_lock(parent, request)
+                    verify_control_lock(parent, control)
+                    if (journal.exists_at(parent, "supervisor-stop.json") and not any(journal.exists_at(parent, name) for name in
+                            ("supervisor.lock", "supervisor-status.json", "supervisor-config.json",
+                             "supervisor-guard-binding.json", "supervisor-guard.lock"))):
+                        return record_first_start_cancellation(parent, directory, contract, value, request, control,
+                            inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                    if any(journal.exists_at(parent, name) for name in
+                           ("supervisor.lock", "supervisor-status.json", "supervisor-config.json",
+                            "supervisor-guard-binding.json", "supervisor-guard.lock", "supervisor-stop.json")):
+                        return missing_controller_lock_status(parent, "Controller evidence changed before first start; reconciliation is required")
+                    prevalidated_first_start = True
                 try:
-                    verify_controller_lock(parent, lock)
+                    lock = (lock_file(parent, "supervisor.lock", create=False) if controller_exists
+                            else lock_file(parent, "supervisor.lock"))
+                except FileNotFoundError:
+                    return missing_controller_lock_status(parent, "Saved supervisor lock disappeared; operation requires reconciliation")
+                except OSError:
+                    return missing_controller_lock_status(parent, "Supervisor lock cannot be opened; operation requires reconciliation")
+                except ValueError:
+                    if controller_exists:
+                        return missing_controller_lock_status(parent, "Saved supervisor lock is invalid; operation requires reconciliation")
+                    raise
+                guard_anchor = None
+                try:
+                    try:
+                        verify_controller_lock(parent, lock)
+                    except (OSError, ValueError, TypeError):
+                        os.close(lock)
+                        return missing_controller_lock_status(parent, "Saved supervisor lock changed; operation requires reconciliation")
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as error:
                         raise ValueError("Supervisor is already running") from error
-                    if journal.exists_at(parent, "supervisor-status.json"):
-                        saved, _ = journal.read_at(parent, "supervisor-status.json")
+                    try:
+                        status_exists = journal.exists_at(parent, "supervisor-status.json")
+                    except (OSError, ValueError, TypeError) as error:
+                        os.close(lock)
+                        return unavailable_controller_status("Saved controller status is unreadable: " + str(error))
+                    try:
+                        config_exists = journal.exists_at(parent, "supervisor-config.json")
+                    except (OSError, ValueError, TypeError) as error:
+                        os.close(lock)
+                        return unavailable_controller_status("Saved controller configuration is unreadable: " + str(error))
+                    if not status_exists and config_exists:
+                        try:
+                            launch = observe_controller_launch(parent, directory, contract, value,
+                                inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                        except (OSError, ValueError, TypeError, KeyError):
+                            launch = {"status": "uncertain"}
+                        if launch.get("status") not in {"cancelled", "failed"}:
+                            os.close(lock)
+                            return unavailable_controller_status("Saved controller status is missing; operation requires reconciliation")
+                        if launch.get("status") == "failed" and launch["recovery"]["status"] != "running":
+                            os.close(lock)
+                            return {"status": "blocked", "reason": "Controller launch retry budget exhausted",
+                                    "next_action": "inspect-evidence", "launch_observation": launch}
+                    saved = None
+                    preflight_resume = False
+                    dependency_resume = False
+                    if status_exists:
+                        try:
+                            saved, _ = journal.read_at(parent, "supervisor-status.json")
+                        except (OSError, ValueError, TypeError) as error:
+                            os.close(lock)
+                            return unavailable_controller_status("Saved controller status is unreadable: " + str(error))
+                        if not valid_controller_status(saved):
+                            os.close(lock)
+                            return unavailable_controller_status("Saved controller status is invalid; operation requires reconciliation",
+                                                                 recorded=saved)
+                        if has_unresolved_attribution(saved):
+                            os.close(lock)
+                            return {**saved, "status": "uncertain", "recorded_status": saved["status"],
+                                    "last_result": saved,
+                                    "observation": {"status": "unavailable", "possibly_live": True},
+                                    "reconciliation_required": True, "next_action": "observe",
+                                    "reason": "Attribution resume requires the original controller policy binding"}
+                        preflight_resume = (expected_config_sha256 is not None and saved.get("status") == "blocked"
+                            and saved.get("stage") == "preflight" and saved.get("phase_status") == "failed"
+                            and isinstance(saved.get("phase_id"), str) and isinstance(saved.get("repo"), str))
+                        dependency_resume = (expected_config_sha256 is not None and saved.get("status") == "blocked"
+                            and saved.get("stage") in {"pre-review", "gates"}
+                            and saved.get("reason") == "Declared check dependency is unavailable")
+                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume):
+                            os.close(lock)
+                            return observed_operation_requires_reconciliation(saved)
                         if isinstance(saved, dict) and saved.get("reconciliation_required") is True:
                             os.close(lock)
                             return saved
@@ -254,18 +656,60 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     if expected_status is not None:
                         previous = (expected_status.get("last_result") if expected_status.get("status") == "interrupted"
                                     else None if expected_status.get("status") == "not-started" else expected_status)
-                        current = (journal.read_at(parent, "supervisor-status.json")[0]
-                                   if journal.exists_at(parent, "supervisor-status.json") else None)
-                        if current != previous:
+                        try:
+                            current_exists = journal.exists_at(parent, "supervisor-status.json")
+                            current = journal.read_at(parent, "supervisor-status.json")[0] if current_exists else None
+                        except (OSError, ValueError, TypeError):
                             os.close(lock)
-                            if isinstance(current, dict) and current.get("status") in {"blocked", "stopped", "completed"}:
-                                return current
+                            return unavailable_controller_status("Changed controller status is unreadable; operation requires reconciliation",
+                                                                 recorded=saved)
+                        if current_exists != status_exists or current != previous or current != saved:
+                            os.close(lock)
+                            if isinstance(current, dict):
+                                if not valid_controller_status(current):
+                                    return {**unavailable_controller_status("Changed controller status is invalid; operation requires reconciliation",
+                                                                            recorded=current),
+                                            "previous_status_evidence": saved}
+                                if has_unresolved_attribution(current) or has_unconfirmed_observation(current):
+                                    return {**observed_operation_requires_reconciliation(current),
+                                            "previous_status_evidence": saved}
+                                if current.get("reconciliation_required") is True or current.get("observation_only") is True:
+                                    return {**unavailable_controller_status("Changed controller status requires reconciliation",
+                                                                            recorded=current),
+                                            "previous_status_evidence": saved}
+                                if current.get("status") in {"blocked", "stopped", "completed"}:
+                                    return {**unavailable_controller_status("Controller status changed; guard requires reconciliation",
+                                                                            recorded=current),
+                                            "previous_status_evidence": saved}
                             return {"status": "uncertain", "reason": "Controller status changed before start",
-                                    "last_result": current}
+                                    "reconciliation_required": True, "next_action": "observe",
+                                    "last_result": saved, "current_status_evidence": current, "current_status_exists": current_exists,
+                                    "expected_status_evidence": expected_status}
                     if (expected_contract_sha256 is not None
                             and workflow.guarded_sha(contract, value) != expected_contract_sha256):
                         raise ValueError("Bootstrap target contract changed before controller start")
-                    guard_lock = lock_file(parent, "supervisor-guard.lock")
+                    def guard_failure(reason):
+                        if saved is not None:
+                            return unavailable_controller_status(reason, recorded=saved)
+                        return missing_controller_lock_status(parent, reason)
+                    try:
+                        guard_exists = journal.exists_at(parent, "supervisor-guard.lock")
+                        guard_bound = journal.exists_at(parent, "supervisor-guard-binding.json")
+                        controller_saved = status_exists or journal.exists_at(parent, "supervisor-config.json")
+                    except (OSError, ValueError, TypeError):
+                        os.close(lock)
+                        return guard_failure("Supervisor guard evidence is unreadable; start requires reconciliation")
+                    if controller_saved and not guard_bound and not legacy_guard_config(parent):
+                        os.close(lock)
+                        return guard_failure("Original supervisor guard binding is missing; start requires reconciliation")
+                    if not guard_exists and (controller_exists or controller_saved or guard_bound):
+                        os.close(lock)
+                        return guard_failure("Supervisor guard lock is missing; start requires reconciliation")
+                    try:
+                        guard_lock = lock_file(parent, "supervisor-guard.lock", create=not guard_exists)
+                    except (OSError, ValueError):
+                        os.close(lock)
+                        return guard_failure("Supervisor guard lock cannot be verified; start requires reconciliation")
                     try:
                         try:
                             fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -280,16 +724,103 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                                                  expected_sha256=expected_contract_sha256))
                         except FileExistsError:
                             verify_guard_lock(parent, guard_lock)
+                        try:
+                            guard_anchor = lock_file(parent, "supervisor-guard.lock", create=False)
+                            verify_guard_lock(parent, guard_anchor)
+                            if not os.path.samestat(os.fstat(guard_lock), os.fstat(guard_anchor)):
+                                raise ValueError("Supervisor guard lock changed")
+                        except (OSError, ValueError, TypeError):
+                            if guard_anchor is not None:
+                                os.close(guard_anchor)
+                                guard_anchor = None
+                            os.close(lock)
+                            return guard_failure("Supervisor guard lock changed; start requires reconciliation")
                     finally:
                         os.close(guard_lock)
+                    def verify_preflight_resume():
+                        if not (preflight_resume or dependency_resume):
+                            return
+                        verify_request_lock(parent, request)
+                        verify_control_lock(parent, control)
+                        verify_controller_lock(parent, lock)
+                        verify_guard_lock(parent, guard_anchor)
+                        current_config, current_config_hash = journal.read_at(parent, "supervisor-config.json")
+                        current_status, _ = journal.read_at(parent, "supervisor-status.json")
+                        if (current_config_hash != expected_config_sha256 or not isinstance(current_config, dict)
+                                or current_config.get("contract_sha256") != expected_contract_sha256
+                                or current_config.get("project_root") != str(project) or current_status != saved
+                                or journal.exists_at(parent, "supervisor-stop.json")):
+                            raise ValueError("Original controller selection or stop request changed")
+                        with runtime.state.controller_binding.scope(contract, inherited_policy, expected_contract_sha256):
+                            if dependency_resume:
+                                diagnosis = load("status_diagnosis")
+                                ledger = load("recovery_ledger")
+                                with diagnosis.observe_bound_unavailable_check(project, contract, value, saved, ledger,
+                                        workflow=workflow, journal=journal, runtime=runtime) as (_, verify):
+                                    verify()
+                                    entries = ledger.history(contract, value, workflow=workflow, journal=journal,
+                                                             runtime=runtime, verify_binding=True)
+                                    matching = [entry for entry in entries if entry[0]["blocker"] == saved.get("blocker")]
+                                    if (not matching or any(entry[3] is None for entry in entries)
+                                            or matching[-1][3].get("status") != "available"):
+                                        raise ValueError("Dependency correction is not confirmed available")
+                                    verify()
+                                return
+                            launch_path = directory / (saved["phase_id"] + "-worker-request.json")
+                            runtime.guard(contract, [launch_path], inherited_policy=inherited_policy,
+                                          expected_sha256=expected_contract_sha256)
+                            launch, _ = journal.read(launch_path)
+                            prior = saved.get("observation")
+                            intent = prior.get("intent") if isinstance(prior, dict) else None
+                            historical = (isinstance(launch, dict) and isinstance(intent, dict)
+                                and "worker_binding_sha256" not in launch and "worker_lock_sha256" not in launch
+                                and "worker_binding_sha256" not in intent and not intent.get("binding_handoff_required"))
+                            if historical:
+                                runtime.guard(contract, [directory / (saved["phase_id"] + suffix) for suffix in
+                                    (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr")],
+                                    inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                            observed = (journal.inspect(directory, saved["phase_id"]) if historical
+                                        else journal.inspect_current(directory, saved["phase_id"]))
+                            if observed != saved.get("observation") or observed.get("status") != "finished":
+                                raise ValueError("Original preflight worker is not confirmed complete")
+                            result = schedule.gates.record_preflight_recovery(project, contract, saved["repo"],
+                                "Resume recorded recovery", inherited_policy=inherited_policy,
+                                expected_contract_sha256=expected_contract_sha256, rejoin_only=True,
+                                host_verifier=lambda: verify_request_lock(parent, request))
+                            marker, _ = journal.read(Path(result["recovery_path"]))
+                            if not isinstance(marker, dict) or marker.get("prior_phase") != saved["phase_id"]:
+                                raise ValueError("Preflight recovery names a different failed operation")
+                    try:
+                        verify_preflight_resume()
+                    except (OSError, ValueError, TypeError, KeyError) as error:
+                        if guard_anchor is not None:
+                            os.close(guard_anchor)
+                            guard_anchor = None
+                        os.close(lock)
+                        return {**observed_operation_requires_reconciliation(saved), "reason": str(error)}
                     if journal.exists_at(parent, "supervisor-stop.json"):
+                        try:
+                            launch = observe_controller_launch(parent, directory, contract, value,
+                                inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                            if launch.get("status") == "uncertain":
+                                raise ValueError(launch["reason"])
+                        except (OSError, ValueError, TypeError, KeyError) as error:
+                            if guard_anchor is not None:
+                                os.close(guard_anchor)
+                                guard_anchor = None
+                            os.close(lock)
+                            return {**unavailable_controller_status("Controller launch requires reconciliation: " + str(error),
+                                                                    recorded=saved), "stop_request_may_exist": True}
                         os.unlink("supervisor-stop.json", dir_fd=parent)
                     verify_request_lock(parent, request)
                 except BaseException:
+                    if guard_anchor is not None:
+                        os.close(guard_anchor)
                     os.close(lock)
                     raise
             finally:
-                os.close(request)
+                if request is not None:
+                    os.close(request)
                 request = None
             try:
                 history = load("supervisor_guard_recovery").inspect(contract, expected_contract_sha256 or workflow.guarded_sha(contract, value),
@@ -300,7 +831,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                             expected_contract_sha256=expected_contract_sha256)
                 if datetime.now(timezone.utc) >= deadline:
                     raise ValueError("Autonomous deadline reached")
-                if not journal.exists_at(parent, "supervisor-config.json"):
+                if not journal.exists_at(parent, "supervisor-config.json") and not prevalidated_first_start:
                     if not Path(executable).is_file() or not os.access(executable, os.X_OK):
                         raise ValueError("Selected host executable is missing or not executable")
                     schedule.review.ensure_models(project, contract, host, inherited_policy=inherited_policy,
@@ -323,26 +854,196 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     if existing not in (config, legacy):
                         raise ValueError("Supervisor configuration differs from the original run")
                     config = existing
-                runtime.guard(contract, [directory / "supervisor-stderr"], inherited_policy=inherited_policy,
+                stored_config, config_sha256 = journal.read_at(parent, "supervisor-config.json")
+                if stored_config != config or (expected_config_sha256 is not None and config_sha256 != expected_config_sha256):
+                    return unavailable_controller_status("Supervisor configuration changed before launch; operation requires reconciliation",
+                                                         recorded=saved)
+                # Record the launch before creating a child. If process creation or
+                # its response is lost, the next request must reconcile this intent.
+                request = acquire_request_lock(parent)
+                verify_request_lock(parent, request)
+                launch_dir = directory / "supervisor-launch"
+                launch_module = Path(__file__).with_name("controller_launch_fence.py")
+                runtime.guard(contract, [launch_dir, launch_module], inherited_policy=inherited_policy,
                               expected_sha256=expected_contract_sha256)
-                log = lock_file(parent, "supervisor-stderr")
+                policies = workflow.read_policy(value)
+                workflow.state.guard_excluded_paths(launch_dir, policies, scope=True, pinned=bool(policies))
+                fence = load("controller_launch_fence")
+                status_sha256 = journal.read_at(parent, "supervisor-status.json")[1] if status_exists else None
+                def verify_launch(*, check_status, check_request=True, allow_stop=False, check_deadline=True):
+                    if check_request:
+                        verify_request_lock(parent, request)
+                    verify_controller_lock(parent, lock)
+                    verify_control_lock(parent, control)
+                    verify_guard_lock(parent, guard_anchor)
+                    current_config, current_hash = journal.read_at(parent, "supervisor-config.json")
+                    if (current_config != config or current_hash != config_sha256
+                            or (not allow_stop and journal.exists_at(parent, "supervisor-stop.json"))):
+                        raise ValueError("Controller configuration or stop request changed during launch")
+                    if check_status:
+                        present = journal.exists_at(parent, "supervisor-status.json")
+                        current, digest = journal.read_at(parent, "supervisor-status.json") if present else (None, None)
+                        if present != status_exists or current != saved or digest != status_sha256:
+                            raise ValueError("Controller status changed before launch")
+                        verify_preflight_resume()
+                    if check_deadline and datetime.now(timezone.utc) >= deadline:
+                        raise ValueError("Autonomous deadline reached before controller launch")
+                def guard_launch(name):
+                    runtime.guard(contract, [launch_dir / name], inherited_policy=inherited_policy,
+                                  expected_sha256=expected_contract_sha256)
+                try:
+                    last_launch = observe_controller_launch(parent, directory, contract, value,
+                        inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                    if last_launch.get("status") == "failed" and last_launch["recovery"]["status"] != "running":
+                        return {"status": "blocked", "reason": "Controller launch retry budget exhausted",
+                                "next_action": "inspect-evidence", "launch_observation": last_launch,
+                                "controller_retries_used": last_launch["recovery"]["used"],
+                                "controller_retries_limit": last_launch["recovery"]["limit"]}
+                    if journal.exists_at(parent, "supervisor-stop.json"):
+                        reference = fence.reserve(launch_dir, workflow=workflow, journal=journal,
+                            guard=guard_launch, verify=lambda: verify_launch(check_status=False, allow_stop=True,
+                                                                            check_deadline=False),
+                            contract_sha256=config["contract_sha256"], config_sha256=config_sha256,
+                            deadline_at=deadline.isoformat(), status_sha256=status_sha256)
+                        fence.confirm(launch_dir, reference, None, workflow=workflow, journal=journal,
+                            guard=guard_launch, verify=lambda: verify_launch(check_status=False, allow_stop=True,
+                                                                            check_deadline=False), outcome="cancelled")
+                        return {"status": "stopped", "reason": "Stop requested before controller dispatch",
+                                "stop_request_may_exist": True, "controller_config_sha256": config_sha256}
+                    launch_reference = fence.reserve(launch_dir, workflow=workflow, journal=journal,
+                        guard=guard_launch, verify=lambda: verify_launch(check_status=True),
+                        contract_sha256=config["contract_sha256"], config_sha256=config_sha256,
+                        deadline_at=deadline.isoformat(), status_sha256=status_sha256,
+                        reconcile=bool(preflight_resume or dependency_resume))
+                except (OSError, ValueError, TypeError) as error:
+                    return unavailable_controller_status("Controller launch requires reconciliation: " + str(error),
+                                                         recorded=saved)
+                def record_failed_launch(error):
+                    nonlocal request
+                    try:
+                        if request is None:
+                            request = acquire_request_lock(parent)
+                        verify_launch(check_status=False, allow_stop=True, check_deadline=False)
+                        recovery_module = Path(__file__).with_name("controller_recovery.py")
+                        runtime.guard(contract, [recovery_module], inherited_policy=inherited_policy,
+                                      expected_sha256=expected_contract_sha256)
+                        budget = load("controller_recovery").record(contract, config["contract_sha256"], error,
+                            workflow=workflow, journal=journal, runtime=runtime,
+                            event_key=launch_reference["intent_sha256"], inherited_policy=inherited_policy)
+                        recovery_path = Path(budget["controller_recovery_path"])
+                        recovery = {"status": budget["status"], "path": str(recovery_path),
+                                    "sha256": workflow.guarded_sha(recovery_path, value),
+                                    "used": budget["controller_retries_used"], "limit": budget["controller_retries_limit"]}
+                        fence.confirm(launch_dir, launch_reference, None, workflow=workflow, journal=journal,
+                            guard=guard_launch, verify=lambda: verify_launch(check_status=False, allow_stop=True,
+                                                                            check_deadline=False), outcome="failed", recovery=recovery)
+                    except (OSError, ValueError, TypeError, TimeoutError) as confirmation_error:
+                        return unavailable_controller_status("Failed controller launch requires reconciliation: " + str(confirmation_error),
+                                                             recorded=saved)
+                    return {"status": "blocked", "reason": "Controller could not be started: " + str(error),
+                            "next_action": "resume" if recovery["status"] == "running" else "inspect-evidence",
+                            "controller_retries_used": recovery["used"], "controller_retries_limit": recovery["limit"],
+                            "controller_recovery_path": recovery["path"], "controller_config_sha256": config_sha256}
+                try:
+                    runtime.guard(contract, [directory / "supervisor-stderr"], inherited_policy=inherited_policy,
+                                  expected_sha256=expected_contract_sha256)
+                    log = lock_file(parent, "supervisor-stderr")
+                except (OSError, ValueError) as error:
+                    return record_failed_launch(error)
                 try:
                     os.lseek(log, 0, os.SEEK_END)
-                    process = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
-                                                "--worker", str(lock)], stdin=subprocess.PIPE,
-                                               stdout=subprocess.DEVNULL, stderr=log, start_new_session=True,
-                                               pass_fds=(lock,))
+                    try:
+                        verify_controller_lock(parent, lock)
+                        verify_control_lock(parent, control)
+                        verify_guard_lock(parent, guard_anchor)
+                    except (OSError, ValueError, TypeError):
+                        return unavailable_controller_status("Supervisor lock changed before launch; operation requires reconciliation",
+                                                             recorded=saved)
+                    try:
+                        current_exists = journal.exists_at(parent, "supervisor-status.json")
+                        current = journal.read_at(parent, "supervisor-status.json")[0] if current_exists else None
+                    except (OSError, ValueError, TypeError):
+                        return unavailable_controller_status("Controller status is unreadable before launch; operation requires reconciliation",
+                                                             recorded=saved)
+                    if current_exists != status_exists or current != saved or (current_exists and not valid_controller_status(current)):
+                        return {**unavailable_controller_status("Controller status changed before launch; operation requires reconciliation",
+                                                                recorded=saved), "current_status_evidence": current,
+                                "current_status_exists": current_exists}
+                    if datetime.now(timezone.utc) >= deadline:
+                        raise ValueError("Autonomous deadline reached before controller launch")
+                    verify_launch(check_status=True)
+                    os.close(request)
+                    request = None
+                    try:
+                        process = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                                                    "--worker", str(lock)], stdin=subprocess.PIPE,
+                                                   stdout=subprocess.DEVNULL, stderr=log, start_new_session=True,
+                                                   pass_fds=(lock,))
+                    except OSError as error:
+                        if error.errno is None:
+                            raise
+                        return record_failed_launch(error)
                 finally:
                     os.close(log)
                 try:
+                    # The child reads its configuration before doing work. Stop
+                    # may be recorded while Popen is in progress; do not deliver
+                    # the configuration if that happened.
+                    request = acquire_request_lock(parent)
+                    verify_request_lock(parent, request)
+                    if journal.exists_at(parent, "supervisor-stop.json"):
+                        try:
+                            process.stdin.close()
+                            try:
+                                process.terminate()
+                            except ProcessLookupError:
+                                pass
+                            try:
+                                process.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait(timeout=5)
+                            fence.confirm(launch_dir, launch_reference, process.pid, workflow=workflow, journal=journal,
+                                guard=guard_launch, verify=lambda: verify_launch(check_status=False, allow_stop=True,
+                                                                                check_deadline=False), outcome="cancelled")
+                        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as error:
+                            return {**unavailable_controller_status("Stopped launch requires reconciliation: " + str(error),
+                                                                    recorded=saved), "pid": process.pid}
+                        return {"status": "stopped", "reason": "Stop requested before controller dispatch",
+                                "stop_request_may_exist": True, "controller_config_sha256": config_sha256}
                     payload = {"config": config, "inherited_policy": inherited_policy} if inherited_policy else config
                     process.stdin.write(json.dumps(payload).encode())
                     process.stdin.close()
                     threading.Thread(target=process.wait, daemon=True).start()
                 except BaseException:
-                    process.terminate()
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
                     process.wait()
                     raise
+                finally:
+                    if request is not None:
+                        os.close(request)
+                        request = None
+                try:
+                    fence.confirm(launch_dir, launch_reference, process.pid, workflow=workflow, journal=journal,
+                                  guard=guard_launch, verify=lambda: verify_launch(check_status=False, check_request=False,
+                                                                                 allow_stop=True, check_deadline=False))
+                except (OSError, ValueError, TypeError) as error:
+                    return {**unavailable_controller_status("Controller launch confirmation requires reconciliation: " + str(error),
+                                                            recorded=saved), "pid": process.pid}
+                try:
+                    verify_controller_lock(parent, lock)
+                    verify_control_lock(parent, control)
+                    verify_guard_lock(parent, guard_anchor)
+                    current_config, current_config_sha256 = journal.read_at(parent, "supervisor-config.json")
+                    if current_config != config or current_config_sha256 != config_sha256:
+                        raise ValueError("Supervisor configuration changed during launch")
+                except (OSError, ValueError, TypeError):
+                    return {**unavailable_controller_status("Supervisor lock changed after launch; operation requires reconciliation",
+                                                            recorded=saved),
+                            "pid": process.pid}
                 if expected_contract_sha256 is not None:
                     try:
                         runtime.guard(contract, [], inherited_policy=inherited_policy,
@@ -350,8 +1051,22 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     except (OSError, ValueError) as error:
                         return {"status": "uncertain", "pid": process.pid,
                                 "reason": "Controller was launched but its contract binding needs reconciliation: " + str(error)}
-                return {"status": "running", "pid": process.pid, "deadline_at": deadline.isoformat()}
+                try:
+                    verify_controller_lock(parent, lock)
+                    verify_control_lock(parent, control)
+                    verify_guard_lock(parent, guard_anchor)
+                    current_config, current_config_sha256 = journal.read_at(parent, "supervisor-config.json")
+                    if current_config != config or current_config_sha256 != config_sha256:
+                        raise ValueError("Supervisor configuration changed before launch response")
+                except (OSError, ValueError, TypeError):
+                    return {**unavailable_controller_status("Supervisor lock changed before launch response; operation requires reconciliation",
+                                                            recorded=saved), "pid": process.pid}
+                return {"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
+                        "pid": process.pid, "deadline_at": deadline.isoformat(),
+                        "controller_config_sha256": config_sha256}
             finally:
+                if guard_anchor is not None:
+                    os.close(guard_anchor)
                 os.close(lock)
         finally:
             if request is not None:
@@ -364,33 +1079,215 @@ def stop(contract_path):
     contract = Path(contract_path)
     directory = paths(contract)
     with workflow.state.open_directory(directory, create=True) as parent:
-        request = acquire_request_lock(parent)
         try:
-            lock = lock_file(parent, "supervisor.lock")
+            request = acquire_request_lock(parent)
+        except (OSError, ValueError, TypeError, TimeoutError):
+            return {"status": "uncertain", "reason": "Stop control lock cannot be verified; stop requires reconciliation",
+                    "reconciliation_required": True, "next_action": "observe", "stop_request_may_exist": True}
+        try:
+            def stop_may_exist(attempted):
+                if attempted:
+                    return True
+                try:
+                    return journal.exists_at(parent, "supervisor-stop.json")
+                except (OSError, ValueError, TypeError):
+                    return True
+            def stop_uncertain(reason, *, attempted=False):
+                return {**missing_controller_lock_status(parent, reason),
+                        "stop_request_may_exist": stop_may_exist(attempted)}
             try:
-                verify_controller_lock(parent, lock)
+                controller_exists = journal.exists_at(parent, "supervisor.lock")
+                config_exists = journal.exists_at(parent, "supervisor-config.json")
+                guard_exists = journal.exists_at(parent, "supervisor-guard.lock")
+                guard_bound = journal.exists_at(parent, "supervisor-guard-binding.json")
+                saved_exists = (journal.exists_at(parent, "supervisor-status.json") or config_exists or guard_bound
+                                or journal.exists_at(parent, "supervisor-stop.json"))
+                config_sha256 = journal.read_at(parent, "supervisor-config.json")[1] if config_exists else None
+                guard_sha256 = journal.read_at(parent, "supervisor-guard-binding.json")[1] if guard_bound else None
+            except (OSError, ValueError, TypeError):
+                return stop_uncertain("Supervisor lock evidence is unreadable; stop requires reconciliation")
+            def verify_stop_guard(fd):
+                verify_available_guard(parent, fd, config_exists=config_exists, guard_bound=guard_bound,
+                                       config_sha256=config_sha256, guard_sha256=guard_sha256)
+            if not controller_exists and not guard_exists and not saved_exists:
+                try:
+                    verify_request_lock(parent, request)
+                    if control_in_progress(parent):
+                        control = lock_file(parent, "supervisor-control.lock", create=False)
+                        try:
+                            def verify_first_start():
+                                verify_request_lock(parent, request)
+                                verify_control_lock(parent, control)
+                                if any(journal.exists_at(parent, name) for name in
+                                       ("supervisor.lock", "supervisor-status.json", "supervisor-config.json",
+                                        "supervisor-guard-binding.json", "supervisor-guard.lock")):
+                                    raise ValueError("First-start evidence changed")
+                                try:
+                                    fcntl.flock(control, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                                except BlockingIOError:
+                                    pass
+                                else:
+                                    fcntl.flock(control, fcntl.LOCK_UN)
+                                    raise ValueError("First-start control is no longer active")
+                                verify_control_lock(parent, control)
+                            verify_first_start()
+                            try:
+                                publish_stop(parent, directory, contract, before_link=verify_first_start)
+                                verify_first_start()
+                            except (OSError, ValueError, TypeError):
+                                return stop_uncertain("First-start stop requires reconciliation", attempted=True)
+                            return {"status": "stopping", "reason": "Stop requested during first-start validation",
+                                    "stop_request_may_exist": True}
+                        finally:
+                            os.close(control)
+                except (OSError, ValueError, TypeError):
+                    return stop_uncertain("Stop observation requires reconciliation")
+                return {"status": "not-running"}
+            if not controller_exists and guard_exists:
+                attempted = False
+                try:
+                    guard = lock_file(parent, "supervisor-guard.lock", create=False)
+                    try:
+                        verify_stop_guard(guard)
+                        try:
+                            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            def verify_guard_only():
+                                verify_request_lock(parent, request)
+                                verify_stop_guard(guard)
+                            verify_guard_only()
+                            attempted = True
+                            publish_stop(parent, directory, contract, before_link=verify_guard_only)
+                            verify_guard_only()
+                            return {**stop_uncertain("Controller lock is missing after stop request", attempted=True),
+                                    "status": "stopping"}
+                    finally:
+                        os.close(guard)
+                except (OSError, ValueError, TypeError):
+                    return stop_uncertain("Guard-only stop requires reconciliation", attempted=attempted)
+                return stop_uncertain("Controller lock is missing; stop requires reconciliation")
+            if not controller_exists and saved_exists:
+                return stop_uncertain("Saved supervisor lock is missing; stop requires reconciliation")
+            try:
+                lock = lock_file(parent, "supervisor.lock", create=not controller_exists)
+            except (OSError, ValueError):
+                return stop_uncertain("Supervisor lock cannot be verified; stop requires reconciliation")
+            try:
+                try:
+                    verify_controller_lock(parent, lock)
+                except (OSError, ValueError, TypeError):
+                    return stop_uncertain("Supervisor lock changed; stop requires reconciliation")
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    verify_controller_lock(parent, lock)
-                    verify_request_lock(parent, request)
-                    publish_stop(parent, directory, contract)
-                    verify_request_lock(parent, request)
+                    try:
+                        verify_controller_lock(parent, lock)
+                    except (OSError, ValueError, TypeError):
+                        return stop_uncertain("Supervisor lock changed; stop requires reconciliation")
+                    guard = None
+                    attempted = False
+                    try:
+                        if guard_exists:
+                            guard = lock_file(parent, "supervisor-guard.lock", create=False)
+                        elif guard_bound:
+                            raise ValueError("Bound guard lock is missing")
+                        def verify_controller_request():
+                            verify_request_lock(parent, request)
+                            verify_controller_lock(parent, lock)
+                            if guard is not None:
+                                verify_stop_guard(guard)
+                            else:
+                                verify_guard_evidence(parent, config_exists=config_exists, guard_bound=guard_bound,
+                                                      config_sha256=config_sha256, guard_sha256=guard_sha256)
+                                if journal.exists_at(parent, "supervisor-guard.lock") != guard_exists:
+                                    raise ValueError("Supervisor guard lock changed")
+                        verify_controller_request()
+                        attempted = True
+                        publish_stop(parent, directory, contract, before_link=verify_controller_request)
+                        verify_controller_request()
+                    except (OSError, ValueError, TypeError):
+                        return stop_uncertain("Stop request publication requires reconciliation", attempted=attempted)
+                    finally:
+                        if guard is not None:
+                            os.close(guard)
+                    if guard is None or (saved_exists and (not config_exists or (not guard_bound and not legacy_guard_config(parent)))):
+                        return {**stop_uncertain("Original guard binding is unavailable after stop request", attempted=True),
+                                "status": "stopping"}
                     return {"status": "stopping"}
-                guard_lock = lock_file(parent, "supervisor-guard.lock")
+                try:
+                    current_guard_exists = journal.exists_at(parent, "supervisor-guard.lock")
+                    current_guard_bound = journal.exists_at(parent, "supervisor-guard-binding.json")
+                except (OSError, ValueError, TypeError):
+                    return stop_uncertain("Supervisor guard evidence is unreadable; stop requires reconciliation")
+                if current_guard_exists != guard_exists or current_guard_bound != guard_bound:
+                    return stop_uncertain("Supervisor guard evidence changed; stop requires reconciliation")
+                if saved_exists and (not config_exists or (not guard_bound and not legacy_guard_config(parent))):
+                    if guard_exists:
+                        attempted = False
+                        try:
+                            guard = lock_file(parent, "supervisor-guard.lock", create=False)
+                            try:
+                                try:
+                                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                except BlockingIOError:
+                                    def verify_unbound_guard():
+                                        verify_stop_guard(guard)
+                                        verify_controller_lock(parent, lock)
+                                        verify_request_lock(parent, request)
+                                    verify_unbound_guard()
+                                    attempted = True
+                                    publish_stop(parent, directory, contract, before_link=verify_unbound_guard)
+                                    verify_unbound_guard()
+                                    return {**stop_uncertain("Original guard binding is missing after stop request", attempted=True),
+                                            "status": "stopping"}
+                            finally:
+                                os.close(guard)
+                        except (OSError, ValueError, TypeError):
+                            return stop_uncertain("Unbound guard stop requires reconciliation", attempted=attempted)
+                    return stop_uncertain("Original supervisor lock binding is missing; stop requires reconciliation")
+                if not guard_exists:
+                    return stop_uncertain("Supervisor guard lock is missing; stop requires reconciliation")
+                try:
+                    guard_lock = lock_file(parent, "supervisor-guard.lock", create=not guard_exists)
+                except (OSError, ValueError):
+                    return stop_uncertain("Supervisor guard lock cannot be verified; stop requires reconciliation")
                 try:
                     try:
                         fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        verify_guard_lock(parent, guard_lock)
+                        try:
+                            verify_stop_guard(guard_lock)
+                        except (OSError, ValueError, TypeError):
+                            return stop_uncertain("Supervisor guard lock changed; stop requires reconciliation")
+                        attempted = False
+                        try:
+                            def verify_bound_guard():
+                                verify_request_lock(parent, request)
+                                verify_controller_lock(parent, lock)
+                                verify_stop_guard(guard_lock)
+                            verify_bound_guard()
+                            attempted = True
+                            publish_stop(parent, directory, contract, before_link=verify_bound_guard)
+                        except (OSError, ValueError, TypeError):
+                            return stop_uncertain("Stop request publication requires reconciliation", attempted=attempted)
+                        try:
+                            verify_request_lock(parent, request)
+                            verify_controller_lock(parent, lock)
+                            verify_stop_guard(guard_lock)
+                            return {"status": "stopping"}
+                        except (OSError, ValueError, TypeError):
+                            return {**stop_uncertain("Supervisor lock changed after stop request", attempted=True),
+                                    "status": "stopping"}
+                    try:
+                        verify_stop_guard(guard_lock)
+                        verify_controller_lock(parent, lock)
                         verify_request_lock(parent, request)
-                        publish_stop(parent, directory, contract)
-                        verify_request_lock(parent, request)
-                        return {"status": "stopping"}
-                    verify_guard_lock(parent, guard_lock)
+                        verify_stop_guard(guard_lock)
+                    except (OSError, ValueError, TypeError):
+                        return stop_uncertain("Supervisor lock changed; stop requires reconciliation")
+                    return {"status": "not-running"}
                 finally:
                     os.close(guard_lock)
-                return {"status": "not-running"}
             finally:
                 os.close(lock)
         finally:
@@ -401,7 +1298,7 @@ def control_in_progress(parent):
     """Observe a control request without waiting for it while holding request lock."""
     if not journal.exists_at(parent, "supervisor-control.lock"):
         return False
-    control = lock_file(parent, "supervisor-control.lock")
+    control = lock_file(parent, "supervisor-control.lock", create=False)
     try:
         verify_control_lock(parent, control)
         try:
@@ -415,7 +1312,7 @@ def control_in_progress(parent):
         os.close(control)
 
 
-def status(contract_path, *, inherited_policy=()):
+def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
     """Report actual lock ownership and the last durable controller result."""
     contract = Path(contract_path)
     directory = paths(contract, inherited_policy=inherited_policy)
@@ -429,48 +1326,247 @@ def status(contract_path, *, inherited_policy=()):
                 try:
                     lock = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
                 except FileNotFoundError:
-                    if journal.exists_at(parent, "supervisor-config.json"):
-                        raise ValueError("Supervisor lock is missing")
+                    try:
+                        status_exists = journal.exists_at(parent, "supervisor-status.json")
+                        config_exists = journal.exists_at(parent, "supervisor-config.json")
+                        guard_bound = journal.exists_at(parent, "supervisor-guard-binding.json")
+                        guard_exists = journal.exists_at(parent, "supervisor-guard.lock")
+                        stop_exists = journal.exists_at(parent, "supervisor-stop.json")
+                        if stop_exists and not (status_exists or config_exists or guard_bound or guard_exists):
+                            if expected_config_sha256 is not None:
+                                return unavailable_controller_status("Controller configuration is missing; operation requires reconciliation")
+                            if control_in_progress(parent):
+                                return {"status": "stopping", "reason": "First start is observing the stop request"}
+                            value = workflow.contract(str(contract), inherited_policy=inherited_policy)
+                            first_start_cancellation(parent, directory, contract, value, inherited_policy=inherited_policy)
+                            verify_request_lock(parent, request)
+                            return {"status": "stopped", "stage": "pre-start", "reason": "Stop requested before controller creation",
+                                    "next_action": "start"}
+                        if status_exists or config_exists or guard_bound or guard_exists or stop_exists:
+                            record = journal.read_at(parent, "supervisor-status.json")[0] if status_exists else None
+                            return unavailable_controller_status("Saved supervisor lock is missing; operation requires reconciliation",
+                                                                 recorded=record)
+                    except (OSError, ValueError, TypeError) as error:
+                        return unavailable_controller_status("Saved supervisor evidence is unreadable: " + str(error))
                     if control_in_progress(parent):
                         return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
                     return {"status": "not-started"}
+                except OSError:
+                    return missing_controller_lock_status(parent, "Supervisor lock cannot be opened; operation requires reconciliation")
+                guard_lock = None
                 try:
-                    verify_controller_lock(parent, lock)
+                    try:
+                        verify_controller_lock(parent, lock)
+                    except (OSError, ValueError):
+                        return missing_controller_lock_status(parent, "Saved supervisor lock changed; operation requires reconciliation")
+                    def report(result, *, verify_result=None):
+                        try:
+                            verify_controller_lock(parent, lock)
+                            verify_guard_lock(parent, guard_lock)
+                            verify_request_lock(parent, request)
+                            if expected_config_sha256 is not None:
+                                selected = runtime.state.controller_binding.current()
+                                config, config_hash = journal.read_at(parent, "supervisor-config.json")
+                                if (not isinstance(expected_config_sha256, str)
+                                        or re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is None
+                                        or not isinstance(selected, dict) or selected.get("contract_path") != str(contract)
+                                        or not isinstance(config, dict) or config_hash != expected_config_sha256
+                                        or config.get("contract_path") != str(contract)
+                                        or config.get("contract_sha256") != selected.get("contract_sha256")):
+                                    raise ValueError("Supervisor configuration differs from the original selection")
+                            if verify_result is not None:
+                                verify_result()
+                                verify_controller_lock(parent, lock)
+                                verify_guard_lock(parent, guard_lock)
+                                verify_request_lock(parent, request)
+                                _, final_config_hash = journal.read_at(parent, "supervisor-config.json")
+                                if final_config_hash != expected_config_sha256:
+                                    raise ValueError("Supervisor configuration changed during observation")
+                        except (OSError, ValueError, TypeError, KeyError):
+                            return unavailable_controller_status("Supervisor lock or configuration changed during observation; operation requires reconciliation",
+                                                                 recorded=record)
+                        return result
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         running = False
                     except BlockingIOError:
                         running = True
-                    guard_lock = lock_file(parent, "supervisor-guard.lock")
+                    try:
+                        guard_exists = journal.exists_at(parent, "supervisor-guard.lock")
+                        guard_bound = journal.exists_at(parent, "supervisor-guard-binding.json")
+                        config_exists = journal.exists_at(parent, "supervisor-config.json")
+                        saved_guard = journal.exists_at(parent, "supervisor-status.json") or config_exists or guard_bound
+                    except (OSError, ValueError, TypeError):
+                        return missing_controller_lock_status(parent, "Supervisor guard evidence is unreadable; operation requires reconciliation")
+                    if saved_guard and (not config_exists or (not guard_bound and not legacy_guard_config(parent))):
+                        return missing_controller_lock_status(parent, "Original supervisor lock binding is missing; operation requires reconciliation")
+                    if not guard_exists:
+                        return missing_controller_lock_status(parent, "Supervisor guard lock is missing; operation requires reconciliation")
+                    try:
+                        guard_lock = lock_file(parent, "supervisor-guard.lock", create=not guard_exists)
+                    except (OSError, ValueError):
+                        return missing_controller_lock_status(parent, "Supervisor guard lock cannot be verified; operation requires reconciliation")
                     try:
                         verify_guard_lock(parent, guard_lock)
-                        if not running:
-                            try:
-                                fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            except BlockingIOError:
-                                running = True
+                    except (OSError, ValueError, TypeError):
+                        return missing_controller_lock_status(parent, "Supervisor guard lock changed; operation requires reconciliation")
+                    if not running:
+                        try:
+                            fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            running = True
+                        try:
                             verify_guard_lock(parent, guard_lock)
-                    finally:
-                        os.close(guard_lock)
+                        except (OSError, ValueError, TypeError):
+                            return missing_controller_lock_status(parent, "Supervisor guard lock changed; operation requires reconciliation")
                     record = None
-                    if journal.exists_at(parent, "supervisor-status.json"):
-                        record, _ = journal.read_at(parent, "supervisor-status.json")
-                    control_busy = not running and control_in_progress(parent)
-                    verify_request_lock(parent, request)
+                    try:
+                        status_exists = journal.exists_at(parent, "supervisor-status.json")
+                    except (OSError, ValueError) as error:
+                        return unavailable_controller_status("Saved controller status is unreadable: " + str(error))
+                    if status_exists:
+                        try:
+                            record, _ = journal.read_at(parent, "supervisor-status.json")
+                        except (OSError, ValueError, TypeError) as error:
+                            return report(unavailable_controller_status("Saved controller status is unreadable: " + str(error)))
+                        if not valid_controller_status(record):
+                            return report(unavailable_controller_status("Saved controller status is invalid; operation requires reconciliation",
+                                                                        recorded=record))
+                    try:
+                        if config_exists and not journal.exists_at(parent, "supervisor-control.lock"):
+                            return report(unavailable_controller_status("Supervisor control lock is missing; operation requires reconciliation",
+                                                                        recorded=record))
+                        control_busy = not running and control_in_progress(parent)
+                        verify_request_lock(parent, request)
+                    except (OSError, ValueError, TypeError) as error:
+                        return report(unavailable_controller_status("Supervisor control observation requires reconciliation: " + str(error),
+                                                                    recorded=record))
                     if running:
-                        return {"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
-                                "last_result": record}
+                        return report({"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
+                                       "last_result": record})
                     if control_busy:
-                        return {"status": "uncertain", "reason": "Supervisor control operation is in progress",
-                                "last_result": record}
+                        return report({"status": "uncertain", "reason": "Supervisor control operation is in progress",
+                                       "last_result": record})
+                    try:
+                        launch_dir = directory / "supervisor-launch"
+                        runtime.guard(contract, [launch_dir], inherited_policy=inherited_policy)
+                        if journal.exists_at(parent, "supervisor-launch"):
+                            saved_config, _ = journal.read_at(parent, "supervisor-config.json")
+                            selected_sha = saved_config.get("contract_sha256") if isinstance(saved_config, dict) else None
+                            value = workflow.contract(str(contract), inherited_policy=inherited_policy,
+                                                      expected_sha256=selected_sha)
+                            launch = observe_controller_launch(parent, directory, contract, value,
+                                inherited_policy=inherited_policy, expected_sha256=selected_sha)
+                            if launch.get("status") == "uncertain":
+                                return report({**unavailable_controller_status(launch["reason"], recorded=record),
+                                               "launch_observation": launch})
+                            if launch.get("status") == "cancelled" and journal.exists_at(parent, "supervisor-stop.json"):
+                                return report({"status": "stopped", "reason": "Stop requested before controller dispatch",
+                                               "last_result": record, "launch_observation": launch})
+                            if launch.get("status") == "failed" and record is not None:
+                                exhausted = launch["recovery"]["status"] != "running"
+                                return report({"status": "blocked" if exhausted else "uncertain",
+                                               "reason": "Controller launch retry budget exhausted" if exhausted else "Controller launch failed before dispatch",
+                                               "last_result": record, "launch_observation": launch,
+                                               "controller_retries_used": launch["recovery"]["used"],
+                                               "controller_retries_limit": launch["recovery"]["limit"],
+                                               "next_action": "inspect-evidence", "reconciliation_required": not exhausted})
+                            if launch.get("status") in {"cancelled", "failed"} and record is None:
+                                if launch.get("status") == "failed" and launch["recovery"]["status"] != "running":
+                                    return report({"status": "blocked", "reason": "Controller launch retry budget exhausted",
+                                                   "next_action": "inspect-evidence", "launch_observation": launch,
+                                                   "controller_retries_used": launch["recovery"]["used"],
+                                                   "controller_retries_limit": launch["recovery"]["limit"]})
+                                return report({"status": "interrupted", "reason": "Controller did not start",
+                                               "last_result": None, "launch_observation": launch,
+                                               **({"controller_retries_used": launch["recovery"]["used"],
+                                                   "controller_retries_limit": launch["recovery"]["limit"]}
+                                                  if launch.get("status") == "failed" else {})})
+                    except (OSError, ValueError, TypeError, KeyError) as error:
+                        return report(unavailable_controller_status("Controller launch history requires reconciliation: " + str(error),
+                                                                    recorded=record))
+                    if record and has_unresolved_attribution(record):
+                        return report({**record, "status": "uncertain", "recorded_status": record["status"],
+                                "reconciliation_required": True, "next_action": "observe",
+                                "last_result": record,
+                                "observation": {"status": "unavailable", "possibly_live": True},
+                                "reason": "Attribution resume requires the original controller policy binding"})
+                    if record and has_unconfirmed_observation(record):
+                        binding = runtime.state.controller_binding.current()
+                        if (binding is not None and Path(binding["contract_path"]) == contract
+                                and binding.get("contract_sha256") is not None
+                                and isinstance(expected_config_sha256, str)
+                                and re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is not None
+                                and record.get("status") == "blocked"
+                                and record.get("stage") in {"preflight", "pre-review", "gates"}):
+                            control = None
+                            try:
+                                control = lock_file(parent, "supervisor-control.lock", create=False)
+                                fcntl.flock(control, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                                verify_control_lock(parent, control)
+                                config, config_hash = journal.read_at(parent, "supervisor-config.json")
+                                if (not isinstance(config, dict) or config.get("contract_path") != str(contract)
+                                        or config.get("contract_sha256") != binding["contract_sha256"]
+                                        or config_hash != expected_config_sha256
+                                        or not isinstance(config.get("project_root"), str)
+                                        or not Path(config["project_root"]).is_absolute()):
+                                    raise ValueError("Supervisor configuration differs from the original selection")
+                                policies = runtime.normalize_policy(inherited_policy)
+                                with runtime.state.controller_binding.scope(contract, policies, binding["contract_sha256"]):
+                                    value = workflow.contract(str(contract))
+                                    journal.guard_bound_worker_imports(journal.policy_access(require_cached=True), binding)
+                                    with ExitStack() as observations:
+                                        if record["stage"] == "preflight":
+                                            verify = observations.enter_context(schedule.gates.observe_bound_failed_preflight(
+                                                Path(config["project_root"]), contract, value, record.get("repo"),
+                                                record.get("phase_id"), record))
+                                            marker = verify()
+                                            projection = ({**record, "preflight_recovery_path": marker,
+                                                "preflight_recovery_retries_used": record["preflight_recovery_retries_used"] + 1}
+                                                if marker else record)
+                                        else:
+                                            diagnosis = load("status_diagnosis")
+                                            ledger = load("recovery_ledger")
+                                            projection, verify = observations.enter_context(
+                                                diagnosis.observe_bound_unavailable_check(Path(config["project_root"]), contract,
+                                                    value, record, ledger, workflow=workflow, journal=journal, runtime=runtime))
+                                        def verify_report():
+                                            verify_control_lock(parent, control)
+                                            current, _ = journal.read_at(parent, "supervisor-status.json")
+                                            current_config, current_hash = journal.read_at(parent, "supervisor-config.json")
+                                            if (current != record or current_config != config or current_hash != config_hash
+                                                    or journal.exists_at(parent, "supervisor-stop.json")):
+                                                raise ValueError("Supervisor evidence changed during observation")
+                                            verified = verify()
+                                            if (record["stage"] == "preflight" and verified != projection.get("preflight_recovery_path")) or (
+                                                    record["stage"] != "preflight" and verified != projection):
+                                                raise ValueError("Dependency observation changed before status response")
+                                            verify_control_lock(parent, control)
+                                            current, _ = journal.read_at(parent, "supervisor-status.json")
+                                            current_config, current_hash = journal.read_at(parent, "supervisor-config.json")
+                                            if (current != record or current_config != config or current_hash != config_hash
+                                                    or journal.exists_at(parent, "supervisor-stop.json")):
+                                                raise ValueError("Supervisor evidence changed during observation")
+                                        return report(projection, verify_result=verify_report)
+                            except (OSError, ValueError, TypeError, KeyError) as error:
+                                return report({**observed_operation_requires_reconciliation(record),
+                                               "reason": "Saved operation could not be reobserved: " + str(error)})
+                            finally:
+                                if control is not None:
+                                    os.close(control)
+                        return report(observed_operation_requires_reconciliation(record))
                     if record and record.get("status") in {"blocked", "stopped", "completed"}:
-                        return record
+                        return report(record)
                     if record and record.get("reconciliation_required") is True:
-                        return record
-                    if record is None and not journal.exists_at(parent, "supervisor-config.json"):
-                        return {"status": "not-started"}
-                    return {"status": "interrupted", "last_result": record}
+                        return report(record)
+                    if record is None:
+                        if not journal.exists_at(parent, "supervisor-config.json"):
+                            return report({"status": "not-started"})
+                        return report(unavailable_controller_status("Saved controller status is missing; operation requires reconciliation"))
+                    return report({"status": "interrupted", "last_result": record})
                 finally:
+                    if guard_lock is not None:
+                        os.close(guard_lock)
                     os.close(lock)
             finally:
                 os.close(request)
@@ -482,6 +1578,218 @@ def status(contract_path, *, inherited_policy=()):
         if opened:
             raise
         return {"status": "not-started"}
+
+
+def legacy_preflight_recovery(project_root, contract_path, repo, reason):
+    """Serialize legacy recovery against a first controller start."""
+    return _legacy_recovery(project_root, contract_path, repo, None, reason)
+
+
+def legacy_dependency_recovery(project_root, contract_path, blocker, reason):
+    """Retain unbound dependency recovery only before controller evidence exists."""
+    if not isinstance(blocker, str) or re.fullmatch(r"recovery-probe-[0-9a-f]{64}", blocker) is None:
+        raise ValueError("Recovery requires a recorded blocker identifier")
+    return _legacy_recovery(project_root, contract_path, None, blocker, reason)
+
+
+def _legacy_recovery(project_root, contract_path, repo, blocker, reason):
+    project, contract = Path(project_root), Path(contract_path)
+    directory = paths(contract)
+    names = ("supervisor-config.json", "supervisor-status.json", "supervisor.lock",
+             "supervisor-guard.lock", "supervisor-guard-binding.json", "supervisor-stop.json")
+    with workflow.state.open_directory(directory, create=True) as parent:
+        if any(journal.exists_at(parent, name) for name in names):
+            return {"status": "uncertain", "reason": "Original controller selection is required before preflight recovery",
+                    "reconciliation_required": True, "next_action": "inspect-evidence"}
+        request = acquire_request_lock(parent)
+        control = None
+        try:
+            if any(journal.exists_at(parent, name) for name in names):
+                return {"status": "uncertain", "reason": "Original controller selection is required before preflight recovery",
+                        "reconciliation_required": True, "next_action": "inspect-evidence"}
+            control = lock_file(parent, "supervisor-control.lock")
+            try:
+                fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"status": "uncertain", "reason": "Controller control is busy",
+                        "reconciliation_required": True, "next_action": "observe"}
+
+            def verify_host():
+                verify_request_lock(parent, request)
+                verify_control_lock(parent, control)
+                if (not os.path.samestat(os.stat(directory, follow_symlinks=False), os.fstat(parent))
+                        or any(journal.exists_at(parent, name) for name in names)):
+                    raise ValueError("Original controller selection is required before preflight recovery")
+
+            try:
+                verify_host()
+                fcntl.flock(request, fcntl.LOCK_UN)
+                @contextmanager
+                def host_gate():
+                    fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        verify_host()
+                        yield
+                        verify_host()
+                    finally:
+                        fcntl.flock(request, fcntl.LOCK_UN)
+                if blocker is None:
+                    result = schedule.gates.record_preflight_recovery(project, contract, repo, reason,
+                                                                       host_verifier=verify_host, host_gate=host_gate)
+                else:
+                    result = load("recovery_ledger").recover(str(contract), blocker, reason,
+                                                               host_verifier=verify_host, host_gate=host_gate)
+                verify_host()
+                return result
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                if isinstance(error, ValueError) and str(error) in {"Preflight recovery budget exhausted", "Recovery budget exhausted"}:
+                    return {"status": "blocked", "reason": str(error), "next_action": "inspect-evidence"}
+                return {"status": "uncertain", "reason": "Recovery publication may exist; " + str(error),
+                        "reconciliation_required": True, "recovery_publication_possible": True,
+                        "next_action": "inspect-evidence"}
+        finally:
+            if control is not None:
+                os.close(control)
+            os.close(request)
+
+
+def bound_preflight_recovery(project_root, contract_path, repo, reason, *, inherited_policy,
+                             expected_contract_sha256, expected_config_sha256):
+    """Record or join a preflight correction under the host's retained controller selection."""
+    return _bound_recovery(project_root, contract_path, repo, None, reason, inherited_policy=inherited_policy,
+                           expected_contract_sha256=expected_contract_sha256,
+                           expected_config_sha256=expected_config_sha256)
+
+
+def bound_dependency_recovery(project_root, contract_path, blocker, reason, *, inherited_policy,
+                              expected_contract_sha256, expected_config_sha256):
+    """Record or observe one diagnosed dependency correction under the original selection."""
+    if not isinstance(blocker, str) or re.fullmatch(r"recovery-probe-[0-9a-f]{64}", blocker) is None:
+        raise ValueError("Recovery requires a recorded blocker identifier")
+    return _bound_recovery(project_root, contract_path, None, blocker, reason, inherited_policy=inherited_policy,
+                           expected_contract_sha256=expected_contract_sha256,
+                           expected_config_sha256=expected_config_sha256)
+
+
+def _bound_recovery(project_root, contract_path, repo, blocker, reason, *, inherited_policy,
+                    expected_contract_sha256, expected_config_sha256):
+    project, contract = Path(project_root), Path(contract_path)
+    policies = runtime.normalize_policy(inherited_policy)
+    if (not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json"
+            or not isinstance(expected_contract_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", expected_contract_sha256) is None
+            or not isinstance(expected_config_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is None):
+        raise ValueError("Bound recovery requires the original controller selection")
+    with runtime.state.controller_binding.scope(contract, policies, expected_contract_sha256):
+        directory = paths(contract, inherited_policy=policies, expected_sha256=expected_contract_sha256)
+        runtime.guard(contract, [project], inherited_policy=policies, expected_sha256=expected_contract_sha256)
+        deadline = journal.autonomous_deadline(str(contract))
+        if deadline is None:
+            raise ValueError("Original controller deadline cannot be verified")
+        with workflow.state.open_directory(directory) as parent:
+            control = lock_file(parent, "supervisor-control.lock", create=False)
+            request = controller = guard = None
+            try:
+                until = min(time.monotonic() + 55, time.monotonic() + max(0, (deadline - datetime.now(timezone.utc)).total_seconds()))
+                controller_contended = False
+                while True:
+                    try:
+                        fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        controller_contended = True
+                        if time.monotonic() >= until:
+                            return {"status": "uncertain", "reason": "Controller control is busy; observe the existing recovery",
+                                    "reconciliation_required": True, "next_action": "observe"}
+                        time.sleep(.05)
+                request = lock_file(parent, "supervisor-request.lock", create=False)
+                try:
+                    fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return {"status": "uncertain", "reason": "Controller request is busy; observe the existing operation",
+                            "reconciliation_required": True, "next_action": "observe"}
+                controller = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
+                guard = lock_file(parent, "supervisor-guard.lock", create=False)
+                try:
+                    fcntl.flock(controller, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return {"status": "uncertain", "reason": "Controller or guard is still active; observe it first",
+                            "reconciliation_required": True, "next_action": "observe"}
+                config, config_hash = journal.read_at(parent, "supervisor-config.json")
+                if (not isinstance(config, dict) or config_hash != expected_config_sha256
+                        or config.get("contract_path") != str(contract)
+                        or config.get("contract_sha256") != expected_contract_sha256
+                        or config.get("project_root") != str(project)):
+                    raise ValueError("Supervisor configuration differs from the original selection")
+                record, _ = journal.read_at(parent, "supervisor-status.json")
+                if not valid_controller_status(record) or record.get("status") in {"running", "stopping", "completed"}:
+                    raise ValueError("Supervisor status does not permit recovery")
+                if (blocker is None and (record.get("status") != "blocked" or record.get("stage") != "preflight"
+                        or record.get("repo") != repo or not isinstance(record.get("phase_id"), str))):
+                    raise ValueError("Supervisor status does not name this preflight failure")
+                if blocker is not None and (record.get("status") != "blocked" or record.get("blocker") != blocker):
+                    raise ValueError("Supervisor status does not name this blocked dependency")
+                if journal.exists_at(parent, "supervisor-stop.json"):
+                    return {"status": "blocked", "reason": "Stop request must be reconciled before recovery",
+                            "next_action": "inspect-evidence"}
+                def verify_host():
+                    runtime.guard(contract, [directory, directory / "supervisor-config.json",
+                                             directory / "supervisor-status.json", directory / "supervisor-stop.json"], inherited_policy=policies,
+                                  expected_sha256=expected_contract_sha256)
+                    if not os.path.samestat(os.stat(directory, follow_symlinks=False), os.fstat(parent)):
+                        raise ValueError("Supervisor operations directory changed during recovery")
+                    verify_request_lock(parent, request)
+                    verify_control_lock(parent, control)
+                    verify_controller_lock(parent, controller)
+                    verify_guard_lock(parent, guard)
+                    current, current_hash = journal.read_at(parent, "supervisor-config.json")
+                    current_status, _ = journal.read_at(parent, "supervisor-status.json")
+                    if (current != config or current_hash != config_hash or current_status != record
+                            or journal.exists_at(parent, "supervisor-stop.json")):
+                        raise ValueError("Supervisor evidence changed during recovery")
+                    if datetime.now(timezone.utc) >= deadline:
+                        raise ValueError("Autonomous deadline reached before recovery")
+                verify_host()
+                # Stop can publish while evidence is being inspected. Acquire the
+                # request lock only around a publication or worker admission so
+                # the final stop check is ordered with that mutation.
+                fcntl.flock(request, fcntl.LOCK_UN)
+                @contextmanager
+                def host_gate():
+                    fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        verify_host()
+                        yield
+                        verify_host()
+                    finally:
+                        fcntl.flock(request, fcntl.LOCK_UN)
+                try:
+                    if blocker is None:
+                        result = schedule.gates.record_preflight_recovery(str(project), str(contract), repo, reason,
+                            inherited_policy=policies, expected_contract_sha256=expected_contract_sha256,
+                            host_verifier=verify_host, host_gate=host_gate, expected_prior_phase=record["phase_id"])
+                    else:
+                        binding = runtime.state.controller_binding.current()
+                        journal.guard_bound_worker_imports(journal.policy_access(require_cached=True), binding)
+                        result = load("recovery_ledger").recover(str(contract), blocker, reason,
+                            inherited_policy=policies, expected_contract_sha256=expected_contract_sha256,
+                            host_verifier=verify_host, host_gate=host_gate, controller_contended=controller_contended)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    if isinstance(error, ValueError) and str(error) in {"Preflight recovery budget exhausted", "Recovery budget exhausted"}:
+                        return {"status": "blocked", "reason": str(error), "next_action": "inspect-evidence"}
+                    return {"status": "uncertain", "reason": "Recovery publication may exist; reconciliation required: " + str(error),
+                            "reconciliation_required": True, "recovery_publication_possible": True,
+                            "next_action": "observe"}
+                try:
+                    verify_host()
+                except (OSError, ValueError, TypeError):
+                    return {"status": "uncertain", "reason": "Recovery publication may exist; inspect its recorded evidence",
+                            "reconciliation_required": True, "next_action": "observe", "recovery_observation": result}
+                return result
+            finally:
+                for descriptor in (guard, controller, request, control):
+                    if descriptor is not None:
+                        os.close(descriptor)
 
 
 def worker(config, lock, *, inherited_policy=()):

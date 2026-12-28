@@ -7,8 +7,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import threading
+from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime, timezone
 
 
 def load(name):
@@ -202,6 +205,197 @@ def preflight(contract_path, identifier, argv, cwd, stdin, locks):
         workflow.repo_handoffs.observe_producers(value, repo, workflow=workflow)
     scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
     workflow.fresh(value, repo, previous["source_manifest"], scope, previous.get("excludes", []))
+
+
+def inspect_preflight_worker(contract, value, operations, identifier):
+    """Keep old unbound launches usable only after checking their legacy format."""
+    observed = journal.inspect_current(operations, identifier)
+    if (runtime.state.controller_binding.current() is not None or observed.get("binding_status") != "unverified"
+            or observed.get("binding_reason") != "Preflight dispatch requires its original controller binding or legacy verification"):
+        return observed
+    request, binding, anchor, identity = [operations / (identifier + suffix) for suffix in
+        ("-worker-request.json", "-worker-binding.json", "-worker-lock", "-worker-lock.json")]
+    runtime.guard(contract, [request, binding, anchor, identity])
+    if any(workflow.guarded_exists(path, value) for path in (binding, anchor, identity)):
+        return observed
+    if workflow.guarded_exists(request, value):
+        launch = workflow.guarded_load(request, value)
+        if not isinstance(launch, dict) or "worker_binding_sha256" in launch or "worker_lock_sha256" in launch:
+            return observed
+    return journal.inspect(operations, identifier)
+
+
+@contextmanager
+def observe_bound_failed_preflight(project, contract, value, repo, identifier, saved):
+    """Revalidate one sealed empirical preflight while holding its original locks."""
+    binding = runtime.state.controller_binding.current()
+    if binding is None or binding.get("contract_path") != str(contract) or binding.get("contract_sha256") is None:
+        raise ValueError("Preflight observation requires the original controller binding")
+    journal.guard_bound_worker_imports(journal.policy_access(require_cached=True), binding)
+    required = {"at", "checks", "deadline_at", "evidence_paths", "lifecycle_status", "observation", "phase_id",
+                "phase_status", "preflight_recovery_retries_limit", "preflight_recovery_retries_used", "reason",
+                "repo", "stage", "status", "technical_retries_limit", "technical_retries_used"}
+    if (set(saved) != required or saved.get("status") != "blocked" or saved.get("stage") != "preflight"
+            or saved.get("repo") != repo or saved.get("phase_id") != identifier
+            or saved.get("phase_status") != "failed" or saved.get("lifecycle_status") != "initialized"
+            or saved.get("reason") != "Preflight checks did not all produce passing evidence"):
+        raise ValueError("Saved preflight status does not identify a confirmed failure")
+    if repo not in value["repos"]:
+        raise ValueError("Saved preflight repository is unknown")
+    prerequisites = [item for item in value.get("prerequisites", [])
+                     if item.get("repo") == repo and workflow.contract_rules.is_autonomous_prerequisite(item)]
+    if any(item.get("kind") != "empirical" for item in [*value["preflight_checks"][repo], *prerequisites]):
+        raise ValueError("Preflight status requires additional static evidence verification")
+    operations = contract.parent / "operations"
+    gate_path = operations / "gates-step.lock"
+    launch_path = operations / (identifier + "-worker-request.json")
+    recovery_path = operations / "same-run-recovery.lock"
+    recovery_anchor = operations / "same-run-recovery.lock-anchor"
+    locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
+    runtime.guard(contract, [project, contract.parent, operations, gate_path, launch_path, recovery_path, recovery_anchor,
+                             *(Path(item["path"]) for item in locks)])
+    with ExitStack() as stack:
+        directory = stack.enter_context(workflow.state.open_directory(operations))
+        repository_fds = []
+        for item in locks:
+            descriptor = os.open(item["path"], os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, descriptor)
+            fcntl.flock(descriptor, (fcntl.LOCK_EX if item["mode"] == "exclusive" else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("Preflight repository lock cannot be verified")
+            repository_fds.append(descriptor)
+        gate = os.open(gate_path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        stack.callback(os.close, gate)
+        fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        launch, _ = journal.read_at(directory, launch_path.name)
+        if not isinstance(launch, dict) or not isinstance(launch.get("worker_lock_sha256"), str):
+            raise ValueError("Preflight operation lacks its original worker lock binding")
+        journal.worker_lock_access(binding, operations, identifier)
+        worker = os.open(identifier + ".lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        stack.callback(os.close, worker)
+        fcntl.flock(worker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        recovery = None
+        has_recovery = journal.exists_at(directory, recovery_path.name)
+        has_anchor = journal.exists_at(directory, recovery_anchor.name)
+        def verify_no_recovery_history():
+            policies = workflow.read_policy(value)
+            workflow.state.guard_excluded_paths(operations, policies, scope=True, pinned=bool(policies))
+            if any(name.startswith("same-run-recovery-") or name.startswith("recovery-probe-")
+                   for name in os.listdir(directory)):
+                raise ValueError("Recovery history exists without its original lock")
+        if has_recovery or has_anchor:
+            if not has_recovery or not has_anchor:
+                raise ValueError("Recovery history lock cannot be verified")
+            recovery = os.open(recovery_path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, recovery)
+            fcntl.flock(recovery, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        else:
+            verify_no_recovery_history()
+        root = stack.enter_context(workflow.state.open_directory(contract.parent))
+        fcntl.flock(root, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        def verify():
+            runtime.guard(contract, [contract.parent, operations, gate_path, launch_path,
+                                     *(Path(item["path"]) for item in locks)])
+            if (not os.path.samestat(os.stat(contract.parent, follow_symlinks=False), os.fstat(root))
+                    or not os.path.samestat(os.stat(operations.name, dir_fd=root, follow_symlinks=False), os.fstat(directory))
+                    or not os.path.samestat(os.stat(gate_path.name, dir_fd=directory, follow_symlinks=False), os.fstat(gate))):
+                raise ValueError("Preflight observation serialization changed")
+            journal.validate_lock_fds(locks, repository_fds)
+            journal.verify_worker_lock(directory, operations, identifier, worker, launch["worker_lock_sha256"], binding)
+            if recovery is not None:
+                named = os.stat(recovery_path.name, dir_fd=directory, follow_symlinks=False)
+                anchor = os.stat(recovery_anchor.name, dir_fd=directory, follow_symlinks=False)
+                if not os.path.samestat(named, os.fstat(recovery)) or not os.path.samestat(anchor, os.fstat(recovery)):
+                    raise ValueError("Recovery history lock changed")
+            elif journal.exists_at(directory, recovery_path.name) or journal.exists_at(directory, recovery_anchor.name):
+                raise ValueError("Recovery history lock appeared during observation")
+            else:
+                verify_no_recovery_history()
+            deadline = journal.autonomous_deadline(str(contract))
+            if deadline is None or deadline.isoformat() != saved["deadline_at"] or datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Preflight observation deadline cannot be verified")
+            events = workflow.history(contract.parent / repo, value)
+            if not events or events[-1][2].get("status") != "initialized":
+                raise ValueError("Preflight predecessor state changed")
+            state_path, previous = events[-1][1:]
+            state_hash = workflow.guarded_sha(state_path, value)
+            technical = value.get("autonomy", {}).get("technical_retries", 0)
+            recovery_limit = value.get("autonomy", {}).get("preflight_recovery_retries", 0)
+            attempt = saved["technical_retries_used"] + saved["preflight_recovery_retries_used"]
+            selected = preflight_attempt(contract, value, repo, state_hash)
+            marker = None
+            if selected == attempt + 1 and selected > technical:
+                marker = preflight_recovery.marker_path(contract, state_hash, selected - technical)
+                recovery_record, _ = journal.read(marker)
+                if recovery_record.get("prior_phase") != identifier:
+                    raise ValueError("Preflight recovery refers to another attempt")
+                next_id = preflight_recovery.identifier(state_hash, selected)
+                if inspect_preflight_worker(contract, value, operations, next_id).get("status") != "absent":
+                    raise ValueError("Preflight recovery recheck is active or unconfirmed")
+            elif selected != attempt:
+                raise ValueError("Saved preflight is not the selected current attempt")
+            if identifier != preflight_recovery.identifier(state_hash, attempt):
+                raise ValueError("Saved preflight identifier changed")
+            if (saved["technical_retries_limit"] != technical or saved["technical_retries_used"] != min(attempt, technical)
+                    or saved["preflight_recovery_retries_limit"] != recovery_limit
+                    or saved["preflight_recovery_retries_used"] != max(0, attempt - technical)
+                    or selected < preflight_limit(contract, value, repo, state_path, state_hash)):
+                raise ValueError("Preflight status budget or selected attempt changed")
+            failure, _ = preflight_recovery.failure_artifacts(contract, value, repo, state_path, state_hash, attempt,
+                                                              workflow=workflow, journal=journal, live=True)
+            if failure != "failed-check":
+                raise ValueError("Preflight observation is not a failed check")
+            task_path = operations / (identifier + "-gate-task.json")
+            runtime.guard(contract, [task_path])
+            task, _ = journal.read(task_path)
+            if task.get("cwd") != str(project):
+                raise ValueError("Preflight task project differs from the original controller")
+            preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"])
+            current = journal.inspect_current(operations, identifier)
+            if current != saved["observation"] or current.get("status") != "finished":
+                raise ValueError("Preflight operation observation changed")
+            output = operations / (identifier + "-stdout")
+            runtime.guard(contract, [output])
+            summary, _ = journal.read(output)
+            checks = summary["repos"][repo]["checks"]
+            if checks != saved["checks"]:
+                raise ValueError("Preflight check summary changed")
+            evidence = {}
+            out_dir = contract.parent / "preflight" / repo / identifier
+            for check_id, item in checks.items():
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid preflight check observation")
+                for field, suffix in (("log", ".log"), ("evidence", "-record.json")):
+                    reference = item.get(field)
+                    if reference is None:
+                        continue
+                    if not isinstance(reference, dict):
+                        raise ValueError("Invalid preflight artifact reference")
+                    path = workflow.check_paths.artifact(out_dir, check_id, suffix)
+                    runtime.guard(contract, [path])
+                    if reference.get("path") != str(path) or workflow.guarded_sha(path, value) != reference.get("sha256"):
+                        raise ValueError("Preflight evidence changed")
+                    if field == "evidence":
+                        evidence[check_id] = str(path)
+            if evidence != saved["evidence_paths"]:
+                raise ValueError("Preflight evidence selection changed")
+            if journal.read_at(directory, launch_path.name)[0] != launch:
+                raise ValueError("Preflight worker launch changed")
+            journal.verify_worker_lock(directory, operations, identifier, worker, launch["worker_lock_sha256"], binding)
+            journal.validate_lock_fds(locks, repository_fds)
+            if recovery is None and (journal.exists_at(directory, recovery_path.name)
+                                     or journal.exists_at(directory, recovery_anchor.name)):
+                raise ValueError("Recovery history lock appeared during observation")
+            if recovery is None:
+                verify_no_recovery_history()
+            if datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Preflight observation deadline expired")
+            return str(marker) if marker is not None else None
+
+        verify()
+        yield verify
 
 
 def advance(project_root, contract_path, repo, *, kind="gates", matrix_refresh=None):
@@ -691,9 +885,11 @@ def preflight_attempt(contract, value, repo, state_hash, *, historical=False):
         marker, *_ = preintent_retry.paths(contract, identifier)
         runtime.guard(contract, [start_path, end_path, operations, marker])
         if review.phase.artifact_exists(marker):
+            recorded_marker = workflow.guarded_load(marker, value)
+            bound_lock = isinstance(recorded_marker, dict) and "worker_lock_sha256" in recorded_marker
             preintent_retry.validate(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal,
-                                     live=not (historical or attempt < legacy_recovery_through))
-            if not historical and attempt < legacy_recovery_through:
+                                     live=not historical and (attempt >= legacy_recovery_through or bound_lock))
+            if not historical and attempt < legacy_recovery_through and not bound_lock:
                 # Historical validation preserves the original launch binding;
                 # a live observation still has to rule out a late worker.
                 status = journal.inspect(operations, identifier).get("status")
@@ -729,6 +925,9 @@ def preflight_attempt(contract, value, repo, state_hash, *, historical=False):
         recorded_recovery = attempt < legacy_recovery_through
         observed = (journal.inspect(operations, identifier) if historical or recorded_recovery
                     else journal.inspect_current(operations, identifier))
+        if (recorded_recovery and not historical and isinstance(observed.get("intent"), dict)
+                and "worker_lock_sha256" in observed["intent"]):
+            observed = journal.inspect_current(operations, identifier)
         if observed.get("status") == "running" or observed.get("binding_status") == "unverified":
             return attempt
         if (historical or recorded_recovery) and observed.get("intent"):
@@ -757,8 +956,117 @@ def preflight_attempt(contract, value, repo, state_hash, *, historical=False):
     raise ValueError("Preflight retry selection failed")
 
 
+@contextmanager
+def bound_preflight_recovery_boundary(contract, value, repo, state_path, state_hash, number, reason,
+                                      decision, directory, gate_fd):
+    """Retain every relevant worker lock and affected state until recovery is sealed."""
+    operations = contract.parent / "operations"
+    technical = value.get("autonomy", {}).get("technical_retries", 0)
+    first = 0 if number == 1 else technical + number - 1
+    attempts = [preflight_recovery.identifier(state_hash, index) for index in range(first, technical + number)]
+    hashes = decision.get("artifact_hashes", {})
+    identities = [identifier for identifier in attempts if str(operations / (identifier + "-worker-lock.json")) in hashes]
+    binding = runtime.state.controller_binding.current()
+    if identities and (binding is None or binding.get("contract_path") != str(contract)):
+        raise ValueError("Preflight worker recovery requires the original controller binding")
+    expected_locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
+    runtime.guard(contract, [contract.parent, *(Path(item["path"]) for item in expected_locks)])
+    with ExitStack() as stack:
+        repository_fds = []
+        repository_root = journal.repository_locks.directory(create=True)
+        runtime.guard(contract, [repository_root])
+        repository_dir = stack.enter_context(journal.open_directory(repository_root))
+        for item in expected_locks:
+            path = Path(item["path"])
+            descriptor = journal.descriptor_paths.open_shared_file(path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                                                   0o600, dir_fd=repository_dir)
+            stack.callback(os.close, descriptor)
+            mode = fcntl.LOCK_EX if item["mode"] == "exclusive" else fcntl.LOCK_SH
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("Preflight repository lock cannot be verified")
+            repository_fds.append(descriptor)
+        workers = []
+        for identifier in attempts:
+            launch = None
+            if identifier in identities:
+                launch_path = operations / (identifier + "-worker-request.json")
+                runtime.guard(contract, [launch_path])
+                launch, _ = journal.read(launch_path)
+                if not isinstance(launch, dict) or not isinstance(launch.get("worker_lock_sha256"), str):
+                    raise ValueError("Preflight worker lock binding is missing")
+                journal.worker_lock_access(binding, operations, identifier)
+            runtime.guard(contract, [operations / (identifier + ".lock")])
+            descriptor = os.open(identifier + ".lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, descriptor)
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if launch is not None:
+                journal.verify_worker_lock(directory, operations, identifier, descriptor, launch["worker_lock_sha256"], binding)
+            workers.append((identifier, descriptor, launch))
+        root = stack.enter_context(workflow.state.open_directory(contract.parent))
+        fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def verify():
+            runtime.guard(contract, [contract.parent, operations, operations / "gates-step.lock",
+                                     *(Path(item["path"]) for item in expected_locks)])
+            if (not os.path.samestat(os.stat(contract.parent, follow_symlinks=False), os.fstat(root))
+                    or not os.path.samestat(os.stat(operations.name, dir_fd=root, follow_symlinks=False), os.fstat(directory))
+                    or not os.path.samestat(os.stat("gates-step.lock", dir_fd=directory, follow_symlinks=False),
+                                            os.fstat(gate_fd))):
+                raise ValueError("Preflight recovery serialization lock changed")
+            journal.validate_lock_fds(expected_locks, repository_fds)
+            for identifier, descriptor, launch in workers:
+                info = os.fstat(descriptor)
+                named = os.stat(identifier + ".lock", dir_fd=directory, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) & 0o077 or not os.path.samestat(info, named)):
+                    raise ValueError("Preflight worker lock changed during recovery")
+                if launch is not None:
+                    journal.verify_worker_lock(directory, operations, identifier, descriptor,
+                                               launch["worker_lock_sha256"], binding)
+                    current, _ = journal.read(operations / (identifier + "-worker-request.json"))
+                    if current != launch:
+                        raise ValueError("Preflight worker launch changed during recovery")
+            deadline = journal.autonomous_deadline(str(contract))
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Autonomous deadline reached before preflight recovery publication")
+            events = workflow.history(contract.parent / repo, value)
+            if not events or events[-1][1] != state_path or workflow.guarded_sha(state_path, value) != state_hash:
+                raise ValueError("Preflight recovery state changed before publication")
+            current = preflight_recovery.decision(contract, value, repo, state_path, state_hash, number, reason,
+                                                  workflow=workflow, journal=journal)
+            if current != decision:
+                raise ValueError("Preflight recovery evidence changed before publication")
+            for identifier in attempts:
+                retired, *_ = preintent_retry.paths(contract, identifier)
+                runtime.guard(contract, [retired])
+                if review.phase.artifact_exists(retired):
+                    preintent_retry.validate(contract, value, repo, identifier, state_hash,
+                                             workflow=workflow, journal=journal, live=True)
+                task_path = operations / (identifier + "-gate-task.json")
+                runtime.guard(contract, [task_path])
+                task, _ = journal.read(task_path)
+                preflight(str(contract), identifier, task["argv"], task["cwd"], None, task["locks"])
+            journal.validate_lock_fds(expected_locks, repository_fds)
+            for identifier, descriptor, launch in workers:
+                named = os.stat(identifier + ".lock", dir_fd=directory, follow_symlinks=False)
+                if not os.path.samestat(named, os.fstat(descriptor)):
+                    raise ValueError("Preflight worker lock changed during recovery")
+                if launch is not None:
+                    journal.verify_worker_lock(directory, operations, identifier, descriptor,
+                                               launch["worker_lock_sha256"], binding)
+            deadline = journal.autonomous_deadline(str(contract))
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Autonomous deadline reached before preflight recovery publication")
+
+        verify()
+        yield verify
+
+
 def record_preflight_recovery(project_root, contract_path, repo, reason, *, inherited_policy=(),
-                              expected_contract_sha256=None):
+                              expected_contract_sha256=None, host_verifier=None, host_gate=None, rejoin_only=False,
+                              expected_prior_phase=None):
     """Authorize a bounded recheck under the caller's original controller binding."""
     policies = runtime.normalize_policy(inherited_policy)
     if policies and expected_contract_sha256 is None:
@@ -768,11 +1076,14 @@ def record_preflight_recovery(project_root, contract_path, repo, reason, *, inhe
         raise ValueError("Invalid selected recovery contract hash")
     if policies or expected_contract_sha256 is not None:
         with runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
-            return _record_preflight_recovery(project_root, contract_path, repo, reason)
-    return _record_preflight_recovery(project_root, contract_path, repo, reason)
+            return _record_preflight_recovery(project_root, contract_path, repo, reason, host_verifier=host_verifier,
+                                              host_gate=host_gate, rejoin_only=rejoin_only, expected_prior_phase=expected_prior_phase)
+    return _record_preflight_recovery(project_root, contract_path, repo, reason, host_verifier=host_verifier,
+                                      host_gate=host_gate, rejoin_only=rejoin_only, expected_prior_phase=expected_prior_phase)
 
 
-def _record_preflight_recovery(project_root, contract_path, repo, reason):
+def _record_preflight_recovery(project_root, contract_path, repo, reason, *, host_verifier=None, host_gate=None,
+                               rejoin_only=False, expected_prior_phase=None):
     """Record or rejoin an existing preflight recovery without rewriting its history."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
@@ -786,7 +1097,15 @@ def _record_preflight_recovery(project_root, contract_path, repo, reason):
         fd = journal.descriptor_paths.open_shared_file("gates-step.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                                                        0o600, dir_fd=directory)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if host_verifier is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise BlockingIOError("Preflight gate is busy; observe the current operation") from error
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            if host_verifier is not None:
+                host_verifier()
             events = workflow.history(contract.parent / repo, value)
             if not events or events[-1][2].get("status") != "initialized":
                 raise ValueError("Preflight recovery requires an initialized repository")
@@ -808,11 +1127,26 @@ def _record_preflight_recovery(project_root, contract_path, repo, reason):
                     retirement, *_ = preintent_retry.paths(contract, preflight_recovery.identifier(state_hash, attempt))
                     runtime.guard(contract, [end, retirement])
                     if not review.phase.artifact_exists(end) and not review.phase.artifact_exists(retirement):
+                        if expected_prior_phase is not None:
+                            saved_marker, _ = journal.read(marker)
+                            if not isinstance(saved_marker, dict) or saved_marker.get("prior_phase") != expected_prior_phase:
+                                raise ValueError("Preflight recovery names a different failed operation")
+                        with host_gate() if host_gate is not None else nullcontext():
+                            identifier = preflight_recovery.identifier(state_hash, attempt)
+                            observed = inspect_preflight_worker(contract, value, operations, identifier)
+                            if observed.get("status") != "absent":
+                                raise ValueError("Preflight recovery recheck is active or unconfirmed; observe its operation")
+                            if host_verifier is not None:
+                                host_verifier()
                         return {"status": "recorded", "recovery_path": str(marker), "recovery": number,
                                 "limit": limit, "rejoined": True}
                     continue
+                if rejoin_only:
+                    raise ValueError("No recorded preflight recovery is available to resume")
                 decision = preflight_recovery.decision(contract, value, repo, state_path, state_hash, number, reason,
                                                        workflow=workflow, journal=journal)
+                if expected_prior_phase is not None and decision.get("prior_phase") != expected_prior_phase:
+                    raise ValueError("Preflight recovery names a different failed operation")
                 technical = value.get("autonomy", {}).get("technical_retries", 0)
                 first = 0 if number == 1 else technical + number - 1
                 for attempt in range(first, technical + number):
@@ -826,8 +1160,22 @@ def _record_preflight_recovery(project_root, contract_path, repo, reason):
                     runtime.guard(contract, [task_path])
                     task, _ = journal.read(task_path)
                     preflight(str(contract), prior, task["argv"], task["cwd"], None, task["locks"])
-                journal.publish(marker, decision, policy_contract=str(contract))
+                with bound_preflight_recovery_boundary(contract, value, repo, state_path, state_hash, number,
+                                                       reason, decision, directory, fd) as verify:
+                    def verify_publication():
+                        verify()
+                        if host_verifier is not None:
+                            host_verifier()
+                        deadline = journal.autonomous_deadline(str(contract))
+                        if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                            raise ValueError("Autonomous deadline reached before preflight recovery publication")
+                    with host_gate() if host_gate is not None else nullcontext():
+                        journal.publish(marker, decision, policy_contract=str(contract), before_link=verify_publication)
+                        # Detect changed lock identities while the descriptors remain held.
+                        verify_publication()
                 return {"status": "recorded", "recovery_path": str(marker), "recovery": number, "limit": limit}
+            if rejoin_only:
+                raise ValueError("No recorded preflight recovery is available to resume")
             raise ValueError("Preflight recovery budget exhausted")
         finally:
             os.close(fd)
@@ -958,7 +1306,8 @@ def _advance(project, contract, value, repo, kind, *, matrix_refresh=None):
     if old is not None:
         return old
     review.review.publish_once(declaration, task)
-    observation = journal.inspect_current(operations, identifier)
+    observation = (inspect_preflight_worker(contract, value, operations, identifier) if kind == "preflight"
+                   else journal.inspect_current(operations, identifier))
     if observation.get("binding_status") == "unverified":
         return {"status": ("blocked" if observation["status"] == "uncertain" else observation["status"]), "phase_id": identifier,
                 "reason": observation["binding_reason"], "observation": observation}

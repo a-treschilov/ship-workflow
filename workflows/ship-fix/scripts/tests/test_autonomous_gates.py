@@ -600,6 +600,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
             self.assertEqual("ready", self.finish_preflight()["status"])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
         self.source.write_text("later implementation\n")
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
         state = workflow.history(self.run / "api")[0][1]
@@ -621,6 +622,78 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         recovery_path.write_text(json.dumps(altered))
         with self.assertRaises(ValueError):
             workflow.validate_history(self.contract, "api")
+
+    def test_bound_preflight_recovery_resumes_historical_worker(self):
+        marker = self.project / "environment-ready"
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+            "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8, "slice_review_fix_limit": 5,
+            "gate_fix_limit": 3, "technical_retries": 0, "preflight_recovery_retries": 1, "deadline_seconds": 86400}
+        self.c["telemetry_policy"] = {"repair_phase_required": True, "agent_review_required": True}
+        self.c["preflight_checks"]["api"][0] = {"id": "env.runtime", "kind": "empirical",
+            "verification": "environment is ready", "argv": [sys.executable, "-I", "-B", "-c",
+            "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 1)"]}
+        self.save("contract.json", self.c)
+        self.move("initialized")
+        supervisor = gates.load("autonomous_supervisor")
+        self.save("run.json", {"schema_version": 2, "run_id": self.c["run_id"], "workflow": self.c["workflow"],
+                               "repos": self.c["repos"], "started_at": datetime.now(timezone.utc).isoformat(),
+                               "description": "Historical run"})
+        supervisor.schedule.binding(Path(self.contract), self.c, datetime.now(timezone.utc))
+        failed = self.finish_preflight()
+        self.assertEqual("blocked", failed["status"], failed)
+        operations = self.run / "operations"
+        request = json.loads((operations / (failed["phase_id"] + "-worker-request.json")).read_text())
+        self.assertNotIn("worker_binding_sha256", request)
+        for name in ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock"):
+            (operations / name).touch(mode=0o600)
+        controller, control = (operations / "supervisor.lock").stat(), (operations / "supervisor-control.lock").stat()
+        config = {"schema_version": 1, "project_root": str(self.project), "contract_path": self.contract,
+                  "contract_sha256": workflow.sha(self.contract), "host": "codex", "executable": sys.executable,
+                  "lock_device": controller.st_dev, "lock_inode": controller.st_ino,
+                  "control_device": control.st_dev, "control_inode": control.st_ino}
+        gates.journal.publish(operations / "supervisor-config.json", config)
+        gates.journal.publish(operations / "supervisor-status.json", {**failed, "repo": "api", "stage": "preflight"})
+        marker.touch()
+        selected = workflow.sha(self.contract)
+        configuration = workflow.sha(operations / "supervisor-config.json")
+        result = supervisor.bound_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
+            inherited_policy=(), expected_contract_sha256=selected, expected_config_sha256=configuration)
+        self.assertEqual("recorded", result["status"], result)
+        excluded = ((str(self.run), ("operations/" + failed["phase_id"] + "-stdout",)),)
+        saved = json.loads((operations / "supervisor-status.json").read_text())
+        with workflow.state.controller_binding.scope(self.contract, excluded, selected), \
+             patch.object(supervisor.journal, "inspect", wraps=supervisor.journal.inspect) as inspect:
+            refused = supervisor.start(self.project, self.contract, "codex", sys.executable,
+                expected_status=saved, inherited_policy=excluded, expected_contract_sha256=selected,
+                expected_config_sha256=configuration)
+        self.assertEqual("uncertain", refused["status"], refused)
+        self.assertIn("read_excludes", refused["reason"])
+        self.assertFalse(any(call.args[1] == failed["phase_id"] for call in inspect.call_args_list))
+        resume = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
+                  "--contract", self.contract, "--contract-sha256", selected,
+                  "--controller-config-sha256", configuration,
+                  "--repositories", json.dumps([{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]),
+                  "--read-policy", json.dumps({"read_excludes": self.c.get("read_excludes", {}),
+                                              "inherited_read_policy": self.c.get("inherited_read_policy")})]
+        resumed = subprocess.run(resume, cwd=self.project, capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, resumed.returncode, resumed.stderr)
+        self.assertEqual("running", json.loads(resumed.stdout)["status"], resumed.stdout)
+        try:
+            until = time.monotonic() + 60
+            while time.monotonic() < until:
+                if workflow.history(self.run / "api")[-1][2]["status"] == "ready":
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("Historical controller did not recheck preflight")
+            self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        finally:
+            supervisor.stop(self.contract)
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                if supervisor.status(self.contract).get("status") not in {"running", "stopping"}:
+                    break
+                time.sleep(.05)
 
     def test_preflight_recoveries_remain_bounded_and_seal_both_failures(self):
         marker = self.project / "environment-ready"
@@ -1980,6 +2053,30 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual(("uncertain", "First correction", "inspect-evidence"),
                          (second_result["status"], second_result["recorded_reason"], second_result["next_action"]))
         self.assertEqual(1, len(list((self.run / "operations").glob("same-run-recovery-*-request.json"))))
+
+    def test_controller_contention_joins_an_unsuccessful_recovery_without_spending_another_attempt(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "recovery_retries": 2, "deadline_seconds": 86400}
+        self.c["required_gates"]["api"][0]["recovery_probe"] = {
+            "argv": [sys.executable, "-I", "-B", "-c", "raise SystemExit(7)"], "unavailable_exit_code": 7}
+        self.reviewed("raise SystemExit(1)")
+        failed = self.finish()
+        ledger = gates.load("recovery_ledger")
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            first = ledger.recover(self.contract, failed["blocker"], "First correction")
+            if first["status"] not in {"running", "uncertain"}:
+                break
+            time.sleep(.02)
+        self.assertEqual(("blocked", 1), (first["status"], first["recovery"]))
+        joined = ledger.recover(self.contract, failed["blocker"], "Concurrent correction", controller_contended=True)
+        self.assertEqual(("uncertain", 1, "First correction"),
+                         (joined["status"], joined["recovery"], joined["recorded_reason"]))
+        self.assertEqual(1, len(list((self.run / "operations").glob("same-run-recovery-*-request.json"))))
+        later = ledger.recover(self.contract, failed["blocker"], "A new correction")
+        self.assertEqual(2, later["recovery"])
 
     def prepare_two_unavailable_dependencies(self, code="raise SystemExit(7)"):
         self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",

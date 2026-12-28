@@ -334,6 +334,15 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
                     pass
         self.assertIsNone(binding.current())
 
+    def test_nested_binding_preserves_original_policy_sequence(self):
+        path = Path(self.contract).resolve()
+        restriction = (str(self.repo.resolve()), ("private",))
+        policy = (restriction, restriction)
+        binding = workflow.state.controller_binding
+        with binding.scope(path, policy, "a" * 64):
+            with binding.scope(path, policy, "a" * 64):
+                self.assertEqual(policy, binding.current()["inherited_policy"])
+
     def test_helper_main_shares_binding_with_independently_loaded_runtime(self):
         path = Path(self.contract).resolve()
         policy = ((str(self.repo.resolve()), ("private",)),)
@@ -419,6 +428,131 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
             finally:
                 worker.terminate()
                 worker.wait(timeout=10)
+
+    def test_new_bound_preflight_seals_original_lock_in_request_and_intent(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        identifier = "auto-preflight-lock-binding"
+        journal = supervisor.journal
+        command = [sys.executable, "-c", "print('checked')"]
+        with workflow.state.controller_binding.scope(path, (), expected):
+            worker = journal.start_worker(directory, identifier, command, self.repo.resolve(),
+                                          policy_contract=str(path))
+            self.assertEqual(0, worker.wait(timeout=20))
+            launch, _ = journal.read(directory / (identifier + "-worker-request.json"))
+            intent, _ = journal.read(directory / (identifier + "-intent.json"))
+            identity, digest = journal.read(directory / (identifier + "-worker-lock.json"))
+            self.assertEqual(digest, launch["worker_lock_sha256"])
+            self.assertEqual(digest, intent["worker_lock_sha256"])
+            self.assertEqual(expected, identity["contract_sha256"])
+            self.assertEqual("finished", journal.inspect_current(directory, identifier)["status"])
+            lock = directory / (identifier + ".lock")
+            lock.unlink()
+            lock.touch(mode=0o600)
+            observed = journal.inspect_current(directory, identifier)
+            self.assertEqual(("uncertain", "unverified"), (observed["status"], observed["binding_status"]))
+            with self.assertRaisesRegex(ValueError, "lock identity changed"):
+                journal.execute(directory, identifier, command, self.repo.resolve(), policy_contract=str(path))
+            lock.unlink()
+            with self.assertRaisesRegex(ValueError, "reconciliation"):
+                journal.execute(directory, identifier, command, self.repo.resolve(), policy_contract=str(path))
+            self.assertFalse(lock.exists())
+
+    def test_new_bound_preflight_incomplete_lock_identity_is_not_relaunched(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        identifier = "auto-preflight-interrupted-binding"
+        journal = supervisor.journal
+        lock = directory / (identifier + ".lock")
+        lock.touch(mode=0o600)
+        os.link(lock, directory / (identifier + "-worker-lock"))
+        with workflow.state.controller_binding.scope(path, (), expected), \
+             patch.object(journal.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "reconciliation"):
+                journal.start_worker(directory, identifier, [sys.executable, "-c", "pass"],
+                                     self.repo.resolve(), policy_contract=str(path))
+            popen.assert_not_called()
+        self.assertFalse((directory / (identifier + "-worker-request.json")).exists())
+
+    def test_new_bound_preflight_does_not_load_excluded_worker_imports(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        journal = supervisor.journal
+        library = Path(journal.__file__).resolve().parent
+        policy = ((str(library), ("runtime_access.py",)),)
+        original_spec = importlib.util.spec_from_file_location
+        def guarded_spec(name, location, *args, **kwargs):
+            self.assertNotEqual(library / "runtime_access.py", Path(location), "excluded helper was loaded")
+            return original_spec(name, location, *args, **kwargs)
+        with workflow.state.controller_binding.scope(path, policy, expected), \
+             patch.object(importlib.util, "spec_from_file_location", side_effect=guarded_spec), \
+             patch.object(journal.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                journal.start_worker(directory, "auto-preflight-excluded-import", [sys.executable, "-c", "pass"],
+                                     self.repo.resolve(), policy_contract=str(path))
+            popen.assert_not_called()
+        self.assertEqual([], list(directory.iterdir()))
+
+    def test_new_bound_preflight_unconfirmed_launch_requires_reconciliation(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        identifier = "auto-preflight-unconfirmed-launch"
+        journal = supervisor.journal
+        command = [sys.executable, "-c", "pass"]
+        with workflow.state.controller_binding.scope(path, (), expected):
+            with patch.object(journal.subprocess, "Popen", side_effect=OSError("launch outcome unavailable")):
+                with self.assertRaisesRegex(OSError, "launch outcome unavailable"):
+                    journal.start_worker(directory, identifier, command, self.repo.resolve(), policy_contract=str(path))
+            launch_path = directory / (identifier + "-worker-request.json")
+            original = launch_path.read_bytes()
+            observed = journal.inspect_current(directory, identifier)
+            self.assertEqual(("uncertain", "unverified"), (observed["status"], observed["binding_status"]))
+            self.assertIn("requires reconciliation", observed["binding_reason"])
+            with patch.object(journal.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(ValueError, "requires reconciliation"):
+                    journal.start_worker(directory, identifier, command, self.repo.resolve(), policy_contract=str(path))
+                popen.assert_not_called()
+            self.assertEqual(original, launch_path.read_bytes())
+            self.assertFalse((directory / (identifier + "-intent.json")).exists())
+        unbound = journal.inspect_current(directory, identifier)
+        self.assertEqual(("uncertain", "unverified"), (unbound["status"], unbound["binding_status"]))
+
+    def test_new_bound_preflight_does_not_publish_result_after_lock_replacement(self):
+        path = Path(self.contract).resolve()
+        expected = workflow.sha(path)
+        directory = self.run.resolve() / "operations"
+        directory.mkdir()
+        identifier = "auto-preflight-replaced-while-running"
+        command = [sys.executable, "-c", "pass"]
+        journal = supervisor.journal
+        with workflow.state.controller_binding.scope(path, (), expected):
+            with patch.object(journal.subprocess, "Popen", side_effect=OSError("dispatch interrupted")):
+                with self.assertRaisesRegex(OSError, "dispatch interrupted"):
+                    journal.start_worker(directory, identifier, command, self.repo.resolve(), policy_contract=str(path))
+            launch, _ = journal.read(directory / (identifier + "-worker-request.json"))
+            lock = directory / (identifier + ".lock")
+            descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+            def replace_during_execution(*_args, **_kwargs):
+                lock = directory / (identifier + ".lock")
+                lock.unlink()
+                lock.touch(mode=0o600)
+                return {"exit_code": 0, "error": None}
+            with patch.object(journal, "run_process", side_effect=replace_during_execution):
+                with self.assertRaisesRegex(ValueError, "lock identity changed"):
+                    journal.execute(directory, identifier, command, self.repo.resolve(), policy_contract=str(path),
+                                    inherited_lock=descriptor, worker_lock_sha256=launch["worker_lock_sha256"])
+            self.assertTrue((directory / (identifier + "-intent.json")).exists())
+            self.assertFalse((directory / (identifier + "-result.json")).exists())
+            observed = journal.inspect_current(directory, identifier)
+            self.assertEqual(("uncertain", "unverified"), (observed["status"], observed["binding_status"]))
 
     def test_historical_result_without_worker_binding_remains_observable_but_unverified(self):
         path = Path(self.contract).resolve()
@@ -567,6 +701,34 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
                 with self.assertRaises((ValueError, OSError, KeyError, TypeError)):
                     runner.main([*command, "--contract", str(path)])
             self.assertEqual([], opened, "Direct recovery opened excluded content")
+
+    def test_bound_recover_cli_refuses_retargeted_contract_before_read(self):
+        path = Path(self.contract).resolve()
+        private = path.parent / "private.json"
+        private.write_text("{}")
+        path.unlink()
+        path.symlink_to(private)
+        runner_path = Path(__file__).resolve().parents[1] / "ship_run.py"
+        spec = importlib.util.spec_from_file_location("ship_bound_recovery_policy_test", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        repositories = [{"id": "api", "path": str(self.repo.resolve())}]
+        policy = {"read_excludes": {}, "inherited_read_policy": {
+            "repo_paths": {"run": str(path.parent)}, "read_excludes": {"run": [private.name]}}}
+        binding = ["--contract", str(path), "--contract-sha256", "0" * 64,
+                   "--controller-config-sha256", "0" * 64, "--repositories", json.dumps(repositories),
+                   "--read-policy", json.dumps(policy)]
+        opened, original_open = [], builtins.open
+        def capture_open(candidate, *args, **kwargs):
+            if isinstance(candidate, (str, Path)) and Path(candidate).resolve() == private:
+                opened.append(str(candidate))
+            return original_open(candidate, *args, **kwargs)
+        with patch("builtins.open", side_effect=capture_open):
+            for command in (["recover", "--blocker", "recovery-probe-" + "0" * 64, "--reason", "fixed"],
+                            ["recover-preflight", "--repo", "api", "--reason", "fixed"]):
+                with self.assertRaises((ValueError, OSError)):
+                    runner.main([*command, *binding])
+            self.assertEqual([], opened, "Bound recovery opened excluded content")
 
     def test_new_sidecar_cannot_retroactively_bind_historical_result(self):
         path = Path(self.contract).resolve()

@@ -186,7 +186,7 @@ def read_policy_input(contract):
     return tuple(sorted((root, tuple(sorted(paths))) for root, paths in merged.items()))
 
 
-def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False, mode=0o666):
+def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False, mode=0o666, before_link=None):
     binding = _helper_access_binding or controller_binding.current()
     if binding is not None:
         contract_read_policy(binding["contract_path"])
@@ -208,6 +208,8 @@ def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False,
                     os.fsync(handle.fileno())
             if binding is not None:
                 contract_read_policy(binding["contract_path"])
+            if before_link is not None:
+                before_link()
             os.link(temporary.name, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
             if sync:
                 os.fsync(parent)
@@ -216,9 +218,10 @@ def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False,
                 os.unlink(temporary.name, dir_fd=parent)
 
 
-def write_once(path, value, *, pinned=False):
+def write_once(path, value, *, pinned=False, before_link=None):
     payload = (json.dumps(value, indent=2, ensure_ascii=True) + "\n").encode()
-    publish_once(path, lambda handle: handle.write(payload), pinned=pinned)
+    options = {"before_link": before_link} if before_link is not None else {}
+    publish_once(path, lambda handle: handle.write(payload), pinned=pinned, **options)
 
 
 def write_text_exclusive(path, text):

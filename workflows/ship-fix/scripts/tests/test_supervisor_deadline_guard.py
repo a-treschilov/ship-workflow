@@ -20,6 +20,29 @@ from autonomous_schedule_fixtures import AutonomousScheduleFixture, supervisor, 
 
 
 class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase):
+    def test_controller_deadline_is_rechecked_before_process_creation(self):
+        self.ready()
+        operations = self.run / "operations"
+        real_datetime = datetime
+        class Clock(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = real_datetime.now(tz)
+                return current + timedelta(days=2) if (operations / "supervisor-config.json").exists() else current
+        popen = subprocess.Popen
+        launched = []
+        def prevent_controller(argv, *args, **kwargs):
+            if "--worker" in argv and any(str(item).endswith("autonomous_supervisor.py") for item in argv):
+                launched.append(argv)
+                raise AssertionError("Controller was launched after its deadline")
+            return popen(argv, *args, **kwargs)
+        with patch.object(supervisor, "datetime", Clock), \
+             patch.object(supervisor.subprocess, "Popen", side_effect=prevent_controller):
+            with self.assertRaisesRegex(ValueError, "deadline reached before controller launch"):
+                supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        self.assertEqual([], launched)
+        self.assertFalse((operations / "supervisor-status.json").exists())
+
     def test_hash_is_sent_to_guards_without_inherited_exclusions(self):
         operations = self.run / "operations"
         operations.mkdir(exist_ok=True)
@@ -148,8 +171,10 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
             guard_lock.rename(original_lock)
             guard_lock.touch(mode=0o600)
             try:
-                with self.assertRaisesRegex(ValueError, "guard lock was replaced"):
-                    controller.status(self.contract)
+                observed = controller.status(self.contract)
+                self.assertEqual("uncertain", observed["status"], observed)
+                self.assertTrue(observed["reconciliation_required"], observed)
+                self.assertIn("guard lock changed", observed["reason"])
             finally:
                 guard_lock.unlink()
                 original_lock.rename(guard_lock)
@@ -347,7 +372,8 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
                 results.append(supervisor.start(self.project, self.contract, "codex", str(self.executable)))
             except Exception as error:
                 errors.append(error)
-        with patch.object(supervisor.schedule.review, "ensure_models", side_effect=delayed_models):
+        with patch.object(supervisor.schedule.review, "ensure_models", side_effect=delayed_models), \
+             patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("Unexpected controller launch")) as popen:
             thread = threading.Thread(target=launch, daemon=True)
             thread.start()
             self.assertTrue(entered.wait(30))
@@ -356,15 +382,12 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
             thread.join(30)
         self.assertFalse(thread.is_alive())
         self.assertEqual([], errors)
-        self.assertEqual("running", results[0]["status"])
-        deadline = time.monotonic() + 60
-        status = {}
-        while time.monotonic() < deadline:
-            status = supervisor.status(self.contract)
-            if status.get("status") == "stopped":
-                break
-            time.sleep(.05)
-        self.assertEqual("stopped", status.get("status"), status)
+        popen.assert_not_called()
+        self.assertEqual("uncertain", results[0]["status"])
+        self.assertTrue(results[0]["reconciliation_required"])
+        self.assertEqual("uncertain", supervisor.status(self.contract)["status"])
+        self.assertTrue((self.run / "operations/supervisor-stop.json").exists())
+        self.assertFalse((self.run / "operations/supervisor-config.json").exists())
         self.assertEqual("pre-review-passed", workflow.history(self.run / "api")[-1][2]["status"])
 
     def test_existing_supervisor_configuration_is_not_rewritten(self):
@@ -382,6 +405,10 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
                   "control_device": control_path.stat().st_dev, "control_inode": control_path.stat().st_ino}
         config_path = operations / "supervisor-config.json"
         supervisor.journal.publish(config_path, config)
+        # A legacy controller with a saved result and its existing guard can
+        # be resumed without rewriting its pre-guard-identity configuration.
+        (operations / "supervisor-guard.lock").touch(mode=0o600)
+        supervisor.journal.publish(operations / "supervisor-status.json", {"status": "blocked", "reason": "legacy result"})
         original = config_path.read_bytes()
         launched = supervisor.start(self.project, self.contract, "codex", str(self.executable))
         self.assertEqual("running", launched["status"])
@@ -499,6 +526,7 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(loader.loadTestsFromName(name, SupervisorDeadlineGuardTests) for name in (
+        "test_controller_deadline_is_rechecked_before_process_creation",
         "test_hash_is_sent_to_guards_without_inherited_exclusions",
         "test_controller_restart_keeps_inherited_policy",
         "test_controller_start_rejects_changed_receipt_contract",

@@ -25,7 +25,8 @@ def main(argv):
     repositories, policy = json.loads(repositories_json), json.loads(policy_json)
     runner.guard_initial_imports(repositories, policy)
     bootstrap = runner.bootstrap_module()
-    observed = bootstrap.status(Path.cwd().resolve(), bootstrap_dir, repositories, policy)
+    observed = bootstrap.status(Path.cwd().resolve(), bootstrap_dir, repositories, policy,
+                                expected_target=(contract_text, digest))
     receipt = observed.get("bootstrap_target_receipt")
     if (observed.get("reconciliation_required") or observed.get("unresolved_operations")
             or observed.get("controller_observation_error") or not isinstance(receipt, dict)

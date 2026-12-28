@@ -152,8 +152,10 @@ result already exists, the request reports uncertainty without spending another 
 If lock identity is lost during publication, the response reports unknown exact budget usage and an audited
 lower bound until the history can be inspected. A missing recovery lock or its identity anchor requires reconciliation;
 older observations remain available for read-only audit.
-The direct command supports compatible unbound history but cannot yet recover a controller-bound observation;
-its inherited-policy limitations are described in the protocol.
+The bound command accepts the original contract and controller configuration hashes, repository mapping and read
+policy retained by the supervising host. It checks the diagnosed blocker and controller serialization before
+recording or observing the correction. The legacy form remains available for compatible unbound history without
+controller evidence; its inherited-policy limitations are described in the protocol.
 Recovery of a repository check requires a confirmed result for its failed operation; an unverified worker result
 requires reconciliation before a new observation or retry.
 While a recovery request is being recorded, status reports that the recovery budget is being updated and asks the
@@ -204,6 +206,12 @@ Publication requires filesystem support for exclusive renames and atomic index e
 witness remains in run history, or beside the archived plan if run-local placement is unavailable.
 `auto-status` observes the saved bootstrap directory using its original repository mapping and read policy,
 without reopening the plan or starting a worker.
+An active host that independently retained the selected contract path and SHA-256 can supply both
+`--target-contract` and `--target-sha256` to check the bootstrap receipt against that selection before diagnosis.
+Retain the `controller_config_sha256` returned by `start` or exposed from a verified bootstrap start response;
+pass it as `--controller-config-sha256` to allow a bound reobservation of a sealed failed empirical preflight or
+an unavailable dependency of a failed repository check. The
+host must also retain the original policy and observe the helper-loading restrictions in the protocol.
 New bootstraps record their selected run before controller start, so an authenticated receipt can locate the
 controller after a worker exits even if its final response was lost. Status observes the controller independently;
 an incomplete or conflicting record still requires inspection.
@@ -244,12 +252,27 @@ on resume when the original binding can be verified. A stopped integrated-slice 
 because the direct resume command cannot authenticate its original inherited policy. These commands operate on an
 existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
-If attribution status is missing, direct start cannot safely inspect operations without the original policy and may
-miss a live worker; retain the run and reconcile its evidence before starting it.
-Direct controller and recovery commands cannot yet accept a separately supplied inherited read policy before
-opening the contract. When such a policy applies, retain the run and follow the current limitations in the
-[protocol](workflows/ship-fix/PROTOCOL.md) before invoking them. `auto-status` also cannot safely load bootstrap
-helpers covered by the caller's exclusions.
+If controller status is unreadable or invalid, or is missing while its configuration exists, direct start requires
+reconciliation unless the launch fence confirms the first launch was cancelled or failed before dispatch. When
+both status and configuration are missing, direct start cannot safely inspect operations
+without the original policy and may miss a live worker; retain the run and reconcile its evidence before starting it.
+Missing controller or guard locks alongside surviving controller evidence require reconciliation; the control
+commands do not recreate those missing locks. Start and status also require reconciliation for a missing saved
+control lock. `stop_request_may_exist` indicates that a stop request may already exist, including one published by
+an earlier call, and must be inspected.
+A confirmed controller spawn failure consumes the existing controller retry budget; an ambiguous launch remains
+unresolved until its operation can be reconciled.
+A saved worker observation, including a terminal label, or a running operation with no observation also blocks
+direct restart until its original operation can be reconciled under the original binding.
+For bound `status`, `resume`, `recover` and `recover-preflight`, provide all of `--contract-sha256`, `--controller-config-sha256`,
+`--repositories` and `--read-policy` from the supervising host's independently retained inputs. The bound recovery
+checks that the controller and guard are inactive, preserves the existing deadline and budget, and joins a matching
+recorded correction. Its reason is an account of the correction; the check must actually pass on a later recheck.
+When controller evidence exists, unbound `recover-preflight` requires reconciliation. Legacy recovery without
+controller evidence retains its existing interface. Bound `resume` accepts the same four inputs after a recorded preflight correction or confirmed unavailable pre-review/gates dependency correction; it revalidates the original operation and correction before restarting the same controller.
+Unbound controller commands cannot accept an inherited read policy before opening the contract.
+The host must guard the `ship_run.py` entry point before Python opens it; see the
+[protocol](workflows/ship-fix/PROTOCOL.md) for the helper-loading and trusted-namespace limits.
 `status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
 budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
 If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require

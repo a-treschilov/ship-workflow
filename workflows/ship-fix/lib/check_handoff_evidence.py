@@ -78,6 +78,21 @@ def seals(contract, value, identifier, *, workflow, intent_sha256=None, contract
                          "intent_sha256": captured_intent_sha, "binding_sha256": binding["binding_sha256"]}),
                      "Check operation handoff binding differs")
     result = {str(request_path): request_hash, str(binding_path): binding_hash, **predispatch_hashes}
+    has_lock = "worker_lock_sha256" in request or "worker_lock_sha256" in intent
+    if has_lock:
+        lock_path = directory / (identifier + "-worker-lock.json")
+        lock, lock_hash = capture(lock_path)
+        workflow.require(identifier.startswith("auto-preflight-")
+                         and isinstance(lock, dict)
+                         and set(lock) == {"schema_version", "id", "lock", "anchor", "contract_sha256", "device", "inode"}
+                         and type(lock.get("schema_version")) is int and lock["schema_version"] == 1
+                         and lock.get("id") == identifier and lock.get("lock") == identifier + ".lock"
+                         and lock.get("anchor") == identifier + "-worker-lock"
+                         and lock.get("contract_sha256") == actual_contract_sha
+                         and type(lock.get("device")) is int and type(lock.get("inode")) is int
+                         and request.get("worker_lock_sha256") == intent.get("worker_lock_sha256") == lock_hash,
+                         "Check operation worker lock binding differs")
+        result[str(lock_path)] = lock_hash
     if completion_exists:
         result[str(completed_path)] = completed_hash
     return result

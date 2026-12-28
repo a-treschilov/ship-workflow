@@ -7,6 +7,22 @@ designs that make behavior easy to understand, verify, and maintain.
 [`PROTOCOL.md`](../workflows/ship-fix/PROTOCOL.md) defines lifecycle behavior and evidence rules.
 [`AGENTS.md`](../AGENTS.md) defines repository invariants. Apply the principles below within those contracts.
 
+## Proportional design
+
+- Start with the requested user outcome and the normal end-to-end path. Prefer the simplest design that satisfies
+  the stated requirements and existing contracts, and reuse the mechanisms already present in the package.
+- Add a layer, fallback, configuration option, or new dependency when it addresses a concrete requirement,
+  observed failure, or supported operating condition. Explain its purpose where that is not clear from the code.
+- Do not build speculative frameworks or elaborate recovery paths for hypothetical situations without evidence
+  that they matter for this task. If such a case remains relevant, describe the limitation instead of expanding
+  the implementation without a reason.
+- Keep verification proportional too: cover the normal path and the interruption, concurrency, compatibility,
+  and evidence cases required by the task or protocol. Add other cases when they reveal a distinct meaningful risk,
+  rather than multiplying tests that repeat the implementation.
+- Simplicity does not permit skipping an explicit requirement, weakening the evidence rules, resetting budgets,
+  or presenting an unverified result as complete. When a real constraint makes a simple solution insufficient,
+  address the constraint at the existing boundary and keep the tradeoff clear.
+
 ## SOLID
 
 ### Single responsibility

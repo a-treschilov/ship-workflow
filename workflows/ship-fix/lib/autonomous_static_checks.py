@@ -359,7 +359,9 @@ def advance(project_root, contract_path, repo, host, executable, *, stage, verif
                        if observed.get("binding_status") == "unverified" else {})}
         if observed["status"] == "absent":
             return {"status": "blocked", "phase_id": identifier,
-                    "reason": "Static checker did not publish an intent; reconciliation is required"}
+                    "reason": "Static checker did not publish an intent; reconciliation is required",
+                    "observation": {"status": "unavailable", "possibly_live": True},
+                    "reconciliation_required": True, "next_action": "observe"}
         try:
             phase.agent_operation.require_phase_status(observed, "passed")
             outcome = "passed"

@@ -102,6 +102,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/bootstrap_preintent_retry.py` | Bind a failed bootstrap launch to the original configuration, deadline and diagnostic before bounded retry | Restart an uncertain bootstrap worker or create a replacement run |
 | `lib/bootstrap_receipt.py` | Frame and validate a request-bound bootstrap target locator in captured output | Prove controller start or completion, or accept conflicting evidence |
 | `lib/controller_binding.py` | Carry the selected contract hash and inherited read policy through a controller step and its helper handoffs | Replace durable operation evidence or authorize an uncertain retry |
+| `lib/worker_lock_identity.py` | Retain and verify the original operation-lock identity for new bound preflight workers | Prove descendant exit or retrofit an identity to historical work |
 | `lib/preflight_preintent_retry.py` | Bind retired preflight, repository and slice pre-review launches to their state, phase and diagnostic before bounded retry | Treat the failed launch as passing check evidence |
 | `lib/preflight_recovery.py` | Bind separately authorized preflight rechecks to the initialized state and earlier failed operations or retired launches | Assert that a reported correction or failed check passed |
 | `lib/recovery_probe.py`, `lib/scenario_recovery_probe.py`, `lib/recovery_ledger.py` | Observe declared check or scenario dependencies and serialize bounded, source-bound recovery requests | Treat a correction or an uncertain probe as a passing check |
@@ -193,9 +194,15 @@ detached supervisor and cannot operate after the supervising host has stopped. O
 blocker reasons from observed completed reviewer and supported repair responses; the stored status does not
 substitute for the original operation evidence.
 Controller status also retains the scheduler's lifecycle stage and available operation observations.
+For new bound preflight workers, the request and intent seal the original lock identity. An active host can retain
+the start configuration hash and use it with the original contract selection and policy to reobserve an empirical
+failure or record a bounded preflight correction. The worker, repository, gate and run locks are retained through
+recovery publication; missing identities remain uncertain. Bound resume revalidates a recorded preflight or unavailable pre-review/gates dependency correction
+before restarting the original controller; it does not prove that uncooperative writers cannot replace files between filesystem operations.
 For integrated-slice attribution, the active controller records the selected operation before dispatch and before
 each observation. The guard checks surviving attribution artifacts under the original policy before settling an
-interrupted controller; uncertain evidence remains blocked without a new technical retry. The direct start path
+interrupted controller; a confirmed observer can restore its missing phase end after revalidating its original binding,
+while uncertain evidence remains blocked without a new technical retry. The direct start path
 still cannot safely inspect a missing status without a trusted original policy, and a stopped attribution cannot
 yet be resumed through that path.
 

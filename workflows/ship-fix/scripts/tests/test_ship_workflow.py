@@ -1,7 +1,7 @@
 """Executable v2 lifecycle fixtures, without agents, Docker or product repositories."""
 
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -492,6 +492,95 @@ class WorkflowLifecycleTests(LifecycleFixture, unittest.TestCase):
                                   event="phase-end", repo="api", status="passed", end_reason="done",
                                   at="2026-10-12T00:10:00Z")
         self.assertEqual(workflow.sha(str(start)), state.load(end)["start_sha256"])
+
+    def test_phase_boundary_rechecks_caller_evidence_before_publication(self):
+        start = self.run / "telemetry/guarded-end-start.json"
+        end = self.run / "telemetry/guarded-end-end.json"
+        workflow.phase_from_flags(self.contract, str(start), phase_id="guarded-end", phase="review",
+                                  event="phase-start", repo="api", at="2026-10-12T00:00:00Z")
+        evidence = self.root / "caller-observation"
+        evidence.write_text("changed")
+        request = {"phase_id": "guarded-end", "phase": "review", "event": "phase-end", "repo": "api",
+                   "status": "passed", "end_reason": "done", "at": "2026-10-12T00:10:00Z"}
+        def verify():
+            if evidence.read_text() != "confirmed":
+                raise ValueError("Observation changed")
+        with self.assertRaisesRegex(ValueError, "Observation changed"):
+            workflow.phase_from_record(self.contract, dict(request), str(end), before_link=verify)
+        self.assertFalse(end.exists())
+        evidence.write_text("confirmed")
+        workflow.phase_from_record(self.contract, dict(request), str(end), before_link=verify)
+        self.assertEqual(workflow.sha(str(start)), state.load(end)["start_sha256"])
+
+    def test_phase_boundary_does_not_publish_after_lock_deadline(self):
+        start = self.run / "telemetry/deadline-bound-start.json"
+        end = self.run / "telemetry/deadline-bound-end.json"
+        workflow.phase_from_flags(self.contract, str(start), phase_id="deadline-bound", phase="review",
+                                  event="phase-start", repo="api", at="2026-10-12T00:00:00Z")
+        request = {"phase_id": "deadline-bound", "phase": "review", "event": "phase-end", "repo": "api",
+                   "status": "passed", "end_reason": "done", "at": "2026-10-12T00:10:00Z"}
+        with self.assertRaisesRegex(TimeoutError, "deadline expired"):
+            workflow.phase_from_record(self.contract, request, str(end),
+                                       lock_deadline=datetime.now(timezone.utc) - timedelta(seconds=1))
+        self.assertFalse(end.exists())
+
+    def test_phase_deadline_is_checked_after_caller_verification(self):
+        start = self.run / "telemetry/deadline-after-check-start.json"
+        end = self.run / "telemetry/deadline-after-check-end.json"
+        workflow.phase_from_flags(self.contract, str(start), phase_id="deadline-after-check", phase="review",
+                                  event="phase-start", repo="api", at="2026-10-12T00:00:00Z")
+        request = {"phase_id": "deadline-after-check", "phase": "review", "event": "phase-end", "repo": "api",
+                   "status": "passed", "end_reason": "done", "at": "2026-10-12T00:10:00Z"}
+        deadline = datetime.now(timezone.utc) + timedelta(minutes=5)
+        called = []
+
+        class ExpiredClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return deadline + timedelta(seconds=1)
+
+        def verify():
+            called.append(True)
+            clock = patch.object(workflow.phase_events, "datetime", ExpiredClock)
+            clock.start()
+            self.addCleanup(clock.stop)
+
+        with self.assertRaisesRegex(TimeoutError, "publication deadline expired"):
+            workflow.phase_from_record(self.contract, request, str(end), before_link=verify,
+                                       lock_deadline=deadline)
+        self.assertEqual([True], called)
+        self.assertFalse(end.exists())
+
+    def test_recovered_review_deadline_is_checked_after_caller_verification(self):
+        start = self.run / "telemetry/recovery-deadline-start.json"
+        end = self.run / "telemetry/recovery-deadline-end.json"
+        workflow.phase_from_flags(self.contract, str(start), phase_id="recovery-deadline", phase="review",
+                                  event="phase-start", repo="api", at="2026-10-12T00:00:00Z")
+        request = {"phase_id": "recovery-deadline", "phase": "review", "event": "phase-end", "repo": "api",
+                   "status": "passed", "end_reason": "done", "at": "2026-10-12T00:10:00Z"}
+        deadline = datetime.now(timezone.utc) + timedelta(minutes=5)
+        original = workflow.phase_events.PhaseRecorder._phase_from_record
+        called = []
+
+        class ExpiredClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return deadline + timedelta(seconds=1)
+
+        def verify():
+            called.append(True)
+            clock = patch.object(workflow.phase_events, "datetime", ExpiredClock)
+            clock.start()
+            self.addCleanup(clock.stop)
+
+        def with_recovery_deadline(recorder, contract, record, out, **kwargs):
+            return original(recorder, contract, record, out, recovery_deadline=deadline, **kwargs)
+
+        with patch.object(workflow.phase_events.PhaseRecorder, "_phase_from_record", with_recovery_deadline):
+            with self.assertRaisesRegex(ValueError, "Autonomous deadline expired"):
+                workflow.phase_from_record(self.contract, request, str(end), before_link=verify)
+        self.assertEqual([True], called)
+        self.assertFalse(end.exists())
 
     def test_digest_empty_run_reports_uninitialized(self):
         result = workflow.digest(self.contract, "api")

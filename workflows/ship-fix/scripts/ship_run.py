@@ -235,6 +235,9 @@ def parser():
     auto_status.add_argument("--bootstrap-dir", required=True)
     auto_status.add_argument("--repositories", required=True, help="Original JSON array of {id,path} objects")
     auto_status.add_argument("--read-policy", required=True, help="Original JSON read policy")
+    auto_status.add_argument("--target-contract", help="Original absolute contract path independently retained by the host")
+    auto_status.add_argument("--target-sha256", help="Original selected contract SHA-256 independently retained by the host")
+    auto_status.add_argument("--controller-config-sha256", help="Original controller configuration SHA-256 retained from start")
     for name in ("prepare", "launch", "auto-step", "auto"):
         prepare = commands.add_parser(name)
         prepare.add_argument("--workflow", choices=("ship", "fix"), required=True)
@@ -256,20 +259,38 @@ def parser():
             prepare.add_argument("--proposal-retry-limit", type=int, default=3, help=argparse.SUPPRESS)
             prepare.add_argument("--proposal-deadline", help=argparse.SUPPRESS)
     for name in ("start", "status", "resume", "stop"):
-        command = commands.add_parser(name)
+        description = ("Supply all four original selection and policy options together for bound observation."
+                       if name == "status" else
+                       "Supply all four original selection and policy options together to resume a recorded preflight "
+                       "or unavailable pre-review/gates dependency correction."
+                       if name == "resume" else None)
+        command = commands.add_parser(name, description=description)
         command.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
         if name == "start":
             command.add_argument("--host", choices=("codex", "claude"), required=True)
             command.add_argument("--executable", required=True, help="Absolute path to the selected host executable")
+        if name in {"status", "resume"}:
+            command.add_argument("--contract-sha256", help="Original selected contract SHA-256 retained by the host")
+            command.add_argument("--controller-config-sha256", help="Original controller configuration SHA-256 retained from start")
+            command.add_argument("--repositories", help="Original JSON array of {id,path} objects")
+            command.add_argument("--read-policy", help="Original JSON read policy")
     recovery = commands.add_parser("recover-preflight", help="Record a bounded preflight recheck after an environment correction")
     recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--reason", required=True, help="Describe the correction that warrants a recheck")
+    recovery.add_argument("--contract-sha256", help="Original selected contract SHA-256 retained by the host")
+    recovery.add_argument("--controller-config-sha256", help="Original controller configuration SHA-256 retained from start")
+    recovery.add_argument("--repositories", help="Original JSON array of {id,path} objects")
+    recovery.add_argument("--read-policy", help="Original JSON read policy")
     recovery = commands.add_parser("recover", help="Record a bounded recovery after correcting a diagnosed blocker",
                                    description="Recheck a recorded dependency or retired author or reviewer host executable after a concrete correction.")
     recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
     recovery.add_argument("--blocker", required=True, help="Blocker identifier reported by status")
     recovery.add_argument("--reason", required=True, help="Describe the concrete correction")
+    recovery.add_argument("--contract-sha256", help="Original selected contract SHA-256 retained by the host")
+    recovery.add_argument("--controller-config-sha256", help="Original controller configuration SHA-256 retained from start")
+    recovery.add_argument("--repositories", help="Original JSON array of {id,path} objects")
+    recovery.add_argument("--read-policy", help="Original JSON read policy")
     return result
 
 
@@ -597,13 +618,15 @@ def diagnose_completion(supervisor, contract, current, *, expected_contract_sha2
 
 
 def start_or_join(supervisor, project, contract, host, executable, *, previous=None, expected_contract_sha256=None,
-                  inherited_policy=()):
+                  inherited_policy=(), expected_config_sha256=None):
     for attempt in range(2):
         try:
             binding = ({"expected_contract_sha256": expected_contract_sha256}
                        if expected_contract_sha256 is not None else {})
             if inherited_policy:
                 binding["inherited_policy"] = inherited_policy
+            if expected_config_sha256 is not None:
+                binding["expected_config_sha256"] = expected_config_sha256
             result = supervisor.start(project, str(contract), host, executable, expected_status=previous, **binding)
             if result.get("status") == "completed":
                 return diagnose_completion(supervisor, contract, result, inherited_policy=inherited_policy,
@@ -675,18 +698,198 @@ def resume(supervisor, contract, *, expected_contract_sha256=None, inherited_pol
                          previous=state, expected_contract_sha256=expected_contract_sha256, inherited_policy=inherited_policy)
 
 
+def bound_controller_selection(contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text):
+    """Guard helper imports and validate the host's independently retained selection."""
+    contract = Path(contract_text)
+    if not contract.is_absolute() or ".." in contract.parts or contract.name != "contract.json":
+        raise ValueError("An absolute caller-selected contract.json path is required")
+    for digest in (contract_sha256, config_sha256):
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            raise ValueError("Original controller and contract hashes must be SHA-256 values")
+    repositories, read_policy = json.loads(repositories_text), json.loads(read_policy_text)
+    guard_initial_imports(repositories, read_policy)
+    bootstrap = bootstrap_module()
+    policy_input = {"repo_paths": {item["id"]: item["path"] for item in repositories},
+                    "read_excludes": read_policy["read_excludes"]}
+    if read_policy["inherited_read_policy"] is not None:
+        policy_input["inherited_read_policy"] = read_policy["inherited_read_policy"]
+    policies = bootstrap.state.read_policy_input(policy_input)
+    guarded = bootstrap.state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    if not policies:
+        guarded = guarded.resolve()
+    if guarded != contract:
+        raise ValueError("Caller-selected contract path cannot be retargeted")
+    with bootstrap.state.capture_open(guarded) as handle:
+        content = handle.read()
+    if hashlib.sha256(content).hexdigest() != contract_sha256:
+        raise ValueError("Caller-selected contract changed")
+    policies = (*policies, *bootstrap.state.read_policy_input(json.loads(content)))
+    bootstrap.state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    bootstrap.guard_helper_imports(policies)
+    supervisor = supervisor_module()
+    return bootstrap, supervisor, contract, policies, guarded
+
+
+def bound_status(contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text):
+    """Observe using only the host's independently retained selection and read policy."""
+    bootstrap, supervisor, contract, policies, guarded = bound_controller_selection(
+        contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text)
+    with bootstrap.state.controller_binding.scope(contract, policies, contract_sha256):
+        current = supervisor.status(contract, inherited_policy=policies, expected_config_sha256=config_sha256)
+        if current.get("status") == "completed":
+            result = diagnose_completion(supervisor, contract, current, inherited_policy=policies,
+                                         expected_contract_sha256=contract_sha256)
+        else:
+            result = supervisor.load("status_diagnosis").attach_budget(current, contract, supervisor.workflow,
+                                                                       supervisor.journal, supervisor.runtime)
+        with bootstrap.state.capture_open(guarded) as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != contract_sha256:
+                raise ValueError("Caller-selected contract changed during observation")
+        return supported_bound_actions(result)
+
+
+def supported_bound_actions(result):
+    """Do not recommend a bound controller action that the CLI cannot perform."""
+    diagnostic = result.get("diagnosis")
+    launch = result.get("launch_observation")
+    if (isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume"
+            and result.get("status") in {"stopped", "interrupted"} and result.get("last_result") is None
+            and isinstance(launch, dict) and launch.get("status") in {"cancelled", "failed"}):
+        return result
+    if isinstance(diagnostic, dict) and diagnostic.get("stage") == "preflight":
+        evidence = diagnostic.get("evidence", {})
+        observation = evidence.get("observation", {})
+        budget = diagnostic.get("budgets", {}).get("preflight_recovery_retries", {})
+        controller = result.get("controller_observation", result)
+        if (result.get("status") == "blocked" and isinstance(controller, dict) and controller.get("status") == "blocked"
+                and isinstance(observation, dict) and observation.get("status") == "finished"
+                and isinstance(budget, dict) and type(budget.get("remaining")) is int and budget["remaining"] > 0
+                and not evidence.get("preflight_recovery_path") and diagnostic.get("next_action") == "inspect-evidence"
+                and not any(diagnostic.get(key) for key in ("active_operations", "uncertain_operations", "budget_error",
+                    "deadline_expired", "deadline_error", "deadline_audit_error"))):
+            diagnostic["next_action"] = "recover-preflight"
+            return result
+    if (isinstance(diagnostic, dict) and result.get("status") == "blocked" and diagnostic.get("stage") == "preflight"
+            and diagnostic.get("evidence", {}).get("preflight_recovery_path")
+            and diagnostic.get("next_action") == "inspect-evidence"
+            and not any(diagnostic.get(key) for key in ("active_operations", "uncertain_operations", "budget_error",
+                "deadline_expired", "deadline_error", "deadline_audit_error"))):
+        diagnostic["next_action"] = "resume"
+        return result
+    if (isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume"
+            and result.get("status") == "blocked" and diagnostic.get("stage") in {"pre-review", "gates"}
+            and diagnostic.get("evidence", {}).get("recovery_result", {}).get("status") == "available"):
+        return result
+    if isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume":
+        diagnostic["next_action"] = "inspect-evidence"
+        diagnostic["next_action_reason"] = "Bound controller resume is not yet available"
+    return result
+
+
+def bound_recover_preflight(contract_text, repo, reason, contract_sha256, config_sha256, repositories_text, read_policy_text):
+    bootstrap, supervisor, contract, policies, guarded = bound_controller_selection(
+        contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text)
+    with bootstrap.state.controller_binding.scope(contract, policies, contract_sha256):
+        result = supervisor.bound_preflight_recovery(Path.cwd().resolve(), contract, repo, reason,
+            inherited_policy=policies, expected_contract_sha256=contract_sha256, expected_config_sha256=config_sha256)
+        try:
+            with bootstrap.state.capture_open(guarded) as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != contract_sha256:
+                    raise ValueError("Caller-selected contract changed")
+        except (OSError, ValueError, TypeError):
+            return {"status": "uncertain", "reason": "Recovery publication may exist; contract changed during observation",
+                    "reconciliation_required": True, "next_action": "observe", "recovery_observation": result}
+        return result
+
+
+def bound_recover(contract_text, blocker, reason, contract_sha256, config_sha256, repositories_text, read_policy_text):
+    bootstrap, supervisor, contract, policies, guarded = bound_controller_selection(
+        contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text)
+    with bootstrap.state.controller_binding.scope(contract, policies, contract_sha256):
+        result = supervisor.bound_dependency_recovery(Path.cwd().resolve(), contract, blocker, reason,
+            inherited_policy=policies, expected_contract_sha256=contract_sha256, expected_config_sha256=config_sha256)
+        try:
+            with bootstrap.state.capture_open(guarded) as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != contract_sha256:
+                    raise ValueError("Caller-selected contract changed")
+        except (OSError, ValueError, TypeError):
+            return {"status": "uncertain", "reason": "Recovery publication or probe may exist; contract changed during observation",
+                    "reconciliation_required": True, "next_action": "observe", "recovery_observation": result}
+        return result
+
+
+def bound_resume(contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text):
+    """Resume a recorded correction using the host's original selection."""
+    bootstrap, supervisor, contract, policies, guarded = bound_controller_selection(
+        contract_text, contract_sha256, config_sha256, repositories_text, read_policy_text)
+    with bootstrap.state.controller_binding.scope(contract, policies, contract_sha256):
+        current = supervisor.status(contract, inherited_policy=policies, expected_config_sha256=config_sha256)
+        if current.get("status") in {"running", "stopping"}:
+            return current
+        if current.get("status") == "completed":
+            return diagnose_completion(supervisor, contract, current, inherited_policy=policies,
+                                       expected_contract_sha256=contract_sha256)
+        unstarted = (current.get("status") in {"interrupted", "stopped"} and current.get("last_result") is None
+                     and current.get("launch_observation", {}).get("status") in {"cancelled", "failed"})
+        saved = current.get("last_result") if current.get("status") == "uncertain" else current
+        if not unstarted and (not isinstance(saved, dict) or saved.get("status") != "blocked"
+                or saved.get("stage") not in {"preflight", "pre-review", "gates"}):
+            return current
+        if unstarted:
+            saved = None
+        else:
+            observed = saved
+            status_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-status.json"
+            supervisor.runtime.guard(contract, [status_path], inherited_policy=policies, expected_sha256=contract_sha256)
+            saved, _ = supervisor.journal.read(status_path)
+            if not isinstance(saved, dict) or any(saved.get(key) != observed.get(key) for key in ("status", "stage", "repo", "phase_id")):
+                raise ValueError("Controller status changed after observation")
+        config_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-config.json"
+        supervisor.runtime.guard(contract, [config_path], inherited_policy=policies, expected_sha256=contract_sha256)
+        config, actual_sha = supervisor.journal.read(config_path)
+        if (actual_sha != config_sha256 or not isinstance(config, dict) or config.get("contract_path") != str(contract)
+                or not isinstance(config.get("project_root"), str) or not isinstance(config.get("executable"), str)
+                or config.get("host") not in {"codex", "claude"}):
+            raise ValueError("Supervisor configuration differs from the original selection")
+        result = start_or_join(supervisor, config["project_root"], contract, config["host"], config["executable"],
+                               previous=saved, expected_contract_sha256=contract_sha256,
+                               inherited_policy=policies, expected_config_sha256=config_sha256)
+        try:
+            with bootstrap.state.capture_open(guarded) as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != contract_sha256:
+                    raise ValueError("Caller-selected contract changed")
+        except (OSError, ValueError, TypeError):
+            return {"status": "uncertain", "reason": "Controller may have started; contract changed during observation",
+                    "reconciliation_required": True, "next_action": "observe", "controller_observation": result}
+        return result
+
+
 def main(argv=None, *, prepared_callback=None):
     args = parser().parse_args(argv)
     if args.command == "auto-status":
         repositories, read_policy = json.loads(args.repositories), json.loads(args.read_policy)
+        if (args.target_contract is None) != (args.target_sha256 is None):
+            raise ValueError("The caller-selected contract path and hash must be supplied together")
+        if args.controller_config_sha256 is not None and args.target_contract is None:
+            raise ValueError("A controller configuration hash requires the caller-selected contract path and hash")
         guard_initial_imports(repositories, read_policy)
         bootstrap = bootstrap_module()
-        result = bootstrap.status(Path.cwd().resolve(), args.bootstrap_dir, repositories, read_policy)
+        target = ((args.target_contract, args.target_sha256) if args.target_contract is not None else None)
+        target_options = {"expected_target": target} if target is not None else {}
+        if args.controller_config_sha256 is not None:
+            target_options["expected_config_sha256"] = args.controller_config_sha256
+        result = bootstrap.status(Path.cwd().resolve(), args.bootstrap_dir, repositories, read_policy, **target_options)
         diagnosis = None
         contract = result.get("contract_path")
         try:
             if result.get("controller_observation_error"):
                 return unverified(result, result["controller_observation_error"], diagnosis)
+            if target is not None and contract is not None:
+                receipt = result.get("bootstrap_target_receipt")
+                if (contract != target[0] or result.get("controller_contract_sha256") != target[1]
+                        or not isinstance(receipt, dict) or receipt.get("event") != "bootstrap-target"
+                        or receipt.get("contract_path") != target[0] or receipt.get("contract_sha256") != target[1]):
+                    raise ValueError("Bootstrap observation differs from the caller-selected contract")
             policy_input = {"repo_paths": {item["id"]: item["path"] for item in repositories},
                             "read_excludes": read_policy["read_excludes"]}
             if read_policy["inherited_read_policy"] is not None:
@@ -729,7 +932,7 @@ def main(argv=None, *, prepared_callback=None):
                 if (result.get("status") == "completed" and
                         (diagnosed["diagnosis"].get("budget_error") or diagnosed["diagnosis"].get("deadline_audit_error"))):
                     raise ValueError("Completed controller diagnosis could not be verified")
-                return diagnosed
+                return supported_bound_actions(diagnosed) if args.controller_config_sha256 is not None else diagnosed
         except (OSError, ValueError, TypeError, KeyError) as error:
             return unverified(result, error, diagnosis)
     if args.command in {"proposal-context", "propose"}:
@@ -845,19 +1048,23 @@ def main(argv=None, *, prepared_callback=None):
         else:
             running = resume(supervisor, contract, expected_contract_sha256=expected_sha, inherited_policy=inherited_policy)
         return {**running, "contract_path": str(contract), "preparation_status": prepared["status"]}
+    if args.command in {"status", "resume", "recover-preflight", "recover"}:
+        selected = (args.contract_sha256, args.controller_config_sha256, args.repositories, args.read_policy)
+        if any(value is not None for value in selected):
+            if any(value is None for value in selected):
+                raise ValueError("Bound controller operation requires the original contract hash, configuration hash, repositories and read policy")
+            if args.command == "status":
+                return bound_status(args.contract, *selected)
+            if args.command == "resume":
+                return bound_resume(args.contract, *selected)
+            if args.command == "recover-preflight":
+                return bound_recover_preflight(args.contract, args.repo, args.reason, *selected)
+            return bound_recover(args.contract, args.blocker, args.reason, *selected)
     contract = contract_path(args.contract)
     if args.command == "recover":
-        path = Path(__file__).resolve().parent.parent / "lib" / "recovery_ledger.py"
-        spec = importlib.util.spec_from_file_location("ship_run_recovery", path)
-        ledger = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ledger)
-        return ledger.recover(str(contract), args.blocker, args.reason)
+        return supervisor_module().legacy_dependency_recovery(Path.cwd().resolve(), contract, args.blocker, args.reason)
     if args.command == "recover-preflight":
-        path = Path(__file__).resolve().parent.parent / "lib" / "autonomous_gates.py"
-        spec = importlib.util.spec_from_file_location("ship_run_gates", path)
-        gates = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(gates)
-        return gates.record_preflight_recovery(Path.cwd().resolve(), contract, args.repo, args.reason)
+        return supervisor_module().legacy_preflight_recovery(Path.cwd().resolve(), contract, args.repo, args.reason)
     supervisor = supervisor_module()
     if args.command == "status":
         current = supervisor.status(contract)

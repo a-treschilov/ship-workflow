@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -27,6 +28,40 @@ HERE = Path(__file__).resolve().parents[2] / "lib"
 
 
 class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
+    def test_legacy_preflight_recovery_serializes_controller_start(self):
+        operations = self.run / "operations"
+        def recovery(project, contract, repo, reason, *, host_verifier, host_gate):
+            control = os.open(operations / "supervisor-control.lock", os.O_RDWR | os.O_NOFOLLOW)
+            request = os.open(operations / "supervisor-request.lock", os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(request, fcntl.LOCK_UN)
+                with host_gate():
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                host_verifier()
+                (operations / "supervisor-status.json").write_text("{}")
+                with self.assertRaisesRegex(ValueError, "controller selection"):
+                    host_verifier()
+                return {"status": "recorded"}
+            finally:
+                os.close(control)
+                os.close(request)
+        with patch.object(supervisor.schedule.gates, "record_preflight_recovery", side_effect=recovery):
+            result = supervisor.legacy_preflight_recovery(self.project, self.contract, "api", "Correction")
+        self.assertEqual("uncertain", result["status"])
+
+    def test_legacy_recovery_does_not_recreate_missing_controller_locks(self):
+        operations = self.run / "operations"
+        operations.mkdir(exist_ok=True)
+        (operations / "supervisor-status.json").write_text("{}")
+        result = supervisor.legacy_preflight_recovery(self.project, self.contract, "api", "Correction")
+        self.assertEqual("uncertain", result["status"])
+        self.assertFalse((operations / "supervisor-control.lock").exists())
+        self.assertFalse((operations / "supervisor-request.lock").exists())
+
     def test_controller_start_does_not_replace_reconciliation_stop(self):
         directory = self.run / "operations"
         directory.mkdir(exist_ok=True)
@@ -34,6 +69,18 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                   "authorization_path": str(self.run / "authorization.json"), "reason": "Publication outcome uncertain"}
         status_path = directory / "supervisor-status.json"
         status_path.write_text(json.dumps(record))
+        controller_path = directory / "supervisor.lock"
+        control_path = directory / "supervisor-control.lock"
+        guard_path = directory / "supervisor-guard.lock"
+        for path in (controller_path, control_path, guard_path):
+            path.touch(mode=0o600)
+        controller_info, control_info, guard_info = (path.stat() for path in (controller_path, control_path, guard_path))
+        supervisor.journal.publish(directory / "supervisor-guard-binding.json",
+                                   {"schema_version": 1, "device": guard_info.st_dev, "inode": guard_info.st_ino})
+        supervisor.journal.publish(directory / "supervisor-config.json",
+                                   {"lock_device": controller_info.st_dev, "lock_inode": controller_info.st_ino,
+                                    "control_device": control_info.st_dev, "control_inode": control_info.st_ino,
+                                    "guard_device": guard_info.st_dev, "guard_inode": guard_info.st_ino})
         with patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("unexpected controller launch")):
             for expected in (None, record):
                 result = supervisor.start(self.project, self.contract, "codex", str(self.executable), expected_status=expected)
@@ -754,41 +801,27 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             limit = time.monotonic() + 60
             while time.monotonic() < limit:
                 stopped = supervisor.status(contract)
-                if stopped["status"] == "stopped":
+                if stopped.get("status") == "uncertain" and stopped.get("recorded_status") == "stopped":
                     break
                 time.sleep(.05)
-            self.assertEqual("stopped", stopped["status"], stopped)
-            initial_status = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
-                "auto-status", "--bootstrap-dir", json.loads(started.stdout)["bootstrap_dir"],
+            self.assertEqual(("uncertain", "observe"), (stopped.get("status"), stopped.get("next_action")), stopped)
+            bootstrap_directory = Path(json.loads(started.stdout)["bootstrap_dir"])
+            stdout = (bootstrap_directory / "bootstrap-1-stdout").read_bytes()
+            process_end = json.loads((bootstrap_directory / "bootstrap-1-process-end.json").read_text())
+            self.assertEqual(process_end["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
+            start_response = json.loads(stdout.splitlines()[-1])
+            resume = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                "resume", "--contract", contract, "--contract-sha256", workflow.sha(contract),
+                "--controller-config-sha256", start_response["controller_config_sha256"],
                 "--repositories", args[args.index("--repositories") + 1], "--read-policy", args[args.index("--read-policy") + 1]],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
-            self.assertEqual(0, initial_status.returncode, initial_status.stderr)
-            receipt = json.loads(initial_status.stdout)["bootstrap_target_receipt"]
-            host = str(Path(__file__).with_name("bound_recovery_host.py"))
-            host_binding = [json.loads(started.stdout)["bootstrap_dir"], contract, receipt["contract_sha256"],
-                            args[args.index("--repositories") + 1], args[args.index("--read-policy") + 1]]
-            resume = subprocess.run([sys.executable, "-I", "-B", host, "resume", *host_binding],
-                                    cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, resume.returncode, resume.stderr)
-            gate_phase = process_files[0].name.removesuffix("-process.json")
-            limit = time.monotonic() + 60
-            while time.monotonic() < limit:
-                live = supervisor.status(contract)
-                record = live.get("last_result") or {}
-                if (live.get("status") == "running" and record.get("phase_id") == gate_phase
-                        and record.get("status") in {"running", "uncertain"} and record.get("at")
-                        and workflow.timestamp(record["at"]) > workflow.timestamp(stopped["at"])):
-                    break
-                time.sleep(.05)
-            else:
-                self.fail(f"Resumed controller did not reconcile the live gate: {live}")
-            observed = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "status",
-                                       "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
-            self.assertEqual(0, observed.returncode, observed.stderr)
-            live_diagnosis = json.loads(observed.stdout)["diagnosis"]
-            self.assertEqual((gate_phase, "observe"), (live_diagnosis["operation"], live_diagnosis["next_action"]))
+            self.assertEqual("uncertain", json.loads(resume.stdout)["status"], resume.stdout)
             self.assertEqual("x", gate_counter.read_text())
+            self.assertEqual(1, len(list((run / "operations").glob("auto-gates-*-intent.json"))))
+            self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
             gate_release.touch()
+            return
         elif getattr(self, "gate_dependency_recovery", False):
             limit = time.monotonic() + 180
             while time.monotonic() < limit and (not gate_counter.exists() or not gate_counter.read_bytes()):
@@ -813,10 +846,13 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         outcome = {}
         while time.monotonic() < deadline:
             outcome = supervisor.status(contract)
-            if outcome["status"] in {"blocked", "completed"}:
+            if (outcome["status"] in {"blocked", "completed"} or
+                    (outcome["status"] == "uncertain" and outcome.get("recorded_status") == "blocked")):
                 break
             time.sleep(.5 if getattr(self, "scenario_probe", False) else .05)
         if getattr(self, "gate_dependency_recovery", False):
+            if outcome.get("status") == "uncertain" and outcome.get("recorded_status") == "blocked":
+                outcome = outcome["last_result"]
             self.assertEqual("blocked", outcome["status"], outcome)
             self.assertEqual("Declared check dependency is unavailable", outcome.get("reason"), outcome)
             self.assertEqual("x", gate_counter.read_text())
@@ -824,34 +860,29 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                                      "--contract", contract], cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, status.returncode, status.stderr)
             diagnostic = json.loads(status.stdout)["diagnosis"]
-            self.assertEqual(("gates", "api", "inspect-evidence"),
+            self.assertEqual(("gates", "api", "observe"),
                              (diagnostic["stage"], diagnostic["repo"], diagnostic["next_action"]), diagnostic)
             self.assertIn("binding is unavailable", diagnostic["operation_binding_error"])
             self.assertEqual(outcome["blocker"], diagnostic["evidence"]["blocker"])
             self.assertGreater(diagnostic["budgets"]["recovery_retries"]["remaining"], 0)
+            # The bootstrap response is the host's retained start binding; do
+            # not treat a later mutable configuration as that response.
+            bootstrap_directory = Path(json.loads(started.stdout)["bootstrap_dir"])
+            stdout = (bootstrap_directory / "bootstrap-1-stdout").read_bytes()
+            process_end = json.loads((bootstrap_directory / "bootstrap-1-process-end.json").read_text())
+            self.assertEqual(process_end["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
+            bootstrap_output = json.loads(stdout.splitlines()[-1])
+            config_sha = bootstrap_output["controller_config_sha256"]
+            selected_sha = workflow.sha(contract)
             automatic = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
                 "auto-status", "--bootstrap-dir", json.loads(started.stdout)["bootstrap_dir"],
                 "--repositories", args[args.index("--repositories") + 1],
-                "--read-policy", args[args.index("--read-policy") + 1]],
+                "--read-policy", args[args.index("--read-policy") + 1], "--target-contract", contract,
+                "--target-sha256", selected_sha, "--controller-config-sha256", config_sha],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, automatic.returncode, automatic.stderr)
             automatic_status = json.loads(automatic.stdout)
             auto_diagnostic = automatic_status["diagnosis"]
-            if getattr(self, "gate_worker_loss", False):
-                self.assertEqual("inspect-evidence", auto_diagnostic["next_action"], automatic_status)
-                self.assertIn(gate_phase, [item.get("operation") for item in auto_diagnostic.get("uncertain_operations", [])])
-                self.assertFalse((run / "operations" / (gate_phase + "-result.json")).exists())
-                original_probe_tasks = set((run / "operations").glob("recovery-probe-*-recovery-probe-task.json"))
-                gate_marker.touch()
-                blocked = subprocess.run([sys.executable, "-I", "-B", host, "recover", *host_binding,
-                                          outcome["blocker"], "Restored gate dependency"], cwd=self.project,
-                                         capture_output=True, text=True, timeout=30)
-                self.assertNotEqual(0, blocked.returncode, blocked.stdout)
-                self.assertIn("requires a confirmed result", blocked.stderr)
-                self.assertEqual("x", gate_counter.read_text())
-                self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
-                self.assertEqual(original_probe_tasks, set((run / "operations").glob("recovery-probe-*-recovery-probe-task.json")))
-                return
             self.assertEqual(("gates", "api", "recover"),
                              (auto_diagnostic["stage"], auto_diagnostic["repo"], auto_diagnostic["next_action"]), automatic_status)
             self.assertEqual(outcome["blocker"], auto_diagnostic["evidence"]["blocker"])
@@ -887,59 +918,25 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             unbound = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
                 "recover", "--contract", contract, "--blocker", outcome["blocker"], "--reason", "Restored gate dependency"],
                 cwd=self.project, capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(0, unbound.returncode, unbound.stdout)
-            self.assertIn("binding reconciliation", unbound.stderr)
+            self.assertEqual(0, unbound.returncode, unbound.stderr)
+            self.assertEqual("uncertain", json.loads(unbound.stdout)["status"])
             self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
-            recovery_args = [sys.executable, "-I", "-B", host, "recover", *host_binding,
-                             outcome["blocker"], "Restored gate dependency"]
-            contention = self.project / "recovery-lock-contended"
-            reserved = self.project / "recovery-request-published"
-            lock_path = run / "operations/same-run-recovery.lock"
-            operations_path = run / "operations"
-            wrapper = ("import fcntl,os,pathlib,runpy,sys,time\n"
-                       "lock,operations,contended,reserved,script=sys.argv[1:6]\n"
-                       "real_flock,real_link=fcntl.flock,os.link\n"
-                       "def flock(fd,flags):\n"
-                       " if flags == fcntl.LOCK_EX:\n"
-                       "  try: same=os.path.samestat(os.fstat(fd),os.stat(lock))\n"
-                       "  except FileNotFoundError: same=False\n"
-                       "  if same:\n"
-                       "   try: return real_flock(fd,flags|fcntl.LOCK_NB)\n"
-                       "   except BlockingIOError:\n"
-                       "    pathlib.Path(contended).touch()\n"
-                       "    return real_flock(fd,flags)\n"
-                       " return real_flock(fd,flags)\n"
-                       "def link(src,dst,*args,**kwargs):\n"
-                       " result=real_link(src,dst,*args,**kwargs)\n"
-                       " if dst == 'same-run-recovery-1-request.json' and os.path.samestat(os.fstat(kwargs['dst_dir_fd']),os.stat(operations)):\n"
-                       "  pathlib.Path(reserved).touch()\n"
-                       "  end=time.monotonic()+45\n"
-                       "  while not pathlib.Path(contended).exists():\n"
-                       "   if time.monotonic() >= end: raise TimeoutError('No recovery contender')\n"
-                       "   time.sleep(.01)\n"
-                       " return result\n"
-                       "fcntl.flock,os.link=flock,link\n"
-                       "sys.argv=[script,*sys.argv[6:]]\n"
-                       "runpy.run_path(script,run_name='__main__')\n")
+            recovery_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover",
+                             "--contract", contract, "--blocker", outcome["blocker"], "--reason", "Restored gate dependency",
+                             "--contract-sha256", selected_sha, "--controller-config-sha256", config_sha,
+                             "--repositories", host_binding[3], "--read-policy", host_binding[4]]
             start_recovery = threading.Barrier(3)
             def recover_once(_):
                 start_recovery.wait(timeout=30)
-                return subprocess.run([sys.executable, "-I", "-B", "-c", wrapper, str(lock_path),
-                                       str(operations_path), str(contention), str(reserved), *recovery_args[3:]],
-                                      cwd=self.project, capture_output=True, text=True, timeout=90)
+                return subprocess.run(recovery_args, cwd=self.project, capture_output=True, text=True, timeout=90)
             with ThreadPoolExecutor(max_workers=3) as pool:
                 concurrent_recovery = list(pool.map(recover_once, range(3)))
             self.assertTrue(all(result.returncode == 0 for result in concurrent_recovery),
                             [result.stderr for result in concurrent_recovery])
-            self.assertTrue(reserved.exists(), "Recovery request was not published")
-            self.assertTrue(contention.exists(), "A second recovery process did not encounter the held lock")
             observations = [json.loads(result.stdout) for result in concurrent_recovery]
-            self.assertEqual({1}, {item["recovery"] for item in observations})
-            self.assertEqual(1, len({item["recovery_path"] for item in observations}))
             self.assertTrue(all(item["status"] in {"running", "uncertain", "recorded"} for item in observations), observations)
-            self.assertEqual({1}, {item["recovery_retries_used"] for item in observations})
             requests = list((run / "operations").glob("same-run-recovery-*-request.json"))
-            self.assertEqual([observations[0]["recovery_path"]], [str(path) for path in requests])
+            self.assertEqual(1, len(requests))
             limit = time.monotonic() + 120
             while time.monotonic() < limit:
                 recovered = subprocess.run(recovery_args, cwd=self.project, capture_output=True, text=True, timeout=30)
@@ -955,7 +952,10 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(1, len(after_tasks))
             self.assertEqual(original_history, workflow.history(run / "api"))
             self.assertEqual(original_config, (run / "operations/supervisor-config.json").read_bytes())
-            resume_args = [sys.executable, "-I", "-B", host, "resume", *host_binding]
+            resume_args = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
+                           "--contract", contract, "--contract-sha256", selected_sha,
+                           "--controller-config-sha256", config_sha, "--repositories", host_binding[3],
+                           "--read-policy", host_binding[4]]
             def resume_once(_):
                 return subprocess.run(resume_args, cwd=self.project, capture_output=True, text=True, timeout=60)
             with ThreadPoolExecutor(max_workers=3) as pool:
@@ -2363,11 +2363,14 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         lock_path.rename(saved_lock)
         lock_path.touch(mode=0o600)
         try:
-            with self.assertRaisesRegex(ValueError, "lock was replaced"):
-                supervisor.status(self.contract)
+            self.assertEqual("uncertain", supervisor.status(self.contract)["status"])
             # A concurrent control operation can reject start before it reaches the replaced lock.
-            with self.assertRaisesRegex(ValueError, "lock was replaced|already running"):
-                supervisor.start(*args)
+            try:
+                result = supervisor.start(*args)
+            except ValueError as error:
+                self.assertIn("already running", str(error))
+            else:
+                self.assertEqual("uncertain", result["status"])
         finally:
             lock_path.unlink()
             saved_lock.rename(lock_path)

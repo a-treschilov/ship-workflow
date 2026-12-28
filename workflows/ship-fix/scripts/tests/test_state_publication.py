@@ -55,6 +55,27 @@ class StatePublicationTests(unittest.TestCase):
         state.write_once(path, {"value": 42}, pinned=True)
         self.assertEqual({"value": 42}, state.load(path))
 
+    def test_publication_rechecks_condition_after_preparing_bytes(self):
+        path = self.root.resolve() / "guarded.json"
+        evidence = self.root / "evidence"
+        evidence.write_text("original")
+
+        def write_and_change(handle):
+            handle.write(b'{"status":"passed"}')
+            evidence.write_text("changed")
+
+        def require_original():
+            if evidence.read_text() != "original":
+                raise ValueError("Evidence changed before publication")
+
+        with self.assertRaisesRegex(ValueError, "Evidence changed"):
+            state.publish_once(path, write_and_change, pinned=True, before_link=require_original)
+        self.assertFalse(path.exists())
+        self.assertEqual([], list(self.root.glob(".ship-write-*.tmp")))
+        evidence.write_text("original")
+        state.write_once(path, {"status": "passed"}, pinned=True, before_link=require_original)
+        self.assertEqual({"status": "passed"}, state.load(path))
+
     def test_concurrent_writers_publish_one_complete_document(self):
         path = self.root.resolve() / "race.json"
         barrier = threading.Barrier(2)

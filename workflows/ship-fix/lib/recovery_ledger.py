@@ -3,7 +3,7 @@
 import fcntl
 import importlib.util
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
@@ -269,7 +269,8 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
             "result_path": str(result_path), "paths": list(dict.fromkeys(seals))}
 
 
-def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_contract_sha256=None):
+def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_contract_sha256=None,
+            host_verifier=None, host_gate=None, controller_contended=False):
     """Reserve or rejoin an observation under the caller's selected contract binding.
 
     The caller must guard this module and its transitive imports before loading it.
@@ -283,7 +284,8 @@ def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_con
         raise ValueError("Invalid selected contract hash")
     def run():
         try:
-            return _recover(contract_path, blocker, reason, gates=gates)
+            return _recover(contract_path, blocker, reason, gates=gates, host_verifier=host_verifier,
+                            host_gate=host_gate, controller_contended=controller_contended)
         except ValueError as error:
             if "Recovery serialization lock changed" not in str(error):
                 raise
@@ -327,7 +329,8 @@ def lock_uncertain(contract, blocker, reason, value, *, gates):
             "recovery_retries_limit": (value.get("autonomy") or {}).get("recovery_retries", 0)}
 
 
-def _recover(contract_path, blocker, reason, *, gates):
+def _recover(contract_path, blocker, reason, *, gates, host_verifier=None, host_gate=None,
+             controller_contended=False):
     workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
     contract = Path(contract_path)
     if not contract.is_absolute() or contract.name != "contract.json":
@@ -378,15 +381,26 @@ def _recover(contract_path, blocker, reason, *, gates):
                 contended = False
             except BlockingIOError:
                 contended = True
+                if host_verifier is not None:
+                    return lock_uncertain(contract, blocker, "Recovery request is busy; observe the existing operation",
+                                          value, gates=gates)
                 fcntl.flock(fd, fcntl.LOCK_EX)
             verify_serialization_lock(directory, fd, lock_path.name)
+            if host_verifier is not None:
+                host_verifier()
             def publish_record(path, record):
                 """Publish through the locked directory and report ambiguous completion."""
                 verify_serialization_lock(directory, fd, lock_path.name)
+                def verify_publication():
+                    verify_serialization_lock(directory, fd, lock_path.name)
+                    if host_verifier is not None:
+                        host_verifier()
                 try:
-                    journal.publish_at(directory, path.name, record,
-                        guard=lambda name: runtime.guard(contract, [operations / name]),
-                        before_link=lambda: verify_serialization_lock(directory, fd, lock_path.name))
+                    with host_gate() if host_gate is not None else nullcontext():
+                        journal.publish_at(directory, path.name, record,
+                            guard=lambda name: runtime.guard(contract, [operations / name]),
+                            before_link=verify_publication)
+                        verify_publication()
                 except (OSError, ValueError):
                     try:
                         present = journal.exists_at(directory, path.name)
@@ -396,7 +410,7 @@ def _recover(contract_path, blocker, reason, *, gates):
                         return False
                     raise
                 try:
-                    verify_serialization_lock(directory, fd, lock_path.name)
+                    verify_publication()
                 except (OSError, ValueError):
                     return False
                 return True
@@ -424,9 +438,13 @@ def _recover(contract_path, blocker, reason, *, gates):
                         "recovery_retries_used_at_least": lower_bound, "recovery_retries_remaining": None,
                         "recovery_retries_limit": limit}
             existing = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
+            if controller_contended and existing is None:
+                return lock_uncertain(contract, blocker, "Concurrent controller request has no recorded recovery; observe first",
+                                      value, gates=gates)
             joined_completion = (existing is not None and existing[3] is not None and prior_results is not None
                                  and existing[4].name not in prior_results)
-            ambiguous_completion = (existing is not None and (contended or prior_results is None) and existing[3] is not None
+            ambiguous_completion = (existing is not None and (controller_contended or contended or prior_results is None)
+                                    and existing[3] is not None
                                     and existing[3]["status"] != "available" and existing[0]["reason"] != reason
                                     and (prior_results is None or existing[4].name in prior_results))
             pending = next((entry for entry in entries if entry[3] is None), None)
@@ -458,9 +476,14 @@ def _recover(contract_path, blocker, reason, *, gates):
                 require_confirmed_check(contract, task["phase_id"], journal=journal, runtime=runtime)
                 try:
                     verify_serialization_lock(directory, fd, lock_path.name)
+                    if host_verifier is not None:
+                        host_verifier()
+                    probe_options = {"host_gate": host_gate} if host_gate is not None else {}
                     live = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
-                                         task["check_id"], "before")
+                                         task["check_id"], "before", **probe_options)
                     verify_serialization_lock(directory, fd, lock_path.name)
+                    if host_verifier is not None:
+                        host_verifier()
                 except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
                     return unconfirmed_probe(task, "before", "", error)
                 if live.get("status") in {"running", "uncertain", "blocked"}:
@@ -509,9 +532,14 @@ def _recover(contract_path, blocker, reason, *, gates):
                     raise
                 try:
                     verify_serialization_lock(directory, fd, lock_path.name)
+                    if host_verifier is not None:
+                        host_verifier()
+                    probe_options = {"host_gate": host_gate} if host_gate is not None else {}
                     after = probe.observe(str(contract), task["repo"], task["state_path"], task["phase_id"],
-                                          task["check_id"], "after", request["reason"])
+                                          task["check_id"], "after", request["reason"], **probe_options)
                     verify_serialization_lock(directory, fd, lock_path.name)
+                    if host_verifier is not None:
+                        host_verifier()
                 except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
                     return unconfirmed_probe(task, "after", request["reason"], error, request=request, request_path=request_path)
                 if after.get("status") in {"available", "unavailable", "unverified"}:

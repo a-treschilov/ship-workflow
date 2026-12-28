@@ -3,7 +3,7 @@
 import importlib.util
 import fcntl
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -383,7 +383,7 @@ def preflight(contract_path, operation_id, argv, cwd, stdin, locks, deadline, *,
     return [start_path, end_path, *prior_paths, *map(Path, proof_paths)]
 
 
-def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reason=""):
+def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reason="", *, host_gate=None):
     """Start or rejoin one declared observation and retain its authenticated result."""
     gates = gates_module()
     workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
@@ -461,7 +461,8 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         if adapter is not None:
             authorize_host_launch(contract, value, candidate_task, workflow=workflow, journal=journal, runtime=runtime)
         try:
-            journal.publish(task_path, candidate_task, policy_contract=str(contract))
+            with host_gate() if host_gate is not None else nullcontext():
+                journal.publish(task_path, candidate_task, policy_contract=str(contract))
         except FileExistsError:
             pass
     task, _ = journal.read(task_path)
@@ -510,8 +511,9 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
         if journal.parse_deadline(task["deadline"]) <= datetime.now(timezone.utc):
             return {"status": "blocked", "operation": operation_id,
                     "reason": "Recovery probe deadline expired before launch"}
-        worker = journal.start_worker(operations, operation_id, task["argv"], task["cwd"], locks=locks,
-                                      policy_contract=str(contract), deadline=task["deadline"])
+        with host_gate() if host_gate is not None else nullcontext():
+            worker = journal.start_worker(operations, operation_id, task["argv"], task["cwd"], locks=locks,
+                                          policy_contract=str(contract), deadline=task["deadline"])
         if worker is not None:
             threading.Thread(target=worker.wait, daemon=True).start()
         return {"status": "running", "operation": operation_id}
@@ -552,7 +554,8 @@ def observe(contract_path, repo, state_path, phase_id, check_id, boundary, reaso
                   "status": classification, "exit_code": exit_code,
                   "artifact_hashes": {str(path): workflow.guarded_sha(path, value) for path in paths}}
         try:
-            journal.publish(observation_path, record, policy_contract=str(contract))
+            with host_gate() if host_gate is not None else nullcontext():
+                journal.publish(observation_path, record, policy_contract=str(contract))
         except FileExistsError:
             if workflow.guarded_load(observation_path, value) != record:
                 raise ValueError("Recorded recovery observation changed")

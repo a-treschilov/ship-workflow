@@ -44,11 +44,13 @@ class BoundJournal:
         return self.base.autonomous_deadline(contract, inherited_policy=self.inherited_policy,
                                              expected_contract_sha256=self.expected_hash)
 
-    def publish(self, path, value, *, policy_contract=None):
+    def publish(self, path, value, *, policy_contract=None, before_link=None):
         if policy_contract is None or str(policy_contract) != self.contract:
             raise ValueError("Publication requires the selected contract")
-        return self.base.publish(path, value, policy_contract=policy_contract, inherited_policy=self.inherited_policy,
-                                 expected_contract_sha256=self.expected_hash)
+        options = {"inherited_policy": self.inherited_policy, "expected_contract_sha256": self.expected_hash}
+        if before_link is not None:
+            options["before_link"] = before_link
+        return self.base.publish(path, value, policy_contract=policy_contract, **options)
 
 
 def guard(contract, paths, *, inherited_policy=(), expected_sha256=None):
@@ -72,3 +74,6 @@ def guard(contract, paths, *, inherited_policy=(), expected_sha256=None):
         if not Path(path).is_absolute():
             raise ValueError("Runtime paths must be absolute")
         state.guard_excluded_paths(Path(path), policies, pinned=bool(policies))
+
+
+state.controller_binding.register_runtime_access(state, guard)

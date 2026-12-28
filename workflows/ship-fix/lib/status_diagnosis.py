@@ -3,7 +3,7 @@
 from pathlib import Path
 import fcntl
 import importlib.util
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import os
 import re
@@ -11,7 +11,7 @@ import stat
 from types import SimpleNamespace
 
 
-EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results",
+EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths", "checks", "gate_results", "preflight_recovery_path",
                  "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
                  "observation", "previous_observation", "failed_check_observation", "dispatch_observation",
                  "dependency_observation", "check_id", "check_stage", "blocker",
@@ -285,6 +285,8 @@ def describe(result):
                           for layer in layers)
         action = ("observe" if unconfirmed else "inspect-evidence") if attribution else (
             "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "resume")
+        if status == "stopped" and result.get("stage") == "pre-start" and result.get("next_action") == "start":
+            action = "start"
     elif status == "not-started":
         action = "repeat-auto" if result.get("bootstrap_dir") and not result.get("contract_path") else "start"
     elif status == "completed":
@@ -635,6 +637,115 @@ def acquire_status_repository_locks(contract, locks, *, journal, runtime):
         for fd in reversed(descriptors):
             os.close(fd)
         raise
+
+
+@contextmanager
+def observe_bound_unavailable_check(project, contract, value, saved, ledger, *, workflow, journal, runtime):
+    """Reobserve one sealed failed check and its unavailable dependency without dispatch."""
+    contract = Path(contract)
+    binding = runtime.state.controller_binding.current()
+    repo, phase, blocker = saved.get("repo"), saved.get("phase_id"), saved.get("blocker")
+    dependency = saved.get("dependency_observation")
+    stage = saved.get("stage")
+    if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
+            or not isinstance(binding.get("contract_sha256"), str)
+            or saved.get("status") != "blocked" or saved.get("phase_status") != "blocked"
+            or saved.get("failed_phase_status") != "failed"
+            or saved.get("reason") != "Declared check dependency is unavailable"
+            or stage not in {"pre-review", "gates"} or repo not in value.get("repos", [])
+            or not isinstance(phase, str) or not phase.startswith("auto-" + stage + "-")
+            or not isinstance(blocker, str) or not isinstance(dependency, dict)
+            or dependency.get("status") != "unavailable" or dependency.get("operation") != blocker):
+        raise ValueError("Saved status does not identify a confirmed unavailable dependency")
+    operations = contract.parent / "operations"
+    recovery_lock = operations / "same-run-recovery.lock"
+    gate_lock = operations / "gates-step.lock"
+    runtime.guard(contract, [project, contract.parent, operations, recovery_lock,
+                             operations / "same-run-recovery.lock-anchor", gate_lock])
+    with ExitStack() as stack:
+        directory = stack.enter_context(workflow.state.open_directory(operations))
+        recovery = os.open(recovery_lock.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, recovery)
+        fcntl.flock(recovery, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        ledger.verify_serialization_lock(directory, recovery, recovery_lock.name)
+        task, _, path, digest = ledger.observation(contract, value, blocker, "unavailable", workflow=workflow,
+                                                   journal=journal, runtime=runtime, verify_binding=True)
+        if (task.get("repo") != repo or task.get("phase_id") != phase or task.get("check_id") != saved.get("check_id")
+                or task.get("boundary") != "before" or dependency.get("path") != str(path)
+                or dependency.get("sha256") != digest):
+            raise ValueError("Saved blocker differs from its sealed dependency observation")
+        expected_locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
+        if task.get("locks") != expected_locks:
+            raise ValueError("Dependency observation repository locks changed")
+        repository_fds = acquire_status_repository_locks(contract, expected_locks, journal=journal, runtime=runtime)
+        for descriptor in repository_fds:
+            stack.callback(os.close, descriptor)
+        gate = os.open(gate_lock.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, gate)
+        fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        workers = []
+        for identifier in (phase, blocker):
+            journal.validate_identifier(identifier)
+            runtime.guard(contract, [operations / (identifier + ".lock")])
+            descriptor = os.open(identifier + ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, descriptor)
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            workers.append((identifier, descriptor))
+        root = stack.enter_context(workflow.state.open_directory(contract.parent))
+        fcntl.flock(root, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+        def verify():
+            runtime.guard(contract, [contract.parent, operations, gate_lock, recovery_lock,
+                                     *(Path(item["path"]) for item in expected_locks)])
+            if (not os.path.samestat(os.stat(contract.parent, follow_symlinks=False), os.fstat(root))
+                    or not os.path.samestat(os.stat(operations.name, dir_fd=root, follow_symlinks=False), os.fstat(directory))
+                    or not os.path.samestat(os.stat(gate_lock.name, dir_fd=directory, follow_symlinks=False), os.fstat(gate))):
+                raise ValueError("Dependency observation serialization changed")
+            ledger.verify_serialization_lock(directory, recovery, recovery_lock.name)
+            journal.validate_lock_fds(expected_locks, repository_fds)
+            for identifier, descriptor in workers:
+                info = os.fstat(descriptor)
+                named = os.stat(identifier + ".lock", dir_fd=directory, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) & 0o077 or not os.path.samestat(info, named)):
+                    raise ValueError("Dependency observation worker lock changed")
+            deadline = journal.autonomous_deadline(str(contract))
+            if deadline is None or deadline.isoformat() != saved.get("deadline_at") or datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Dependency observation deadline cannot be verified")
+            events = workflow.history(contract.parent / repo, value)
+            if (not events or str(events[-1][1]) != task.get("state_path")
+                    or workflow.guarded_sha(events[-1][1], value) != task.get("state_sha256")
+                    or events[-1][2].get("status") not in ({"implemented", "edited-unverified"} if stage == "pre-review"
+                                                            else {"reviewed", "reviewed-with-findings"})):
+                raise ValueError("Dependency observation predecessor changed")
+            ledger.history(contract, value, workflow=workflow, journal=journal, runtime=runtime,
+                           verify_binding=True)
+            current, _, current_path, current_digest = ledger.observation(contract, value, blocker, "unavailable",
+                workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
+            if current != task or current_path != path or current_digest != digest:
+                raise ValueError("Dependency observation changed")
+            ledger.require_confirmed_check(contract, phase, journal=journal, runtime=runtime)
+            failed = journal.inspect_current(operations, phase)
+            if failed != saved.get("observation"):
+                raise ValueError("Failed check operation changed")
+            ledger.probe.preflight(str(contract), blocker, task["argv"], task["cwd"], None, task["locks"], task["deadline"])
+            ledger.verify_serialization_lock(directory, recovery, recovery_lock.name)
+            journal.validate_lock_fds(expected_locks, repository_fds)
+            for identifier, descriptor in workers:
+                if not os.path.samestat(os.stat(identifier + ".lock", dir_fd=directory, follow_symlinks=False), os.fstat(descriptor)):
+                    raise ValueError("Dependency observation worker lock changed")
+            counters = ("technical_retries_used", "technical_retries_limit", "controller_retries_used",
+                        "controller_retries_limit", "recovery_retries_used", "recovery_retries_used_at_least",
+                        "recovery_retries_limit", "recovery_retries_remaining")
+            return {"status": "blocked", "stage": stage, "repo": repo, "phase_id": phase,
+                    "phase_status": "blocked", "failed_phase_status": "failed", "check_id": task["check_id"],
+                    "blocker": blocker, "reason": saved["reason"], "lifecycle_status": events[-1][2]["status"],
+                    "deadline_at": deadline.isoformat(), "observation": failed,
+                    "dependency_observation": dependency, "evidence_paths": {task["check_id"]: task["failure_path"]},
+                    **{name: saved[name] for name in counters if name in saved}}
+
+        projection = verify()
+        yield projection, verify
 
 
 def verify_retired_reviewer(contract, value, diagnostic, ledger, workflow, journal, runtime):
@@ -1030,6 +1141,11 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                                                               "remaining": limit - len(entries)}
             blocker = diagnostic["evidence"].get("blocker")
             matching = next((entry for entry in reversed(entries) if entry[0]["blocker"] == blocker), None)
+            if matching and len(matching) > 4 and isinstance(matching[3], dict):
+                outcome = matching[3]
+                diagnostic["evidence"]["recovery_result"] = {
+                    "request_path": str(matching[1]), "result_path": str(matching[4]), "status": outcome["status"],
+                    "observation_path": outcome.get("after_path"), "observation_sha256": outcome.get("after_sha256")}
             pending = next((entry for entry in entries if entry[3] is None), None)
             if pending:
                 if result.get("status") == "completed":

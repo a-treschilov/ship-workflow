@@ -125,6 +125,18 @@ A changed plan for the same request does not create another bootstrap; the origi
 `ship_run.py auto-status --bootstrap-dir DIR --repositories JSON --read-policy JSON` observes an existing
 bootstrap without rereading the plan or restarting work. The supplied repositories and read policy must match
 the original bootstrap. It reports an interrupted preparation distinctly from an active process.
+When the active host independently retained the selected contract path and SHA-256, it may also pass both
+`--target-contract CONTRACT_PATH` and `--target-sha256 CONTRACT_SHA256`. The receipt and observed controller
+must match that selection before the contract is opened for diagnosis. Supplying only one is invalid. These
+arguments do not establish the original policy or authorize recovery; the host must retain those inputs separately
+and apply the helper-loading limitations below.
+`start` also returns `controller_config_sha256` for the exact saved controller configuration. An active host must
+independently retain that value with the original contract path, contract hash, repositories and read policy. A
+verified bootstrap start response can expose the same value as `controller_config_sha256` with source
+`bootstrap-response`; the host must first validate its original target receipt and retain the value itself. Passing
+`--controller-config-sha256 CONFIG_SHA256` together with the original target fields lets `auto-status` reobserve a
+sealed failed empirical preflight or an unavailable dependency of a failed repository check under its original
+binding. Without all retained inputs it remains uncertain.
 If a detached bootstrap worker fails before recording an operation, a repeated identical `auto` request may
 retire that attempt under its operation lock and retry within the existing four-attempt and deadline limits.
 The retirement binds the frozen configuration, actual launch request and diagnostic; it cannot restart an
@@ -155,6 +167,12 @@ published before the runner receives the end of the handoff stream. If transfer 
 stops the observed process group and leaves the operation for reconciliation, recording a diagnostic when possible.
 Neither a failed handoff nor a missing confirmation proves that the recipient performed no work.
 New bound requests and intents reference that record; historical requests and results retain their original format.
+A new bound empirical preflight also retains the original operation lock with a hard-link anchor and an immutable
+`<operation>-worker-lock.json`. The worker request and intent both bind that record's SHA-256. A missing, partial or
+replaced identity requires reconciliation; a free replacement lock does not prove that the original worker exited.
+Its terminal result and retirement are published only after the retained lock is revalidated. Historical workers
+are never retroactively assigned this identity and retain their original audit format. Bound preflight dispatch
+conservatively refuses excluded descendants of either helper tree until the full import graph can be guarded.
 A concurrent start waits for request publication and compares the recorded binding before joining. A historical
 worker without the record remains observable but cannot be assumed to have run under a later binding. A worker
 without a reliable result must still be reconciled before any retry.
@@ -230,14 +248,17 @@ validates and seals that binding. This mechanical preparation is not semantic pl
 For a prepared autonomy contract, `ship_run.py start --contract ABSOLUTE_CONTRACT --host codex|claude
 --executable ABSOLUTE_HOST` starts its detached controller. `status`, `stop` and `resume` take `--contract`;
 resume uses the original saved configuration. Invoke each as a standalone helper command from the project root.
-The saved configuration does not carry a separately supplied inherited read policy. These direct commands and
-the direct `recover` and `recover-preflight` commands cannot accept that policy. They can open the contract before
-checking its saved hash; if its path has been
+The saved configuration does not carry a separately supplied inherited read policy. Unbound `start`, `status`,
+`stop`, `resume`, `recover` and legacy `recover-preflight` can open the contract before checking its saved hash;
+if its path has been
 retargeted, this can read a file excluded by the original policy. When a separate inherited policy applies,
 do not use these direct commands until the original policy and contract identity can be enforced before reads;
-retain the same run and use only observations permitted by that policy. `auto-status` also currently loads its
-bootstrap helpers before enforcing caller exclusions, so it cannot safely observe a run when those exclusions
-cover a loaded helper or its dependencies. These limitations are unresolved and do not authorize a new run.
+retain the same run and use only observations permitted by that policy. Bound `status`, `resume`, `recover` and `recover-preflight`
+accept the original `--contract-sha256`, `--controller-config-sha256`, `--repositories` and `--read-policy` together;
+partial bindings are rejected. `auto-status` and these bound commands guard their helper trees before loading them,
+but Python opens `ship_run.py` before those checks. The host must enforce the original policy before invoking the
+entry point itself. A guarded path does not prevent an uncooperative writer replacing it between syscalls; the host
+must provide a trusted operations namespace. These limitations do not authorize a new run.
 A stop request leaves separately guarded operations running for reconciliation. An independent supervisor guard
 terminates a stuck controller and its synchronous helper process group on stop, controller interruption or the
 bound autonomous deadline; a separate in-group anchor preserves the group identity and the guard lock remains held
@@ -566,14 +587,23 @@ repeatedly merely to reset a timeout or spend an exhausted retry budget.
 
 When a preflight check still fails or its worker is confirmed unstarted after its technical retries, and the contract has a remaining
 `preflight_recovery_retries` allowance, an active host agent that has corrected the environment may first record
-the correction with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover-preflight --contract CONTRACT_PATH --repo REPO --reason CORRECTION`.
-Then resume the same controller. Each recovery consumes one separately authorized allowance and binds the failed
+the correction with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover-preflight --contract CONTRACT_PATH --repo REPO --reason CORRECTION --contract-sha256 CONTRACT_SHA256 --controller-config-sha256 CONFIG_SHA256 --repositories REPOSITORIES_JSON --read-policy READ_POLICY_JSON`.
+For a historical operation without controller evidence, the legacy form without the four binding options remains
+available. If controller evidence exists, that legacy form requires reconciliation instead of bypassing controller
+and stop checks. A bound request holds the original control, controller and guard locks, refuses a stop request or
+busy gate, and revalidates the selected operation, repository state and deadline at marker publication. Concurrent
+matching requests rejoin the existing marker while the subsequent recheck is confirmed absent; a live or unconfirmed
+recheck requires observation. Legacy requests also serialize against controller start. Lock identities are checked
+after publication while their original descriptors remain held; an uncertain publication must be inspected rather
+than repeated.
+Resume the same controller with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract CONTRACT_PATH --contract-sha256 CONTRACT_SHA256 --controller-config-sha256 CONFIG_SHA256 --repositories REPOSITORIES_JSON --read-policy READ_POLICY_JSON`. Bound resume revalidates the original operation and recorded correction before dispatch. Direct resume cannot revalidate a bound worker observation and requires reconciliation.
+Each recovery consumes one separately authorized allowance and binds the failed
 phase, operation or retired launch, and source state. Its reason records the agent's account, not proof that a check passed. A new
 actual passing preflight is required; the passing transition seals the recovery chain. Legacy contracts lacking the
 allowance cannot use it, and a running or unconfirmed prior check cannot authorize a new recovery attempt.
 If the check worker was lost after its process exited, the recorded process boundary and matching output hashes can
 establish the failed check without inventing a worker result; its check records and logs remain sealed.
-Repeating the command before the recorded recheck ends rejoins that recovery and retains its original reason.
+Repeating the command before the recorded recheck starts rejoins that recovery and retains its original reason.
 
 For an autonomous contract with a nonzero `autonomy.recovery_retries`, an empirical repository pre-review or
 required gate may declare `recovery_probe: {"argv": ["..."], "unavailable_exit_code": N}`. The direct-argv
@@ -582,12 +612,17 @@ Another exit, timeout or launch error does not prove availability. A failed chec
 observed under the repository locks before source repair. A confirmed unavailable dependency is a blocker and
 status identifies its observation and `blocker` ID. After the active supervising host has corrected that condition,
 record and observe the same run with the standalone command
-`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION`.
-This direct command cannot carry the original controller binding and refuses bound observations; it remains usable
-for compatible unbound history. There is not yet a supported public command to recover a bound observation. The
-read-policy limitations above also apply to any direct invocation.
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION --contract-sha256 CONTRACT_SHA256 --controller-config-sha256 CONFIG_SHA256 --repositories REPOSITORIES_JSON --read-policy READ_POLICY_JSON`.
+The host supplies the original selection, guards the entry point and provides the trusted operations namespace
+described above. The saved controller status must name the same blocked dependency. The bound command holds the
+controller serialization locks, refuses a stop request and rechecks the deadline and binding during publication and
+probe dispatch. A busy recovery lock returns an uncertain observation rather than waiting while holding controller
+locks. A lost publication or dispatch response may mean the request or probe exists; observe it before retrying.
+The legacy form without the four binding options remains available for compatible unbound history without controller
+evidence, subject to the read-policy limitations above. If controller evidence exists, use the bound form.
 Repeat it to rejoin a pending observation; a request joins the reservation for the same blocker if its result is
-published after the request begins observing the ledger, including while it waits for the lock. It retains the
+published after the request begins observing the ledger. An unbound request may wait for the recovery lock; a bound
+request reports uncertainty if the lock is busy. It retains the
 reservation's original reason. Waiting
 behind an unidentified lock holder when an unsuccessful result already exists reports that result as uncertain,
 without starting a new observation. Inspect the result and retry a new concrete correction after contention ends;
@@ -643,16 +678,52 @@ retain their original audit rules. An unconfirmed attribution worker retains its
 check stage and next action in controller status. An inaccessible or missing operation observation, or one whose
 worker binding cannot be verified, does not establish that the original worker has stopped; status reports the
 operation as possibly live and recommends observation. An internal observation path can revalidate one selected
-failed check and its original bound attribution without dispatching another operation. It can publish attribution
-only for an already sealed phase end, under the repository, gate-selection, applicable recovery-history and run
-locks, after rechecking the original deadline, source and sealed evidence. A missing phase end or an unavailable
-serialization lock requires reconciliation. While an existing supervisor is active, it can observe this exact
+failed check and its original bound attribution without dispatching another operation. For a confirmed terminal
+worker it can restore a missing phase end from the original task, dispatch and phase start, then publish attribution.
+It rechecks repository lock identities, the original deadline, source and sealed evidence at publication under the
+repository, gate-selection, applicable recovery-history and run locks. Phase-end publication also takes the
+failed-check boundary lock; both publications serialize with supervisor stop. An unavailable serialization lock
+requires reconciliation. While an existing supervisor is active, it can observe this exact
 attribution until it is confirmed, stopped or the original deadline expires; it must not select another scheduler
 action while the outcome is unresolved. Before dispatch or observation, the supervisor records the selected
 operation and requires reconciliation if interrupted. Before a guard restart it also checks for an attribution
 operation whose completion cannot be confirmed, even if its status record is unavailable. An excluded or unreadable
-operation remains possibly live. Direct start cannot yet perform that scan safely when the original policy and status
-are unavailable; do not treat it as a safe continuation in that case. The supervisor stops
+operation remains possibly live. Direct start refuses an unreadable or invalid status, including an unknown status or
+invalid reconciliation fields, and a missing status when a saved controller configuration exists, unless the launch
+fence confirms that the first launch was cancelled or failed before dispatch. A saved running
+or uncertain attribution requires reconciliation even if its observation marker is missing.
+If the controller lock is missing while its status or configuration survives, direct start does not recreate the
+lock, and status retains any readable record for reconciliation. Start, status and stop likewise report uncertainty
+without recreating a missing guard lock for a saved run; stop does not recreate its missing controller lock. A replaced or
+unverifiable lock requires reconciliation. A saved historical controller without its original lock or guard binding
+cannot be declared inactive from a newly observed free lock alone.
+Start also refuses to recreate a missing control lock when other controller evidence survives.
+An existing controller lock without its guard requires reconciliation rather than recreating the guard or adopting
+the unbound controller as a fresh run.
+If the controller lock is missing but the guard is still held, stop records the stop request without replacing the
+controller lock and reports that reconciliation is required.
+When a guard is held but its historical binding is missing, stop likewise records the request and reports that the
+guard identity needs reconciliation; it must not claim that the controller is inactive.
+Stop rechecks available lock identities immediately before publishing its request. If publication or the subsequent
+verification fails, `stop_request_may_exist` reports whether a request could already exist, including from an earlier call.
+Before any controller evidence exists, stop reports that no controller is running without creating controller,
+control or guard locks, so a first start remains possible. If first-start validation currently holds the control
+lock, stop instead publishes a stop request; the starter rechecks that request before creating a controller lock
+or launching a process. When that first start confirms no controller was created, it records the cancellation and
+the existing deadline binding, if present; a later start still derives the deadline from the original run start.
+Status then permits starting the same run again. A request without that evidence requires
+reconciliation and is retained rather than silently removed.
+Start, status and stop retain and recheck an opened guard lock before launch or response. An uncooperative replacement
+can still occur immediately after the final check; this unresolved race prevents treating the experimental
+implementation as complete.
+Start also rechecks the saved status immediately before launch; changed or unreadable status requires reconciliation
+and preserves the earlier readable record in the response. This refusal is not yet durably recorded, so a later
+replacement of an invalid status can incorrectly permit another launch; this remains an unresolved implementation gap.
+A saved worker observation, including a terminal label, or a running operation with no observation requires
+reconciliation under its original binding; retain that evidence and do not start a replacement controller from
+the saved snapshot alone. A scenario or static-check worker with no published intent is also unconfirmed.
+It cannot yet perform that scan safely when the original policy and both status and configuration are unavailable;
+do not treat it as a safe continuation in that case. The supervisor stops
 observation when read exclusions apply because it cannot yet audit every dynamically loaded dependency. This does
 not provide a public recovery interface or
 automatic continuation after an uncertain controller restart.

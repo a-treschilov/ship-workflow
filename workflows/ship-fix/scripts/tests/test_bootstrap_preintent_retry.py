@@ -138,6 +138,115 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                 with self.assertRaisesRegex(ValueError, "read_excludes"):
                     runner.main(args)
 
+    def test_auto_status_checks_host_selected_target_before_contract_read(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        selected = str(self.project / "selected/contract.json")
+        other = str(self.project / "other/contract.json")
+        selected_sha = "a" * 64
+        repositories = [{"id": "api", "path": str(self.project)}]
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps(repositories),
+                "--read-policy", json.dumps(policy), "--target-contract", selected, "--target-sha256", selected_sha]
+        retargeted = {"status": "completed", "contract_path": other, "controller_contract_sha256": "b" * 64,
+                      "bootstrap_target_receipt": {"event": "bootstrap-target", "contract_path": other,
+                                                   "contract_sha256": "b" * 64}}
+        with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+             patch.object(bootstrap, "status", return_value=retargeted) as observe, \
+             patch.object(bootstrap.state, "capture_open", side_effect=AssertionError("Retargeted contract opened")):
+            result = runner.main(args)
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertIn("caller-selected contract", result["reason"])
+        self.assertEqual((selected, selected_sha), observe.call_args.kwargs["expected_target"])
+
+    def test_auto_status_requires_both_host_selected_target_fields(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories",
+                json.dumps([{"id": "api", "path": str(self.project)}]), "--read-policy",
+                json.dumps({"read_excludes": {}, "inherited_read_policy": None}),
+                "--target-contract", str(self.project / "contract.json")]
+        with patch.object(runner, "bootstrap_module") as loader:
+            with self.assertRaisesRegex(ValueError, "supplied together"):
+                runner.main(args)
+            loader.assert_not_called()
+
+    def test_auto_status_diagnoses_matching_host_selected_target(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        contract = self.project / "selected/contract.json"
+        contract.parent.mkdir()
+        contract.write_text("{}")
+        digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+        repositories = [{"id": "api", "path": str(self.project)}]
+        policy = {"read_excludes": {}, "inherited_read_policy": None}
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories", json.dumps(repositories),
+                "--read-policy", json.dumps(policy), "--target-contract", str(contract), "--target-sha256", digest,
+                "--controller-config-sha256", "c" * 64]
+        recorded = {"status": "blocked", "contract_path": str(contract), "controller_contract_sha256": digest,
+                    "bootstrap_target_receipt": {"event": "bootstrap-target", "contract_path": str(contract),
+                                                 "contract_sha256": digest}}
+        diagnosis = supervisor.load("status_diagnosis")
+        fake_supervisor = SimpleNamespace(load=lambda _: diagnosis, workflow=supervisor.workflow,
+                                          journal=supervisor.journal, runtime=supervisor.runtime)
+        with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
+             patch.object(bootstrap, "status", return_value=recorded) as observe, \
+             patch.object(runner, "supervisor_module", return_value=fake_supervisor), \
+             patch.object(diagnosis, "attach_budget", side_effect=lambda result, *_args: result) as attach:
+            result = runner.main(args)
+        self.assertEqual("blocked", result["status"])
+        self.assertEqual(str(contract), result["contract_path"])
+        self.assertEqual("c" * 64, observe.call_args.kwargs["expected_config_sha256"])
+        attach.assert_called_once()
+
+    def test_auto_status_config_hash_requires_host_selected_target(self):
+        runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
+        args = ["auto-status", "--bootstrap-dir", str(self.project), "--repositories",
+                json.dumps([{"id": "api", "path": str(self.project)}]), "--read-policy",
+                json.dumps({"read_excludes": {}, "inherited_read_policy": None}),
+                "--controller-config-sha256", "c" * 64]
+        with patch.object(runner, "bootstrap_module") as loader:
+            with self.assertRaisesRegex(ValueError, "requires the caller-selected contract"):
+                runner.main(args)
+            loader.assert_not_called()
+
+    def test_controller_observation_forwards_independently_retained_config_hash(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+        recorded = {"contract_path": str(contract), "bootstrap_target_receipt": {"event": "bootstrap-target",
+                    "contract_path": str(contract), "contract_sha256": digest}}
+        fake = SimpleNamespace(status=Mock(return_value={"status": "blocked"}))
+        with patch.object(bootstrap, "guard_helper_imports"), patch.object(bootstrap, "supervisor_module", return_value=fake):
+            observed = bootstrap.controller_result(self.project, "fix", recorded, (),
+                                                    expected_target=(str(contract), digest),
+                                                    expected_config_sha256="d" * 64)
+        self.assertEqual("blocked", observed["status"])
+        self.assertEqual("d" * 64, fake.status.call_args.kwargs["expected_config_sha256"])
+
+    def test_controller_observation_exposes_the_verified_start_config_hash(self):
+        contract = self.project / "plans/.fix-runs/adopted/contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text("{}")
+        digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+        operations = contract.parent / "operations"
+        operations.mkdir()
+        config = operations / "supervisor-config.json"
+        config.write_text(json.dumps({"contract_path": str(contract), "contract_sha256": digest}))
+        config_hash = hashlib.sha256(config.read_bytes()).hexdigest()
+        receipt = {"event": "bootstrap-target", "contract_path": str(contract), "contract_sha256": digest}
+        recorded = {"contract_path": str(contract), "bootstrap_target_receipt": receipt,
+                    "bootstrap_response": {"status": "running", "contract_path": str(contract),
+                                           "controller_config_sha256": config_hash}}
+        fake = SimpleNamespace(status=Mock(return_value={"status": "running"}))
+        with patch.object(bootstrap, "guard_helper_imports"), patch.object(bootstrap, "supervisor_module", return_value=fake):
+            observed = bootstrap.controller_result(self.project, "fix", recorded, (), expected_target=(str(contract), digest))
+            self.assertEqual(config_hash, observed["controller_config_sha256"])
+            self.assertEqual("bootstrap-response", observed["controller_config_sha256_source"])
+            config.write_text("{}")
+            changed = bootstrap.controller_result(self.project, "fix", recorded, (), expected_target=(str(contract), digest))
+        self.assertEqual("uncertain", changed["status"])
+        self.assertNotIn("controller_config_sha256", changed)
+
     def test_auto_status_rejects_malformed_repository_mapping_before_import(self):
         runner = bootstrap.load("runner", Path(bootstrap.__file__).parent.parent / "scripts/ship_run.py")
         policy = {"read_excludes": {}, "inherited_read_policy": None}
@@ -1813,7 +1922,13 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([BootstrapPreintentRetryTests("test_completed_bootstrap_controller_keeps_a_live_operation_uncertain"),
+    return unittest.TestSuite([BootstrapPreintentRetryTests("test_auto_status_checks_host_selected_target_before_contract_read"),
+                               BootstrapPreintentRetryTests("test_auto_status_requires_both_host_selected_target_fields"),
+                               BootstrapPreintentRetryTests("test_auto_status_diagnoses_matching_host_selected_target"),
+                               BootstrapPreintentRetryTests("test_auto_status_config_hash_requires_host_selected_target"),
+                               BootstrapPreintentRetryTests("test_controller_observation_forwards_independently_retained_config_hash"),
+                               BootstrapPreintentRetryTests("test_controller_observation_exposes_the_verified_start_config_hash"),
+                               BootstrapPreintentRetryTests("test_completed_bootstrap_controller_keeps_a_live_operation_uncertain"),
                                BootstrapPreintentRetryTests("test_controller_completion_observation_retains_recorded_operation"),
                                BootstrapPreintentRetryTests("test_controller_observation_must_not_import_excluded_supervisor"),
                                BootstrapPreintentRetryTests("test_controller_observation_must_not_import_inherited_excluded_supervisor"),

@@ -37,6 +37,9 @@ lifecycle helpers, host adapters for Claude Code and Codex, and an installer.
 
 ## Hard rules
 
+- Keep design and testing proportional to the task. Deliver the normal user path and required failure cases first;
+  avoid speculative abstractions and unlikely scenarios unless a concrete requirement or evidence justifies them.
+  See [Proportional design](CODE-PRINCIPLES.md#proportional-design).
 - Keep the package project-agnostic. Do not introduce a product, company, team, repository or host prefix into
   a role name, model name, default path, protocol rule or example.
 - Keep one source of truth. Lifecycle rules belong in `PROTOCOL.md`; host tool names belong in adapter files.

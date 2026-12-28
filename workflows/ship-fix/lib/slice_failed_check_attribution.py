@@ -160,6 +160,37 @@ def observation_publication_boundary(contract, value, deadline):
         yield verify
 
 
+@contextmanager
+def observation_stop_boundary(contract):
+    """Order observation publication with an active supervisor's stop request."""
+    operations = contract.parent / "operations"
+    request_path, stop_path = operations / "supervisor-request.lock", operations / "supervisor-stop.json"
+    controller_paths = [operations / "supervisor-config.json", operations / "supervisor.lock",
+                        operations / "supervisor-guard.lock", operations / "supervisor-status.json"]
+    runtime.guard(contract, [request_path, stop_path, *controller_paths])
+    with ExitStack() as stack:
+        directory = stack.enter_context(workflow.state.open_directory(operations))
+        if (not journal.exists_at(directory, request_path.name)
+                and any(journal.exists_at(directory, path.name) for path in controller_paths)):
+            raise ValueError("Supervisor request lock is missing")
+        if journal.exists_at(directory, request_path.name):
+            request = os.open(request_path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        else:
+            request = journal.descriptor_paths.open_shared_file(
+                request_path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        stack.callback(os.close, request)
+        info = os.fstat(request)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise ValueError("Invalid supervisor request lock")
+        fcntl.flock(request, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(info, os.stat(request_path.name, dir_fd=directory, follow_symlinks=False)):
+            raise ValueError("Supervisor request lock changed")
+        if journal.exists_at(directory, stop_path.name):
+            raise ValueError("Supervisor stop requested before attribution publication")
+        yield
+
+
 def inspect_failed_phase(project, contract, value, repo, kind, identifier, previous_path, previous):
     """Reconstruct one failed check from its existing evidence without dispatching work."""
     if kind not in {"pre-review", "gates"} or not isinstance(identifier, str):
@@ -555,12 +586,9 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
         if expired is not None:
             return expired
         if observing:
-            require_current_attribution(contract, identifier)
-            return {"status": "blocked", "stage": "slice-check-attribution", "repo": repo, "check_stage": kind,
-                    "phase_id": identifier, "failed_phase_id": failed_phase_id, "observation": observed,
-                    "reason": "Confirmed attribution requires phase-end publication under the original binding",
-                    "reconciliation_required": True, "next_action": "inspect-evidence"}
-        finished = phase.finish(project, contract, identifier, status=outcome)
+            finished = publish_observed_phase(project, contract, value, repo, kind, identifier, context, outcome, deadline)
+        else:
+            finished = phase.finish(project, contract, identifier, status=outcome)
         if finished["status"] != "recorded":
             return {"status": finished["status"], "stage": "slice-check-attribution", "phase_id": identifier,
                     **({"failed_phase_id": failed_phase_id, "repo": repo, "check_stage": kind} if observing else {})}
@@ -577,9 +605,101 @@ def _advance(project_root, contract_path, repo, host, executable, *, kind, verif
             if observing else result)
 
 
+def verify_observation(contract, value, repo, kind, identifier, context, deadline, verify_locks):
+    """Revalidate the selected operation and source at a publication boundary."""
+    verify_locks()
+    if journal.autonomous_deadline(str(contract)) != deadline:
+        raise ValueError("Autonomous deadline binding changed before attribution publication")
+    if deadline is not None and datetime.now(timezone.utc) >= deadline:
+        raise ValueError("Autonomous deadline reached before attribution publication")
+    require_current_attribution(contract, identifier)
+    confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
+    workflow.check_seals(context["frozen_hashes"], value)
+    events = workflow.history(contract.parent / repo, value)
+    if (not events or str(events[-1][1]) != context["state_path"]
+            or workflow.guarded_sha(events[-1][1], value) != context["state_sha256"]):
+        raise ValueError("Integrated repository changed before attribution publication")
+    previous = events[-1][2]
+    scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
+    workflow.fresh(value, repo, context["source_manifest"], scope, previous.get("excludes", []))
+    attempt = (gates.pre_review_attempt(contract, value, repo, context["state_sha256"]) if kind == "pre-review"
+               else gates.gate_attempt(contract, value, repo, context["state_sha256"]))
+    selected = "auto-" + kind + "-" + context["state_sha256"] + ("-retry-" + str(attempt) if attempt else "")
+    if selected != context["phase_id"]:
+        raise ValueError("Selected failed check changed before attribution publication")
+    for slice_id, reference in context["slices"].items():
+        history = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+        if (not history or str(history[-1][1]) != reference["path"]
+                or workflow.guarded_sha(history[-1][1], value) != reference["sha256"]):
+            raise ValueError("Accepted slice changed before attribution publication")
+    if journal.autonomous_deadline(str(contract)) != deadline:
+        raise ValueError("Autonomous deadline binding changed before attribution publication")
+    if deadline is not None and datetime.now(timezone.utc) >= deadline:
+        raise ValueError("Autonomous deadline reached before attribution publication")
+    require_current_attribution(contract, identifier)
+    verify_locks()
+
+
+def publish_observed_phase(project, contract, value, repo, kind, identifier, context, outcome, deadline):
+    """Publish the end of the original completed observer without starting a worker."""
+    operations = contract.parent / "operations"
+    output = contract.parent / "telemetry" / (identifier + "-end.json")
+    dispatch_path = operations / (identifier + "-dispatch.json")
+    runtime.guard(contract, [operations, dispatch_path, output])
+    task = phase.agent_operation.load_task(operations, identifier, check_live_role=False)
+    declaration, _ = journal.read(dispatch_path)
+    if task.get("cwd") != str(project):
+        raise ValueError("Attribution project differs from the original task")
+    observed = phase.agent_operation.inspect(operations, identifier)
+    phase.agent_operation.require_phase_status(observed, outcome)
+    start, _ = journal.read(Path(task["phase_start_path"]))
+    phase.agent_operation.validate_dispatch(task, declaration, start)
+    inputs = workflow.seal_files([str(dispatch_path), str(operations / (identifier + "-task.json")),
+                                  task["phase_start_path"]], value)
+    fields = {key: start.get(key) for key in phase.START_FIELDS if key != "agent_id"}
+    fields.update(status=outcome, end_reason="done" if outcome == "passed" else "unknown",
+                  agent_id=(observed.get("agent") or {}).get("session_id", observed.get("session_id")),
+                  session_id=start.get("session_id", ""), agent_operation_path=str(operations / (identifier + "-task.json")))
+    record = {"phase_id": identifier, "event": "phase-end", "at": datetime.now(timezone.utc).isoformat(),
+              **{key: item for key, item in fields.items() if item is not None}}
+    locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
+    lock_paths = [Path(item["path"]) for item in locks]
+    runtime.guard(contract, [*(path.parent for path in lock_paths), *lock_paths])
+    descriptors = journal.acquire_repository_locks(locks, deadline=deadline.isoformat())
+    try:
+        with ExitStack() as stack:
+            def before_link():
+                verify_boundary = stack.enter_context(observation_publication_boundary(contract, value, deadline))
+                def verify_locks():
+                    runtime.guard(contract, [*(path.parent for path in lock_paths), *lock_paths])
+                    journal.validate_lock_fds(locks, descriptors)
+                    verify_boundary()
+                verify_observation(contract, value, repo, kind, identifier, context, deadline, verify_locks)
+                workflow.check_seals(inputs, value)
+                workflow.check_seals(record["agent_operation_artifact_hashes"], value)
+                stack.enter_context(observation_stop_boundary(contract))
+                verify_locks()
+            try:
+                published = workflow.phase_from_record(str(contract), record, str(output), before_link=before_link,
+                                                       lock_deadline=deadline, use_environment_session=False)
+            except FileExistsError:
+                # Another observer may have published while we waited for the
+                # repository lock. Validate and reuse that same boundary.
+                if not phase.artifact_exists(output):
+                    raise
+                return phase.finish(project, contract, identifier, status=outcome)
+        return {"status": "recorded", "phase": published, "observation": observed}
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
 def finish(project, contract, value, repo, kind, identifier, context, body, *, observe_deadline=None,
            verify_current_binding=False):
     locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
+    lock_paths = [Path(item["path"]) for item in locks]
+    if verify_current_binding:
+        runtime.guard(contract, [*(path.parent for path in lock_paths), *lock_paths])
     deadline = journal.autonomous_deadline(str(contract))
     if verify_current_binding and deadline != observe_deadline:
         raise ValueError("Autonomous deadline binding changed before attribution publication")
@@ -588,10 +708,14 @@ def finish(project, contract, value, repo, kind, identifier, context, body, *, o
         try:
             boundary = (observation_publication_boundary(contract, value, deadline)
                         if verify_current_binding else nullcontext(None))
-            with boundary as verify_locks:
+            with boundary as verify_boundary_locks:
+                def verify_locks():
+                    runtime.guard(contract, [*(path.parent for path in lock_paths), *lock_paths])
+                    journal.validate_lock_fds(locks, descriptors)
+                    verify_boundary_locks()
                 return finish_locked(project, contract, value, repo, kind, identifier, context, body,
                                      observe_deadline=observe_deadline, verify_current_binding=verify_current_binding,
-                                     verify_locks=verify_locks)
+                                     verify_locks=verify_locks if verify_current_binding else None)
         except (OSError, ValueError):
             try:
                 confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
@@ -609,39 +733,9 @@ def finish_locked(project, contract, value, repo, kind, identifier, context, bod
     def verify_observation_boundary():
         if not verify_current_binding:
             return
-        verify_locks()
-        current_deadline = journal.autonomous_deadline(str(contract))
-        if current_deadline != observe_deadline:
-            raise ValueError("Autonomous deadline binding changed before attribution publication")
-        if current_deadline is not None and datetime.now(timezone.utc) >= current_deadline:
-            raise ValueError("Autonomous deadline reached before attribution publication")
-        require_current_attribution(contract, identifier)
-        confirmed_failed_check(contract, context["phase_id"], expected_sha256=context["failed_result_sha256"])
-        workflow.check_seals(context["frozen_hashes"], value)
-        events = workflow.history(contract.parent / repo, value)
-        if (not events or str(events[-1][1]) != context["state_path"]
-                or workflow.guarded_sha(events[-1][1], value) != context["state_sha256"]):
-            raise ValueError("Integrated repository changed before attribution publication")
-        previous = events[-1][2]
-        scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
-        workflow.fresh(value, repo, context["source_manifest"], scope, previous.get("excludes", []))
-        attempt = (gates.pre_review_attempt(contract, value, repo, context["state_sha256"]) if kind == "pre-review"
-                   else gates.gate_attempt(contract, value, repo, context["state_sha256"]))
-        selected = "auto-" + kind + "-" + context["state_sha256"] + ("-retry-" + str(attempt) if attempt else "")
-        if selected != context["phase_id"]:
-            raise ValueError("Selected failed check changed before attribution publication")
-        for slice_id, reference in context["slices"].items():
-            history = workflow.history(contract.parent / repo / "slices" / slice_id, value)
-            if (not history or str(history[-1][1]) != reference["path"]
-                    or workflow.guarded_sha(history[-1][1], value) != reference["sha256"]):
-                raise ValueError("Accepted slice changed before attribution publication")
+        verify_observation(contract, value, repo, kind, identifier, context, observe_deadline, verify_locks)
         if publication_hashes is not None:
             workflow.check_seals(publication_hashes, value)
-        if journal.autonomous_deadline(str(contract)) != observe_deadline:
-            raise ValueError("Autonomous deadline binding changed before attribution publication")
-        if observe_deadline is not None and datetime.now(timezone.utc) >= observe_deadline:
-            raise ValueError("Autonomous deadline reached before attribution publication")
-        require_current_attribution(contract, identifier)
         verify_locks()
     verify_observation_boundary()
     workflow.check_seals(context["frozen_hashes"], value)
@@ -729,13 +823,18 @@ def finish_locked(project, contract, value, repo, kind, identifier, context, bod
     runtime.guard(contract, [directory, path])
     with workflow.state.open_directory(directory, create=True):
         pass
-    try:
-        journal.publish(path, record, policy_contract=str(contract),
-                        **({"before_link": verify_observation_boundary} if verify_current_binding else {}))
-    except FileExistsError:
-        existing, _ = journal.read(path)
-        if existing != record:
-            raise ValueError("Failed-check attribution changed")
+    with ExitStack() as publication:
+        def verify_before_link():
+            verify_observation_boundary()
+            publication.enter_context(observation_stop_boundary(contract))
+            verify_locks()
+        try:
+            journal.publish(path, record, policy_contract=str(contract),
+                            **({"before_link": verify_before_link} if verify_current_binding else {}))
+        except FileExistsError:
+            existing, _ = journal.read(path)
+            if existing != record:
+                raise ValueError("Failed-check attribution changed")
     return {"status": "attributed" if routed["status"] == "ready" else "blocked",
             "stage": "slice-check-attribution", "phase_id": identifier, "attribution_path": str(path),
             "attribution_sha256": workflow.guarded_sha(path, value), "routing": routed,

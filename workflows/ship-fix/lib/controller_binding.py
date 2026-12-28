@@ -6,10 +6,23 @@ from pathlib import Path
 
 
 _current = ContextVar("ship_controller_access_binding", default=None)
+_runtime_access = None
 
 
 def current():
     return _current.get()
+
+
+def register_runtime_access(state, guard):
+    """Retain an already-loaded policy guard for nested bound helpers."""
+    global _runtime_access
+    _runtime_access = (state, guard)
+
+
+def runtime_access():
+    if _runtime_access is None:
+        raise ValueError("Original controller policy guard is unavailable")
+    return _runtime_access
 
 
 def merge(path, inherited_policy=(), expected_sha256=None):
@@ -18,7 +31,10 @@ def merge(path, inherited_policy=(), expected_sha256=None):
     policies = tuple(inherited_policy)
     if binding is None:
         return policies, expected_sha256
-    policies = tuple(dict.fromkeys((*binding["inherited_policy"], *policies)))
+    # Preserve the original sequence exactly: its serialized bytes are part of
+    # existing worker bindings, including repeated equivalent restrictions.
+    original = binding["inherited_policy"]
+    policies = (*original, *(item for item in policies if item not in original))
     if Path(path).absolute() == Path(binding["contract_path"]):
         selected = binding["contract_sha256"]
         if selected is not None:

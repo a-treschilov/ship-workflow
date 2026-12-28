@@ -4,13 +4,44 @@
 
 ### Improvements
 
+- Document proportional design and verification so changes focus on requested behavior and concrete risks.
+- Preserve the original inherited-policy sequence in nested controller bindings so existing worker evidence can be
+  reobserved without weakening its read restrictions.
+- Charge a confirmed controller spawn failure to the existing state-specific controller retry budget; preserve an
+  unconfirmed launch for reconciliation rather than starting it again.
+- Record a stop during first-start validation so the same run can later start with its original deadline.
+- Retain the original lock identity for new bound preflight workers, seal it into their requests and intents,
+  and require verification before reporting their results, retiring an unstarted worker or recording recovery.
+- Return the original controller configuration hash at start. Bound `status`, `auto-status`, `recover` and `recover-preflight`
+  accept host-retained selection and policy inputs; a confirmed empirical preflight failure or unavailable check
+  dependency can be reobserved, and a correction can be recorded without resetting the run. Bound resume revalidates a
+  recorded preflight or unavailable pre-review/gates dependency correction and continues the same controller,
+  including a historical preflight worker when the original controller selection is available.
+- Recheck the controller deadline immediately before launch and the preflight recovery deadline at publication;
+  retain all affected worker locks across recovery publication, including mixed historical attempts.
 - Observe an existing integrated-slice attribution in the active controller without dispatching another check or
   worker, within its original deadline. Observation stops for read exclusions until helper imports are auditable.
-  Publication requires an already sealed phase end; public recovery, uncertain restart and missing phase-end
-  publication remain unavailable.
+  A confirmed worker result can restore a missing phase end under the original binding; public recovery and
+  uncertain restart remain unavailable.
 - Preserve an attribution dispatch or observation across interruption, and prevent guard restart while its operation
   is unconfirmed or inaccessible. Keep the failed check's observation separate from the attribution worker's
   observation. Direct start still requires a trusted original policy to handle a missing status safely.
+- Recheck repository lock identities immediately before publishing an observed attribution; a replaced lock
+  requires reconciliation instead of publishing under an unverified lock.
+- Refuse a direct controller start when saved configuration exists but status is missing, except after a confirmed
+  pre-dispatch cancellation or spawn failure, or when status is unreadable or invalid; report the prior operation as potentially live without opening unbound operation artifacts.
+- Preserve uncertainty when starting, observing or stopping a saved run whose controller or guard lock is missing or
+  unverifiable, without recreating the missing lock.
+- Refuse to recreate a missing control lock for a saved controller.
+- Request a graceful stop from a still-held guard without recreating a missing controller lock, and retain the need
+  for reconciliation.
+- Recheck available lock identities at stop-request publication and report when a failed request may already exist.
+- Permit a stop request during first-start validation and recheck it before creating controller locks or launching;
+  leave a rejected first start unstarted when validation fails.
+- Revalidate a concurrently changed controller status before accepting it, retaining the earlier status when the
+  newer one contains an unconfirmed worker observation.
+- Preserve saved worker observations and require current verification under the original binding before restarting
+  the controller. Direct resume cannot yet perform that verification, including after a finished preflight.
 - Keep an inaccessible, missing or unbound failed-check observation visible as a possibly live operation; a
   terminal result from an unverified worker does not prove that the original worker has exited.
 - Join a recovery reservation after lock contention even when an unsuccessful observation completes during the wait,
@@ -51,6 +82,8 @@
   the archive stage or clearing unrelated operation evidence.
 - Bind auto-status observation and budget diagnosis to the same contract and inherited read policy; report a
   failed binding or an unauditable completed result as uncertain.
+- Allow an active host to bind auto-status to its independently retained contract path and SHA-256, rejecting
+  a mismatched bootstrap receipt before controller diagnosis.
 - Check the caller's exclusions before loading bootstrap for auto-status, conservatively rejecting ambiguous
   helper paths and aliases that cannot be checked at that point.
 - Include retirement and worker-diagnostic evidence when pre-intent slice author or repair launches exhaust

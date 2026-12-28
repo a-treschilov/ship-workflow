@@ -487,7 +487,9 @@ def advance_initial(project, contract, value, deadline):
                         retire_unstarted(project, contract, value, saved, deadline)
                         return {"status": "running", "stage": "scenario-before", "repo": repo, "phase_id": identifier}
                 return {"status": "blocked", "stage": "scenario-before", "repo": repo, "phase_id": identifier,
-                        "reason": "Scenario worker did not publish an intent; reconciliation is required"}
+                        "reason": "Scenario worker did not publish an intent; reconciliation is required",
+                        "observation": {"status": "unavailable", "possibly_live": True},
+                        "reconciliation_required": True, "next_action": "observe"}
             worker = journal.start_worker(operations, identifier, saved["argv"], project, locks=saved["locks"],
                                           policy_contract=str(contract), deadline=deadline.isoformat())
             if worker is not None:
@@ -757,7 +759,9 @@ def advance_final(project, contract, value, repo, deadline):
                     retire_unstarted(project, contract, value, saved, deadline)
                     return {"status": "running", "stage": "scenario-after", "phase_id": identifier}
             return {"status": "blocked", "stage": "scenario-after", "phase_id": identifier,
-                    "reason": "Scenario worker did not publish an intent; reconciliation is required"}
+                    "reason": "Scenario worker did not publish an intent; reconciliation is required",
+                    "observation": {"status": "unavailable", "possibly_live": True},
+                    "reconciliation_required": True, "next_action": "observe"}
         worker = journal.start_worker(operations, identifier, saved["argv"], project, locks=saved["locks"],
                                       policy_contract=str(contract), deadline=deadline.isoformat())
         if worker is not None:

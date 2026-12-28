@@ -56,7 +56,7 @@ def guard_helper_imports(policies):
                     raise ValueError("Symlinked helper modules require reconciliation")
 
 
-def _controller_result(project, workflow, recorded, policies):
+def _controller_result(project, workflow, recorded, policies, *, expected_config_sha256=None):
     """Refresh a bootstrap result from its actual controller, without restarting it."""
     contract = Path(recorded.get("contract_path", ""))
     if (not contract.is_absolute() or ".." in contract.parts or contract.name != "contract.json"
@@ -75,10 +75,12 @@ def _controller_result(project, workflow, recorded, policies):
     policies = (*policies, *state.read_policy_input(contract_value))
     state.guard_excluded_paths(contract, policies, pinned=bool(policies))
     with state.controller_binding.scope(contract, policies, selected_sha):
-        return _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha)
+        return _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha,
+                                        expected_config_sha256=expected_config_sha256)
 
 
-def _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha):
+def _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha, *,
+                             expected_config_sha256=None):
     operations = contract.parent / "operations"
     names = ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock",
              "supervisor-guard-binding.json", "supervisor-stop.json", "supervisor-status.json",
@@ -94,7 +96,10 @@ def _controller_result_bound(project, workflow, recorded, policies, contract, re
         supervisor = supervisor_module(load)
     except (ImportError, SyntaxError) as error:
         raise ValueError("Cannot load controller observation helpers: " + str(error)) from error
-    current = supervisor.status(contract, inherited_policy=policies) if policies else supervisor.status(contract)
+    options = {"inherited_policy": policies} if policies else {}
+    if expected_config_sha256 is not None:
+        options["expected_config_sha256"] = expected_config_sha256
+    current = supervisor.status(contract, **options)
     if current.get("status") == "completed":
         binding = {"inherited_policy": policies, "expected_sha256": selected_sha}
         value = supervisor.workflow.contract(str(contract), **binding)
@@ -137,6 +142,21 @@ def _controller_result_bound(project, workflow, recorded, policies, contract, re
     for key in ("bootstrap_target_receipt", "bootstrap_response"):
         if key in recorded:
             result[key] = recorded[key]
+    if isinstance(response, dict) and response.get("status") == "running" and receipt is not None:
+        config_sha = response.get("controller_config_sha256")
+        if config_sha is not None:
+            if (not isinstance(config_sha, str) or re.fullmatch(r"[0-9a-f]{64}", config_sha) is None
+                    or response.get("contract_path") != str(contract)):
+                raise ValueError("Bootstrap response has an invalid controller configuration binding")
+            config_path = operations / "supervisor-config.json"
+            state.guard_excluded_paths(config_path, policies, pinned=bool(policies))
+            configuration, actual = journal.read(config_path)
+            if (actual != config_sha or not isinstance(configuration, dict)
+                    or configuration.get("contract_path") != str(contract)
+                    or configuration.get("contract_sha256") != selected_sha):
+                raise ValueError("Bootstrap controller configuration differs from its start response")
+            result["controller_config_sha256"] = config_sha
+            result["controller_config_sha256_source"] = "bootstrap-response"
     result["controller_contract_sha256"] = selected_sha
     return result
 
@@ -151,12 +171,14 @@ def require_selected_receipt(receipt, expected_target):
         raise BootstrapTargetMismatch("Bootstrap target receipt does not match the caller selection")
 
 
-def controller_result(project, workflow, recorded, policies, *, expected_target=None):
+def controller_result(project, workflow, recorded, policies, *, expected_target=None, expected_config_sha256=None):
     try:
         require_selected_receipt(recorded.get("bootstrap_target_receipt"), expected_target)
         if expected_target is not None and recorded.get("contract_path") != expected_target[0]:
             raise ValueError("Bootstrap response does not match the caller selection")
-        return _controller_result(project, workflow, recorded, policies)
+        if expected_config_sha256 is not None and expected_target is None:
+            raise ValueError("An independently selected target is required for the controller configuration hash")
+        return _controller_result(project, workflow, recorded, policies, expected_config_sha256=expected_config_sha256)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"status": "uncertain", "stage": "bootstrap", "contract_path": recorded.get("contract_path"),
                 "reason": "Controller observation requires reconciliation: " + str(error),
@@ -290,7 +312,8 @@ def original_request_matches(project, config, observed, locks):
     return original_request_config(project, config, observed, locks) is not None
 
 
-def controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, *, expected_target=None):
+def controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, *, expected_target=None,
+                                    expected_config_sha256=None):
     """Use a completed response only when its original bootstrap request can be reconstructed."""
     target_args = {"expected_target": expected_target} if expected_target is not None else {}
     original_config = original_request_config(project, config, observed, locks)
@@ -312,17 +335,26 @@ def controller_from_invalid_binding(project, directory, config, identifier, obse
             return None
         if not isinstance(recorded, dict) or not isinstance(recorded.get("contract_path"), str):
             return None
-        return controller_result(project, config["workflow"], recorded, policies, **target_args)
+        options = dict(target_args)
+        if expected_config_sha256 is not None:
+            options["expected_config_sha256"] = expected_config_sha256
+        return controller_result(project, config["workflow"], recorded, policies, **options)
     except BootstrapTargetMismatch:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
 
 
-def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_target=None):
+def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_target=None, expected_config_sha256=None):
     """Observe an existing bootstrap without rereading or creating its source input."""
     project, directory = Path(project_root), Path(bootstrap_dir)
     target_args = {"expected_target": expected_target} if expected_target is not None else {}
+    controller_args = dict(target_args)
+    if expected_config_sha256 is not None:
+        if (expected_target is None or not isinstance(expected_config_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is None):
+            raise ValueError("Invalid caller-selected controller configuration hash")
+        controller_args["expected_config_sha256"] = expected_config_sha256
     if expected_target is not None:
         if (not isinstance(expected_target, tuple) or len(expected_target) != 2
                 or not isinstance(expected_target[0], str) or not Path(expected_target[0]).is_absolute()
@@ -454,7 +486,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_t
                 unresolved.append({"operation": identifier, "observation": observed,
                                    "error": "Failed bootstrap may have started a controller"})
             try:
-                current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, **target_args)
+                current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, **controller_args)
             except BootstrapTargetMismatch as error:
                 unresolved.append({"operation": identifier, "observation": observed, "error": str(error)})
                 continue
@@ -660,7 +692,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_t
                     return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
                             "reason": "Bootstrap exit status is unavailable", "observation": observed,
                             "recovered_response": result, **deadline_field}
-                result = controller_result(project, config["workflow"], result, policies, **target_args)
+                result = controller_result(project, config["workflow"], result, policies, **controller_args)
                 return {**result, "bootstrap_dir": str(directory)}
             try:
                 if later_attempt_exists(directory, number, policies):
@@ -689,7 +721,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_t
         if not isinstance(result, dict) or not isinstance(result.get("status"), str):
             raise ValueError("Invalid bootstrap result")
         if result.get("contract_path") is not None:
-            result = controller_result(project, config["workflow"], result, policies, **target_args)
+            result = controller_result(project, config["workflow"], result, policies, **controller_args)
         return {**result, "bootstrap_dir": str(directory), **(deadline_field if not result.get("contract_path") else {})}
     if earlier_exited is not None:
         return reconcile_invalid_binding(binding_invalid=False)

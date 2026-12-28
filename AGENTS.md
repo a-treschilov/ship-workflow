@@ -6,6 +6,8 @@ and keeps no run state.
 
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` and keep both entry points identical.
 Follow [`docs/CODE-PRINCIPLES.md`](docs/CODE-PRINCIPLES.md) when designing and reviewing code changes.
+Prefer the simplest solution that satisfies the requested behavior and repository invariants. Address concrete
+failures and required scenarios; avoid speculative layers and unlikely cases that do not justify their complexity.
 
 ## Start here
 

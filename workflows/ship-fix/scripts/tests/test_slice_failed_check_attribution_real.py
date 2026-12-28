@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import subprocess
+import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -1247,16 +1248,17 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertEqual(("uncertain", identifier, "observe"),
                          (unbound["status"], unbound["phase_id"], unbound["next_action"]))
         self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
-        with patch.object(attribution.phase, "finish", side_effect=AssertionError("Unexpected phase publication")), \
-             patch.object(attribution.gates, "advance", side_effect=AssertionError("Unexpected check dispatch")):
-            needs_boundary = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
-                                                 kind="pre-review", verify_models=False,
-                                                 observe_phase_id=identifier, failed_phase_id=failed["phase_id"])
-        self.assertEqual(("blocked", identifier, "inspect-evidence"),
-                         (needs_boundary["status"], needs_boundary["phase_id"], needs_boundary["next_action"]))
-        self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
-        self.assertEqual("recorded", attribution.phase.finish(self.project, Path(self.contract), identifier,
-                                                               status="passed")["status"])
+        stop_path = self.run / "operations" / "supervisor-stop.json"
+        stop_path.write_text("{}")
+        try:
+            stopped = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="pre-review", verify_models=False,
+                                          observe_phase_id=identifier, failed_phase_id=failed["phase_id"])
+            self.assertEqual("uncertain", stopped["status"])
+            self.assertIn("stop requested", stopped["reason"])
+            self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
+        finally:
+            stop_path.unlink()
         for lock_path, directory_lock in ((self.run / "operations" / "gates-step.lock", False), (self.run, True)):
             descriptor = os.open(lock_path, os.O_RDONLY if directory_lock else os.O_RDWR)
             try:
@@ -1270,16 +1272,33 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                                  (busy["status"], busy["phase_id"], busy["next_action"]))
             finally:
                 os.close(descriptor)
-        with patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")), \
+        publish = attribution.journal.publish
+        def stop_before_attribution(path, record, **kwargs):
+            if Path(path).parent.name != "failed-check-attribution":
+                return publish(path, record, **kwargs)
+            stop_path.write_text("{}")
+            try:
+                return publish(path, record, **kwargs)
+            finally:
+                stop_path.unlink()
+        with patch.dict(os.environ, {"CODEX_SESSION_ID": "different-host-session"}), \
+             patch.object(attribution.journal, "publish", side_effect=stop_before_attribution), \
+             patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")):
+            stopped = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          kind="pre-review", verify_models=False,
+                                          observe_phase_id=identifier, failed_phase_id=failed["phase_id"])
+        self.assertEqual("uncertain", stopped["status"], stopped)
+        self.assertIn("stop requested", stopped["reason"])
+        self.assertTrue((self.run / "telemetry" / (identifier + "-end.json")).exists())
+        self.assertFalse((self.run / "api" / "failed-check-attribution" / (identifier + ".json")).exists())
+        with patch.dict(os.environ, {"CODEX_SESSION_ID": "different-host-session"}), \
+             patch.object(attribution.phase, "start", side_effect=AssertionError("Unexpected attribution worker")), \
              patch.object(attribution.gates, "advance", side_effect=AssertionError("Unexpected check dispatch")):
-            until = time.monotonic() + 180
-            result = {"status": "running"}
-            while result["status"] in {"running", "uncertain"} and time.monotonic() < until:
-                result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
-                                             kind="pre-review", verify_models=False,
-                                             observe_phase_id=identifier, failed_phase_id=failed["phase_id"])
-                time.sleep(.05)
+            result = attribution.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                         kind="pre-review", verify_models=False,
+                                         observe_phase_id=identifier, failed_phase_id=failed["phase_id"])
         self.assertEqual(("attributed", identifier), (result["status"], result["phase_id"]))
+        self.assertTrue((self.run / "telemetry" / (identifier + "-end.json")).exists())
         self.assertEqual(task_bytes, task_path.read_bytes())
         self.assertEqual(history_before, workflow.history(self.run / "api"))
         self.assertEqual(budget_before, workflow.validate_history(str(self.contract), "api")["gate_fix_budget"])
@@ -1299,12 +1318,13 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         self.assertTrue(rejected["reconciliation_required"])
         future = datetime.now(timezone.utc) + timedelta(seconds=30)
         def verify_before_publication(path, record, **kwargs):
+            clock.now.return_value = future + timedelta(seconds=1)
             kwargs["before_link"]()
             self.fail("Publication was attempted after the original deadline")
         with patch.object(attribution.journal, "autonomous_deadline", return_value=future), \
              patch.object(attribution, "datetime") as clock, \
              patch.object(attribution.journal, "publish", side_effect=verify_before_publication) as publication:
-            clock.now.side_effect = [future - timedelta(seconds=1)] * 5 + [future + timedelta(seconds=1)]
+            clock.now.return_value = future - timedelta(seconds=1)
             with self.assertRaisesRegex(ValueError, "deadline reached"):
                 attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
                                    context, body, observe_deadline=future, verify_current_binding=True)
@@ -1363,6 +1383,24 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
                 saved_gate_lock.rename(gate_lock)
         with patch.object(attribution.journal, "publish", side_effect=replace_lock_before_publication):
             with self.assertRaisesRegex(ValueError, "serialization lock changed"):
+                attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
+                                   context, body, observe_deadline=original_deadline, verify_current_binding=True)
+        repo_locks = attribution.workflow.repo_handoffs.consumer_locks(value, "api", workflow=attribution.workflow,
+                                                                      journal=attribution.journal)
+        repo_lock = Path(repo_locks[0]["path"])
+        saved_repo_lock = repo_lock.with_name(repo_lock.name + ".test-saved")
+        def replace_repo_lock_before_publication(path, record, **kwargs):
+            repo_lock.rename(saved_repo_lock)
+            descriptor = os.open(repo_lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.close(descriptor)
+            try:
+                kwargs["before_link"]()
+                self.fail("Publication was attempted after the repository lock changed")
+            finally:
+                repo_lock.unlink()
+                saved_repo_lock.rename(repo_lock)
+        with patch.object(attribution.journal, "publish", side_effect=replace_repo_lock_before_publication):
+            with self.assertRaisesRegex(ValueError, "Repository lock changed"):
                 attribution.finish(self.project, Path(self.contract), value, "api", "pre-review", identifier,
                                    context, body, observe_deadline=original_deadline, verify_current_binding=True)
         probe = load("recovery_probe")
@@ -1441,8 +1479,34 @@ for event in [{{"type":"thread.started","thread_id":"independent-checker"}},
         return result
 
 
+class ObservationStopBoundaryTests(unittest.TestCase):
+    def test_orders_first_start_and_refuses_missing_saved_lock(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("SHIP_TEST_TMPDIR")) as temporary, \
+             patch.object(attribution.runtime, "guard"):
+            run = Path(temporary)
+            operations = run / "operations"
+            operations.mkdir()
+            contract = run / "contract.json"
+            request = operations / "supervisor-request.lock"
+            with attribution.observation_stop_boundary(contract):
+                self.assertTrue(request.exists())
+                other = os.open(request, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(other)
+            request.unlink()
+            (operations / "supervisor-config.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "request lock is missing"):
+                with attribution.observation_stop_boundary(contract):
+                    self.fail("A saved controller's missing lock was recreated")
+            self.assertFalse(request.exists())
+
+
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([SliceFailedAttributionTests("test_authorization_run_lock_respects_original_deadline"),
+    return unittest.TestSuite([ObservationStopBoundaryTests("test_orders_first_start_and_refuses_missing_saved_lock"),
+                               SliceFailedAttributionTests("test_authorization_run_lock_respects_original_deadline"),
                                SliceFailedAttributionTests("test_historical_v1_authorization_and_reservation_remain_auditable"),
                                SliceFailedAttributionTests("test_historical_v1_authorization_with_exact_intent_remains_auditable"),
                                SliceFailedAttributionTests("test_independent_gate_attribution_binds_failure_and_original_writer"),

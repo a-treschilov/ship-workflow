@@ -13,6 +13,13 @@ spec.loader.exec_module(subject)
 
 
 class ControllerJoinTests(unittest.TestCase):
+    def test_conflicting_bootstrap_does_not_recommend_resuming_preflight(self):
+        result = {"status": "uncertain", "reconciliation_required": True,
+                  "controller_observation": {"status": "blocked"},
+                  "diagnosis": {"stage": "preflight", "next_action": "inspect-evidence",
+                                "evidence": {"preflight_recovery_path": "/run/recovery.json"}}}
+        self.assertEqual("inspect-evidence", subject.supported_bound_actions(result)["diagnosis"]["next_action"])
+
     def test_control_lock_without_live_status_is_uncertain_not_restarted(self):
         supervisor = Mock()
         supervisor.start.side_effect = ValueError("Supervisor is already running")
