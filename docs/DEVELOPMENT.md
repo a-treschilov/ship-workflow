@@ -593,8 +593,10 @@ with the supplied inputs; it is not an independent trust anchor against wholesal
 Where legacy evidence does not unambiguously connect the caller's policy and bootstrap to the target, require
 reconciliation without fabricating a receipt or starting a replacement run. Preserve existing preflight markers,
 retry accounting and historical validation when threading this binding through `recover-preflight`.
-Bound `status`, `recover` and `recover-preflight` implement part of this interface using caller-retained contract and
-controller configuration hashes, repository mapping and policy. Bound `resume` remains outstanding.
+Bound `status`, `resume`, `recover` and `recover-preflight` implement part of this interface using caller-retained
+contract and controller configuration hashes, repository mapping and policy. Bound `resume` supports recorded
+preflight corrections and confirmed unavailable pre-review/gates dependency corrections; other causes still require
+reconciliation.
 The host must guard the entry point itself before Python opens it, and path identity must remain pinned across
 validation and use. Test caller policy mismatch, aliases and symlink swaps, multiple matching histories, missing
 receipts, contract replacement, live workers, old preflight records and exhausted budgets before enabling more paths.
