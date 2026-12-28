@@ -15,6 +15,17 @@ spec.loader.exec_module(subject)
 
 
 class ControllerJoinTests(unittest.TestCase):
+    def test_bound_resume_does_not_restart_an_unrelated_review_blocker(self):
+        bootstrap, supervisor = Mock(), Mock()
+        bootstrap.state.controller_binding.scope.return_value = nullcontext()
+        current = {"status": "blocked", "stage": "review", "reason": "Reviewer explicitly blocked"}
+        supervisor.status.return_value = current
+        supervisor.stopped_attribution_observation.return_value = None
+        selection = (bootstrap, supervisor, Path("/run/contract.json"), (), Path("/run/contract.json"))
+        with patch.object(subject, "bound_controller_selection", return_value=selection):
+            self.assertEqual(current, subject.bound_resume("/run/contract.json", "a" * 64, "b" * 64, "[]", "{}"))
+        supervisor.start.assert_not_called()
+
     def test_attribution_resume_hint_requires_original_binding_and_no_other_unresolved_work(self):
         supervisor = Mock()
         previous = {"deadline_at": "deadline", "phase_id": "attribution"}

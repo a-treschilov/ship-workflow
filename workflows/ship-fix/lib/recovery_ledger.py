@@ -270,7 +270,7 @@ def successful(contract, value, repo, state_hash, phase_id, *, workflow, journal
 
 
 def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_contract_sha256=None,
-            host_verifier=None, host_gate=None, controller_contended=False):
+            host_verifier=None, host_gate=None, controller_contended=False, host_history_verifier=None):
     """Reserve or rejoin an observation under the caller's selected contract binding.
 
     The caller must guard this module and its transitive imports before loading it.
@@ -285,7 +285,8 @@ def recover(contract_path, blocker, reason, *, inherited_policy=(), expected_con
     def run():
         try:
             return _recover(contract_path, blocker, reason, gates=gates, host_verifier=host_verifier,
-                            host_gate=host_gate, controller_contended=controller_contended)
+                            host_gate=host_gate, controller_contended=controller_contended,
+                            host_history_verifier=host_history_verifier)
         except ValueError as error:
             if "Recovery serialization lock changed" not in str(error):
                 raise
@@ -330,7 +331,7 @@ def lock_uncertain(contract, blocker, reason, value, *, gates):
 
 
 def _recover(contract_path, blocker, reason, *, gates, host_verifier=None, host_gate=None,
-             controller_contended=False):
+             controller_contended=False, host_history_verifier=None):
     workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
     contract = Path(contract_path)
     if not contract.is_absolute() or contract.name != "contract.json":
@@ -415,6 +416,8 @@ def _recover(contract_path, blocker, reason, *, gates, host_verifier=None, host_
                     return False
                 return True
             entries = history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
+            if host_history_verifier is not None:
+                host_history_verifier(value, entries)
             limit = (value.get("autonomy") or {}).get("recovery_retries", 0)
             def unconfirmed_probe(task, boundary, correction, error, *, request=None, request_path=None):
                 identifier = probe.identifier(task["state_sha256"], task["phase_id"], task["check_id"], boundary, correction)

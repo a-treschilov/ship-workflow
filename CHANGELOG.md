@@ -5,6 +5,8 @@
 ### Improvements
 
 - Document proportional design and verification so changes focus on requested behavior and concrete risks.
+- Permit bound recovery and continuation of an exhausted reviewer host launch after independently observing its
+  correction, preserving the original retirement evidence and recovery budget.
 - Preserve the original inherited-policy sequence in nested controller bindings so existing worker evidence can be
   reobserved without weakening its read restrictions.
 - Charge a confirmed controller spawn failure to the existing state-specific controller retry budget; preserve an

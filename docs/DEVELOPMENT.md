@@ -738,9 +738,9 @@ and repository locks read-only and requires evidence inspection if either is mis
 neither an active supervisor nor `recover` recreates a missing lock. A lock without its original anchor also requires
 reconciliation, including a lock from an earlier experimental version. The operations filesystem must support
 hard links; inability to create the anchor leaves recovery uncertain without launching another probe. A blocked
-supervisor does not revisit the observation automatically, and the public
-CLI does not yet expose bound resume for reviewer retirement or a lock-reconciliation command; the tested direct internal revisit is
-not a public upgrade procedure. An unbound direct status still requires evidence inspection; it does not reconstruct
+supervisor does not revisit the observation automatically. Bound `status`, `recover` and `resume` revalidate the
+retired reviewer and its correction under the original controller selection; there is no lock-reconciliation
+command. An unbound direct status still requires evidence inspection; it does not reconstruct
 the original policy from those records. The auto-status integration test exercises its controller binding with
 bootstrap status stubbed; a complete bootstrap-to-controller test is still needed.
 For opted-in empirical repository checks, `recovery_probe.py` journals bounded before/after dependency

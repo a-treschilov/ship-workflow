@@ -825,6 +825,11 @@ def supported_bound_actions(result):
             and result.get("status") == "blocked" and diagnostic.get("stage") in {"pre-review", "gates"}
             and diagnostic.get("evidence", {}).get("recovery_result", {}).get("status") == "available"):
         return result
+    if (isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume"
+            and result.get("status") == "blocked" and diagnostic.get("stage") == "review"
+            and diagnostic.get("evidence", {}).get("verified_retirement")
+            and diagnostic.get("evidence", {}).get("recovery_result", {}).get("status") == "available"):
+        return result
     if isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume":
         diagnostic["next_action"] = "inspect-evidence"
         diagnostic["next_action_reason"] = "Bound controller resume is not yet available"
@@ -878,8 +883,10 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
                      and current.get("launch_observation", {}).get("status") in {"cancelled", "failed"})
         saved = selected_controller_status(current)
         attribution_resume = supervisor.stopped_attribution_observation(saved) is not None
+        reviewer_resume = (isinstance(saved, dict) and saved.get("stage") == "review"
+                           and saved.get("failure") == "pre-intent" and isinstance(saved.get("blocker"), str))
         if not unstarted and not attribution_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
-                or saved.get("stage") not in {"preflight", "pre-review", "gates"}):
+                or (saved.get("stage") not in {"preflight", "pre-review", "gates"} and not reviewer_resume)):
             return current
         if unstarted:
             saved = None

@@ -581,6 +581,8 @@ apply. An orderly stopped integrated-slice attribution observation can be resume
 when the original policy has no read exclusions and the original deadline is valid. The controller re-observes the
 same operation without dispatching a replacement; an interrupted dispatch or ambiguous operation requires
 reconciliation.
+A bound `recover` can also record a corrected reviewer executable after an exhausted, verified pre-intent retirement;
+bound `resume` revalidates the original retirement and available correction before continuing the same review.
 Observe the same run. For a bootstrap interruption before the controller exists, repeat the
 identical `auto` request only when its recorded
 state permits rejoining. Follow every resulting review, gate and independent assessment; the correction is not proof.
