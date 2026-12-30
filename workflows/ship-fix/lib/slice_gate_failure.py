@@ -12,15 +12,29 @@ def dependency_module():
     return module
 
 
-def verify_dependency_checkpoint(contract, repo, slice_id, previous_path, state_sha, dependency, seals, *, workflow):
+def verify_dependency_checkpoint(contract, repo, slice_id, previous_path, state_sha, dependency, seals, *, workflow, value):
     """Verify historical recheck authority independently of the current run state."""
+    policies, _ = workflow.helper_contract_binding(str(contract), workflow.read_policy(value),
+                                                    value.get("_expected_contract_sha256"))
+    if policies:
+        value = workflow.with_read_policy(value, policies)
     workflow.require(isinstance(dependency, dict) and set(dependency) == {"path", "sha256"}
                      and isinstance(dependency.get("path"), str) and dependency["path"]
                      and isinstance(dependency.get("sha256"), str) and dependency["sha256"]
                      and seals.get(dependency["path"]) == dependency["sha256"],
                      "Dependency failure checkpoint is not sealed")
-    checkpoint = workflow.verify_slice_plan_gap_checkpoint(str(contract), repo, slice_id,
-                                                            dependency["path"], dependency["sha256"])
+    workflow.require(workflow.guarded_sha(dependency["path"], value) == dependency["sha256"],
+                     "Dependency failure checkpoint changed")
+    saved = workflow.guarded_load(dependency["path"], value)
+    workflow.require(isinstance(saved, dict), "Invalid dependency failure checkpoint")
+    if saved.get("kind") == "autonomous-slice-failed-check-checkpoint-v1":
+        workflow.require(not policies, "Failed-check dependency observation requires unrestricted read policy")
+        checkpoint = workflow.verify_failed_check_checkpoint(str(contract), repo, slice_id,
+                                                              dependency["path"], dependency["sha256"])
+    else:
+        workflow.require("kind" not in saved, "Unknown dependency failure checkpoint")
+        checkpoint = workflow.verify_slice_plan_gap_checkpoint(str(contract), repo, slice_id,
+                                                                dependency["path"], dependency["sha256"])
     workflow.require(checkpoint.get("mode") == "dependency-recheck"
                      and checkpoint.get("previous_state_path") == str(previous_path)
                      and checkpoint.get("previous_state_sha256") == state_sha
@@ -272,7 +286,7 @@ def verify_historical(contract, value, repo, slice_id, path, expected_sha, previ
     dependency = record.get("dependency_checkpoint")
     if previous.get("status") == "accepted":
         integration = verify_dependency_checkpoint(contract, repo, slice_id, previous_path, record["state_sha256"], dependency,
-                                                    seals, workflow=workflow)
+                                                    seals, workflow=workflow, value=value)
     else:
         integration = None
         workflow.require(dependency is None, "Unexpected dependency failure checkpoint")

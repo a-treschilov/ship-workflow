@@ -18,6 +18,8 @@ def load(name):
 def integration_checkpoint(contract, value, repo, slice_id, path, digest):
     saved = workflow.guarded_load(path, value)
     authority = workflow.guarded_load(saved["authorization_path"], value)
+    if authority.get("kind") == "autonomous-slice-failed-check-v2":
+        return load("slice_failed_check_checkpoint").verify_current(contract, repo, slice_id, path, digest)
     module = "slice_plan_gap_checkpoint" if authority.get("kind") == "autonomous-slice-plan-gap-v1" else "slice_repo_repair_checkpoint"
     return load(module).verify_current(contract, repo, slice_id, path, digest, workflow=workflow)
 
@@ -226,6 +228,13 @@ def check_attempt(contract, value, repo, slice_id, state_hash):
 
 
 def advance(project_root, contract_path, repo, slice_id, *, integration_path=None):
+    retry_budget = {}
+    result = _advance(project_root, contract_path, repo, slice_id, integration_path=integration_path,
+                      retry_budget=retry_budget)
+    return {**retry_budget, **result}
+
+
+def _advance(project_root, contract_path, repo, slice_id, *, integration_path=None, retry_budget):
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Slice checks require absolute project and contract paths")
@@ -248,14 +257,37 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
         attempt = check_attempt(contract, value, repo, slice_id, state_hash)
     except BlockingIOError:
         return {"status": "running", "reason": "Slice check worker lock is busy"}
+    retry_budget.update(technical_retries_used=attempt,
+                        technical_retries_limit=value.get("autonomy", {}).get("technical_retries", 0))
     identifier, out_dir, scope, argv = parameters(contract, value, repo, slice_id, previous, state_hash, attempt)
+    def refresh_retirement_budget():
+        retry_budget.clear()
+        try:
+            selected = check_attempt(contract, value, repo, slice_id, state_hash)
+            limit = value.get("autonomy", {}).get("technical_retries", 0)
+            if selected == attempt and attempt < limit:
+                raise ValueError("Slice check retirement changed during observation")
+            retry_budget.update(technical_retries_used=selected, technical_retries_limit=limit)
+        except BlockingIOError:
+            retry_budget.clear()
+            return {"status": "running", "phase_id": identifier, "reason": "Slice check worker lock is busy"}
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            retry_budget.clear()
+            return {"status": "uncertain", "phase_id": identifier,
+                    "reason": "Retry budget requires reconciliation: " + str(error),
+                    "reconciliation_required": True, "next_action": "inspect-evidence"}
+        return None
     marker, *_ = preintent_retry.paths(contract, identifier)
     runtime.guard(contract, [marker])
     if phase.artifact_exists(marker):
         if (any(item.get("kind") == "static" for item in value["pre_review_checks"][repo])
                 and load("autonomous_gates").historical_retirement(contract, identifier, "--empirical-only")):
+            retry_budget.clear()
             return {"status": "blocked", "phase_id": identifier,
                     "reason": "Historical static check retry requires reconciliation"}
+        error = refresh_retirement_budget()
+        if error is not None:
+            return error
         if attempt < value.get("autonomy", {}).get("technical_retries", 0):
             return {"status": "running", "phase_id": identifier}
         return {"status": "blocked", "phase_id": identifier, "reason": "Slice check technical retries exhausted",
@@ -281,6 +313,7 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
         task.update(integration_path=str(integration_path), integration_sha256=integration_sha)
     old = load("autonomous_gates").historical_static_status(contract, task_path, task, "--empirical-only")
     if old is not None:
+        retry_budget.clear()
         return old
     review.review.publish_once(task_path, task)
     observation = journal.inspect_current(operations, identifier)
@@ -294,14 +327,24 @@ def advance(project_root, contract_path, repo, slice_id, *, integration_path=Non
             with journal.open_regular(diagnostic) as handle:
                 error = handle.read().decode("utf-8", errors="replace")
             if error:
-                preintent_retry.record(contract, value, repo, identifier, state_hash, workflow=workflow,
-                                       journal=journal, slice_id=slice_id)
+                recorded = preintent_retry.record(contract, value, repo, identifier, state_hash, workflow=workflow,
+                                                  journal=journal, slice_id=slice_id)
+                if not recorded:
+                    retry_budget.clear()
+                    return {"status": "running", "phase_id": identifier,
+                            "reason": "Observing the slice check worker before retirement"}
+                error = refresh_retirement_budget()
+                if error is not None:
+                    return error
                 return {"status": "running", "phase_id": identifier}
         phase.helper(project, contract, identifier, "phase-start", {"phase": "pre-review", "repo": repo, "slice_id": slice_id})
         try:
             worker = journal.start_worker(operations, identifier, argv, project, locks=locks, policy_contract=str(contract))
         except ValueError:
             if phase.artifact_exists(marker):
+                error = refresh_retirement_budget()
+                if error is not None:
+                    return error
                 return {"status": "running", "phase_id": identifier}
             raise
         if worker is not None:

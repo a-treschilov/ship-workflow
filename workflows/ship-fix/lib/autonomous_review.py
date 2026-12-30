@@ -5,6 +5,7 @@ again after a running operation and handle blockers and run-wide stopping policy
 """
 
 import fcntl
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -118,7 +119,8 @@ def ensure_models(project, contract, host, *, inherited_policy=(), expected_cont
         raise ValueError("Agent adapter check failed: " + (checked.stderr or checked.stdout).strip())
 
 
-def advance(project_root, contract_path, repo, host, executable, *, verify_models=False):
+def advance(project_root, contract_path, repo, host, executable, *, verify_models=False, before_dispatch=None,
+            observe_phase_id=None, enforce_deadline=False):
     """Advance a current pre-review state once; return running, reviewed or blocked.
 
     An immutable phase ID derives from the exact previous state. Re-entry recovers
@@ -128,18 +130,48 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Review step requires absolute project and contract paths")
+    observation_guard, deadline = None, None
+    if observe_phase_id is not None or enforce_deadline:
+        binding = workflow.state.controller_binding.current()
+        if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
+                or not binding.get("contract_sha256")):
+            return {"status": "uncertain", "phase_id": observe_phase_id, "reconciliation_required": True,
+                    "reason": "Original controller binding is required to observe the reviewer"}
+        deadline = journal.autonomous_deadline(str(contract))
+        if deadline is None:
+            raise ValueError("Original autonomous deadline is unavailable")
+        def observation_guard():
+            if journal.autonomous_deadline(str(contract)) != deadline or datetime.now(timezone.utc) >= deadline:
+                raise TimeoutError("Original autonomous deadline reached or changed")
+        observation_guard()
     value = workflow.contract(str(contract))
     if repo not in value["repos"]:
         raise ValueError("Unknown reviewer repository")
     operations = contract.parent / "operations"
     phase.agent_operation.runtime_access.guard(contract, [project, project / HELPER, operations,
                                                              operations / "review-step.lock"])
-    with workflow.state.open_directory(operations, create=True) as directory:
-        fd = journal.descriptor_paths.open_shared_file("review-step.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-                                                       0o600, dir_fd=directory)
+    if observe_phase_id is not None and not workflow.guarded_exists(operations / "review-step.lock", value):
+        return {"status": "uncertain", "phase_id": observe_phase_id, "reconciliation_required": True,
+                "reason": "Saved review lock is missing; operation requires reconciliation"}
+    with workflow.state.open_directory(operations, create=observe_phase_id is None) as directory:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            return _advance(project, contract, value, repo, host, executable, verify_models)
+            fd = (journal.descriptor_paths.open_shared_file("review-step.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                                           0o600, dir_fd=directory) if observe_phase_id is None else
+                  os.open("review-step.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory))
+        except FileNotFoundError:
+            return {"status": "uncertain", "phase_id": observe_phase_id, "reconciliation_required": True,
+                    "reason": "Saved review lock is missing; operation requires reconciliation"}
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if observe_phase_id is not None or enforce_deadline else 0))
+            except BlockingIOError:
+                if observe_phase_id is None:
+                    return {"status": "uncertain", "reason": "Existing review step is busy",
+                            "reconciliation_required": True, "next_action": "observe"}
+                return {"status": "uncertain", "phase_id": observe_phase_id, "reconciliation_required": True,
+                        "next_action": "observe", "reason": "Existing review observation is busy"}
+            return _advance(project, contract, value, repo, host, executable, verify_models, before_dispatch,
+                            observe_phase_id, observation_guard, deadline)
         finally:
             os.close(fd)
 
@@ -159,7 +191,8 @@ def blocked_result(operations, identifier, end):
             "reason": reason, "observation": observation}
 
 
-def select_attempt(project, contract, value, repo, state_hash, previous):
+def select_attempt(project, contract, value, repo, state_hash, previous, *, observe_phase_id=None,
+                   require_existing=False):
     """Reconcile completed attempts against their recorded phases before retrying."""
     limit = value.get("autonomy", {}).get("technical_retries", 0)
     recovery_limit = value.get("autonomy", {}).get("recovery_retries", 0)
@@ -167,6 +200,8 @@ def select_attempt(project, contract, value, repo, state_hash, previous):
     operations = contract.parent / "operations"
     for number in range(limit + recovery_limit + 1):
         identifier = base if number == 0 else base + "-retry-" + str(number)
+        if identifier == observe_phase_id:
+            return identifier, number, None
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         marker, *_ = preintent_retry.paths(contract, identifier)
         phase.agent_operation.runtime_access.guard(contract, [end_path, marker])
@@ -190,11 +225,14 @@ def select_attempt(project, contract, value, repo, state_hash, previous):
             continue
         if not phase.artifact_exists(end_path):
             return identifier, number, None
-        end, _ = journal.read(end_path)
+        end, end_hash = journal.read(end_path)
         outcome = end.get("status")
         if outcome not in {"passed", "failed", "blocked", "interrupted"}:
             raise ValueError("Invalid recorded review phase status")
-        recorded = phase.finish(project, contract, identifier, status=outcome)
+        options = {"require_existing": True} if require_existing else {}
+        recorded = phase.finish(project, contract, identifier, status=outcome, **options)
+        if require_existing and journal.read(end_path)[1] != end_hash:
+            raise ValueError("Recorded review phase changed during observation")
         if recorded.get("status") != "recorded":
             return identifier, number, {"status": "uncertain", "phase_id": identifier}
         observation = recorded["observation"]
@@ -211,13 +249,17 @@ def select_attempt(project, contract, value, repo, state_hash, previous):
     raise ValueError("Review retry selection failed")
 
 
-def _advance(project, contract, value, repo, host, executable, verify_models=False):
+def _advance(project, contract, value, repo, host, executable, verify_models=False, before_dispatch=None,
+             observe_phase_id=None, observation_guard=None, deadline=None):
     events = workflow.history(contract.parent / repo, value)
     if not events or events[-1][2].get("status") != "pre-review-passed":
         raise ValueError("Review step requires a current pre-review-passed state")
     previous_path, previous = events[-1][1:]
     state_hash = workflow.guarded_sha(previous_path, value)
-    identifier, retry_number, stopped = select_attempt(project, contract, value, repo, state_hash, previous)
+    identifier, retry_number, stopped = select_attempt(project, contract, value, repo, state_hash, previous,
+                                                        observe_phase_id=observe_phase_id)
+    if observe_phase_id is not None and identifier != observe_phase_id:
+        raise ValueError("Saved reviewer operation differs from the current review attempt")
     if stopped is not None:
         if stopped.get("status") == "blocked" and stopped.get("failure") == "pre-intent":
             try:
@@ -258,6 +300,25 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
     task_path = operations / (identifier + "-task.json")
     end_path = contract.parent / "telemetry" / (identifier + "-end.json")
     phase.agent_operation.runtime_access.guard(contract, [declaration, task_path, end_path])
+    if observe_phase_id is not None and (not phase.artifact_exists(declaration) or not phase.artifact_exists(task_path)):
+        return {"status": "uncertain", "phase_id": identifier, "reconciliation_required": True,
+                "reason": "Saved reviewer task is missing; operation requires reconciliation"}
+    def record_dispatch():
+        if observation_guard is not None:
+            observation_guard()
+        if before_dispatch is None:
+            return
+        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+            request = operations / (identifier + "-worker-request.json")
+            phase.agent_operation.runtime_access.guard(contract, [request])
+            absent = (not phase.artifact_exists(declaration) or
+                      (not phase.artifact_exists(request) and
+                       journal.inspect_current(operations, identifier).get("status") == "absent"))
+            if absent:
+                error = FileNotFoundError(2, "Selected host executable is missing or not executable", str(executable))
+                error.phase_id, error.repo, error.phase = identifier, repo, "review"
+                raise error
+        before_dispatch(identifier)
     if not phase.artifact_exists(declaration):
         for field in ("scope_path", "baseline_dir", "source_manifest", "matrix_path"):
             if not previous.get(field):
@@ -285,6 +346,7 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
             if verify_models:
                 ensure_models(project, contract, host)
             try:
+                record_dispatch()
                 phase.start(project, contract, identifier, "review", repo, host, executable, prompt)
             except ValueError:
                 marker, *_ = preintent_retry.paths(contract, identifier)
@@ -293,6 +355,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
                 raise
             return {"status": "running", "phase_id": identifier}
         observation = phase.agent_operation.inspect(operations, identifier)
+        if observe_phase_id is not None and (observation.get("binding_status") == "unverified"
+                                             or observation["status"] == "absent"):
+            return {"status": "uncertain", "phase_id": identifier, "reconciliation_required": True,
+                    "reason": observation.get("binding_reason", "Saved reviewer operation requires reconciliation"),
+                    "observation": observation}
         if observation["status"] == "absent":
             diagnostic = operations / (identifier + "-worker-stderr")
             phase.agent_operation.runtime_access.guard(contract, [diagnostic])
@@ -306,6 +373,7 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
             if verify_models:
                 ensure_models(project, contract, host)
             try:
+                record_dispatch()
                 phase.start(project, contract, identifier, "review", repo, host, executable, prompt)
             except ValueError:
                 marker, *_ = preintent_retry.paths(contract, identifier)
@@ -324,21 +392,46 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
             outcome = "passed"
         except ValueError:
             outcome = "blocked" if observation["status"] in {"result", "recovered-result", "incomplete-result"} else "failed"
-        result = phase.finish(project, contract, identifier, status=outcome)
+        result = phase.finish(project, contract, identifier, status=outcome,
+                              autonomous_deadline=observation_guard is not None)
         if result["status"] != "recorded":
             return {"status": result["status"], "phase_id": identifier}
-        if technical_failure(result["observation"], result["phase"], contract=contract):
-            return _advance(project, contract, value, repo, host, executable, verify_models)
-    end, _ = journal.read(end_path)
+        if (observe_phase_id is None
+                and technical_failure(result["observation"], result["phase"], contract=contract)):
+            return _advance(project, contract, value, repo, host, executable, verify_models, before_dispatch,
+                            observation_guard=observation_guard, deadline=deadline)
+    end, end_hash = journal.read(end_path)
+    if observe_phase_id is not None:
+        recorded = phase.finish(project, contract, identifier, status=end.get("status"), autonomous_deadline=True,
+                                require_existing=True)
+        if journal.read(end_path)[1] != end_hash:
+            raise ValueError("Recorded review phase changed during observation")
+        if recorded.get("status") != "recorded":
+            return {"status": "uncertain", "phase_id": identifier, "reconciliation_required": True,
+                    "reason": "Recorded reviewer result cannot be verified"}
+        failure = technical_failure(recorded["observation"], recorded["phase"], contract=contract)
+        if failure is not None:
+            limit = value.get("autonomy", {}).get("technical_retries", 0)
+            if retry_number >= limit:
+                return {"status": "blocked", "phase_id": identifier, "reason": "Review technical retries exhausted",
+                        "failure": failure, "technical_retries_used": limit, "technical_retries_limit": limit,
+                        "observation": recorded["observation"]}
+            return {"status": "retry-ready", "phase_id": identifier, "state_path": str(previous_path),
+                    "failure": failure, "technical_retries_used": retry_number,
+                    "technical_retries_limit": limit}
     if end.get("status") != "passed":
         return blocked_result(operations, identifier, end)
-    result = review.materialize(project, contract, identifier)
+    result = review.materialize(project, contract, identifier, before_link=observation_guard,
+                                lock_deadline=deadline.isoformat() if deadline is not None else None)
     request_path = contract.parent / "reviews" / repo / identifier / "transition-request.json"
     request = {"status": result["status"], "source_manifest": previous["source_manifest"],
                "review_path": result["review_path"]}
-    review.publish_once(request_path, request)
+    review.publish_once(request_path, request, before_link=observation_guard)
     out = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")
-    helper(project, "transition", "--contract", contract, "--repo", repo, "--file", request_path, "--out", out)
+    args = ["transition", "--contract", contract, "--repo", repo, "--file", request_path, "--out", out]
+    if observation_guard is not None:
+        args.append("--autonomous-deadline")
+    helper(project, *args)
     return {"status": result["status"], "phase_id": identifier, "technical_retries_used": retry_number,
             "state_path": str(out),
             "review_path": result["review_path"]}

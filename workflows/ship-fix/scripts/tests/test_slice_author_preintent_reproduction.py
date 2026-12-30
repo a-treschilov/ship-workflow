@@ -87,7 +87,9 @@ class SliceAuthorPreintentTests(AutonomousSliceImplementationTests):
         self.assertEqual(result["diagnostic_path"], diagnostic["evidence"]["diagnostic_path"])
         self.assertEqual(result["evidence_paths"], diagnostic["evidence"]["evidence_paths"])
         self.assertEqual({"used": 0, "limit": 0, "remaining": 0}, diagnostic["budgets"]["technical_retries"])
-        self.assertEqual("inspect-evidence", diagnostic["next_action"])
+        self.assertEqual("uncertain", status["status"], status)
+        self.assertTrue(status["reconciliation_required"])
+        self.assertEqual("observe", diagnostic["next_action"])
         wrapped = supervisor.load("status_diagnosis").attach({"status": "running", "last_result": saved})["diagnosis"]
         self.assertEqual(result["evidence_paths"], wrapped["evidence"]["evidence_paths"])
         self.assertEqual("observe", wrapped["next_action"])
@@ -139,14 +141,15 @@ class SliceAuthorPreintentTests(AutonomousSliceImplementationTests):
                 auto_result = subprocess.run(auto_command, cwd=bootstrap_project, capture_output=True, text=True, timeout=60)
                 self.assertEqual(0, auto_result.returncode, auto_result.stderr)
                 auto_status = json.loads(auto_result.stdout)
-                self.assertEqual("blocked", auto_status["status"], auto_status)
+                self.assertEqual("uncertain", auto_status["status"], auto_status)
+                self.assertTrue(auto_status["reconciliation_required"])
                 self.assertEqual(("slice-implement", "api", "a", identifier),
                                  tuple(auto_status["diagnosis"][key] for key in ("stage", "repo", "slice_id", "operation")))
-                self.assertEqual(result["reason"], auto_status["diagnosis"]["reason"])
+                self.assertEqual(result["reason"], auto_status["diagnosis"]["operation_reason"])
                 self.assertEqual(result["diagnostic_path"], auto_status["diagnosis"]["evidence"]["diagnostic_path"])
                 self.assertEqual(result["evidence_paths"], auto_status["diagnosis"]["evidence"]["evidence_paths"])
                 self.assertEqual({"used": 0, "limit": 0, "remaining": 0}, auto_status["diagnosis"]["budgets"]["technical_retries"])
-                self.assertEqual("inspect-evidence", auto_status["diagnosis"]["next_action"])
+                self.assertEqual("observe", auto_status["diagnosis"]["next_action"])
                 if restricted:
                     self.assertIn("read_excludes", auto_status["diagnosis"]["operation_error"])
 

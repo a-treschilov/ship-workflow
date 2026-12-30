@@ -298,11 +298,13 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                 repo_findings.validate(value, repo, slice_id, refresh_auth, repo_applied, observed_source, workflow=workflow,
                                        final_refresh=refresh_context.get("refresh_all", False))
             checkpoint = author_dir / "checkpoint.json"
-            implementation.publish_once(contract, checkpoint, response.checkpoint(identifier, observed["agent"]["session_id"],
-                applied, draft, task_path, matrix, hash_file=journal.file_sha256, repo_applied=repo_applied))
-            outcome = "passed"
+            checkpoint_value = response.checkpoint(identifier, observed["agent"]["session_id"],
+                applied, draft, task_path, matrix, hash_file=journal.file_sha256, repo_applied=repo_applied)
         except (ValueError, KeyError, TypeError, OSError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         partial_checkpoint = None
         failure = retry.observed_failure(observed, operations, identifier, agent_operation=phase.agent_operation)
         if outcome != "passed" and failure is not None and scope_ok:

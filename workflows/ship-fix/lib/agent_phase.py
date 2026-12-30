@@ -166,7 +166,7 @@ def artifact_exists(path):
         return False
 
 
-def helper(project_root, contract, identifier, event, fields):
+def helper(project_root, contract, identifier, event, fields, *, autonomous_deadline=False):
     """Record one boundary through the installed state helper and its run lock."""
     if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", identifier):
         raise ValueError("Invalid operation ID")
@@ -184,6 +184,8 @@ def helper(project_root, contract, identifier, event, fields):
         raise ValueError("Project root lacks the installed state helper")
     argv = [sys.executable, "-I", "-B", HELPER, "phase", "--contract", str(contract), "--phase-id", identifier,
             "--event", event, "--out", str(output)]
+    if autonomous_deadline:
+        argv.append("--autonomous-deadline")
     for key, value in fields.items():
         if value is not None:
             if key == "checker_evidence_paths":
@@ -314,6 +316,7 @@ def start(project_root, contract, identifier, phase, repo, host, executable, pro
     if not existing_declaration and (not Path(executable).is_file() or not os.access(executable, os.X_OK)):
         error = FileNotFoundError(2, "Selected host executable is missing or not executable", executable)
         error.phase_id, error.repo, error.phase = identifier, repo, phase
+        error.slice_id = fields.get("slice_id")
         raise error
     if not existing_declaration and artifact_exists(phase_path):
         raise ValueError("Phase was started without an agent dispatch declaration")
@@ -344,7 +347,8 @@ def start(project_root, contract, identifier, phase, repo, host, executable, pro
     return {"task": str(directory / (identifier + "-task.json")), "worker_pid": worker.pid if worker else None}
 
 
-def finish(project_root, contract, identifier, *, status, checkpoint_path=None):
+def finish(project_root, contract, identifier, *, status, checkpoint_path=None, autonomous_deadline=False,
+           require_existing=False):
     """Close a phase only after its actual operation result can be observed."""
     if status not in {"passed", "failed", "blocked", "interrupted"}:
         raise ValueError("Invalid phase status")
@@ -356,7 +360,11 @@ def finish(project_root, contract, identifier, *, status, checkpoint_path=None):
         raise ValueError("Agent phase project root differs from its task")
     output = Path(contract).parent / "telemetry" / (identifier + "-end.json")
     agent_operation.runtime_access.guard(contract, [output])
-    recorded_end = journal.read(output)[0] if artifact_exists(output) else None
+    if require_existing:
+        recorded_end, recorded_hash = journal.read(output)
+    else:
+        recorded_end = journal.read(output)[0] if artifact_exists(output) else None
+        recorded_hash = None
     observation = agent_operation.inspect(directory, identifier, recorded_end=recorded_end)
     if observation["status"] not in {"result", "recovered-result", "incomplete-result", "process-failed", "invalid-result"}:
         return observation
@@ -369,8 +377,10 @@ def finish(project_root, contract, identifier, *, status, checkpoint_path=None):
                   agent_id=agent.get("session_id") if agent else observation.get("session_id"),
                   session_id=start_record.get("session_id", ""), checkpoint_path=checkpoint_path,
                   agent_operation_path=str(directory / (identifier + "-task.json")))
-    if artifact_exists(output):
-        end, _ = journal.read(output)
+    if require_existing or artifact_exists(output):
+        end, end_hash = journal.read(output)
+        if require_existing and end_hash != recorded_hash:
+            raise ValueError("Existing phase end changed during observation")
         if (not isinstance(end, dict) or end.get("event") != "phase-end"
                 or end.get("phase_id") != identifier or end.get("start_sha256") != start_hash
                 or any(end.get(key) != value for key, value in fields.items() if value is not None)):
@@ -381,5 +391,6 @@ def finish(project_root, contract, identifier, *, status, checkpoint_path=None):
         evidence.sealed_paths(contract, contract_record, end, state=state,
                               read_policy=state.read_policy_input, require=state.require)
         return {"status": "recorded", "phase": end, "observation": observation}
-    end = helper(project_root, contract, identifier, "phase-end", fields)
+    options = {"autonomous_deadline": True} if autonomous_deadline else {}
+    end = helper(project_root, contract, identifier, "phase-end", fields, **options)
     return {"status": "recorded", "phase": end, "observation": observation}

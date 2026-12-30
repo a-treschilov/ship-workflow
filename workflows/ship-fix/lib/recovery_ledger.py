@@ -210,7 +210,8 @@ def history(contract, value, *, workflow, journal, runtime, verify_binding=False
 
 def require_confirmed_check(contract, phase_id, *, journal, runtime):
     """Do not authorize a fresh empirical check while its failed worker is unconfirmed."""
-    if not phase_id.startswith(("auto-pre-review-", "auto-gates-")):
+    scenario = phase_id.startswith("auto-scenario-")
+    if not scenario and not phase_id.startswith(("auto-pre-review-", "auto-gates-")):
         return
     operations = Path(contract).parent / "operations"
     journal.validate_identifier(phase_id)
@@ -218,7 +219,11 @@ def require_confirmed_check(contract, phase_id, *, journal, runtime):
                 "-stdout", "-stderr", "-worker-binding.json", "-handoff-complete.json", "-handoff-failure.json")
     runtime.guard(contract, [operations, *(operations / (phase_id + suffix) for suffix in suffixes)])
     observed = journal.inspect_current(operations, phase_id)
-    if not isinstance(observed, dict) or observed.get("status") != "finished" or observed.get("binding_status") == "unverified":
+    process = observed.get("process") if isinstance(observed, dict) else None
+    exited_scenario = (scenario and isinstance(process, dict) and process.get("status") == "exited"
+                       and not process.get("deadline_expired") and observed.get("status") == "uncertain")
+    if (not isinstance(observed, dict) or observed.get("binding_status") == "unverified"
+            or (observed.get("status") != "finished" and not exited_scenario)):
         raise UnconfirmedFailedCheck("Failed check operation requires a confirmed result before recovery")
 
 

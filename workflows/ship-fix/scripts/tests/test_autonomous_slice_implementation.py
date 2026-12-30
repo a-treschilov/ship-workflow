@@ -149,6 +149,42 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         with self.assertRaises(ValueError):
             workflow.audit_slice_history(self.contract, "api", "a", strict=True)
 
+    def test_checkpoint_publication_interruption_reuses_slice_author(self):
+        args, _ = self.prepare_run()
+        initial = auto.advance(*args)
+        identifier = initial["phase_id"]
+        publish = auto.implementation.publish_once
+
+        def interrupt_after_publication(contract, destination, value, **kwargs):
+            result = publish(contract, destination, value, **kwargs)
+            if destination.name == "checkpoint.json":
+                raise OSError("controller interrupted after checkpoint")
+            return result
+
+        deadline = time.monotonic() + 120
+        with patch.object(auto.implementation, "publish_once", side_effect=interrupt_after_publication):
+            while time.monotonic() < deadline:
+                time.sleep(.05)
+                try:
+                    result = auto.advance(*args)
+                except OSError as error:
+                    self.assertIn("controller interrupted", str(error))
+                    break
+                self.assertIn(result["status"], {"running", "uncertain"}, result)
+            else:
+                self.fail("Slice author did not reach checkpoint publication")
+        self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
+        checkpoint = self.run / "api/slices/a/author" / identifier / "checkpoint.json"
+        saved = checkpoint.read_bytes()
+        result = self.run_step(auto, args)
+        self.assertEqual("implemented", result["status"], result)
+        self.assertEqual(identifier, result["phase_id"])
+        self.assertEqual(saved, checkpoint.read_bytes())
+        end = json.loads((self.run / "telemetry" / (identifier + "-end.json")).read_text())
+        self.assertEqual("author-a", end["agent_id"])
+        self.assertEqual(1, len(list((self.run / "operations").glob("auto-slice-implement-*-task.json"))))
+        self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
+
     def prepare_second_slice(self):
         args, reviewer_script = self.prepare_run(check_code="print('slice check passed')")
         first = self.run_step(auto, args)
@@ -318,7 +354,13 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         with self.assertRaises(ValueError):
             auto.phase.agent_operation.verify_repair_source(task)
 
-    def test_slice_repair_resumes_author_and_seals_finding_evidence(self):
+    def test_slice_repair_resumes_after_checkpoint_publication(self):
+        self.test_slice_repair_resumes_author_and_seals_finding_evidence(interrupt_checkpoint=True)
+
+    def test_slice_repair_missing_handoff_file_is_blocked(self):
+        self.test_slice_repair_resumes_author_and_seals_finding_evidence(missing_draft=True)
+
+    def test_slice_repair_resumes_author_and_seals_finding_evidence(self, interrupt_checkpoint=False, missing_draft=False):
         from test_autonomous_repair import repair_script
         args, reviewer_script = self.prepare_run(check_code="print('slice check passed')")
         self.assertEqual("implemented", self.run_step(auto, args)["status"])
@@ -332,9 +374,36 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         self.executable.write_text(reviewer_script)
         reviewed = self.run_step(slice_review, args)
         self.assertEqual("needs-fix", reviewed["status"], reviewed)
-        self.executable.write_text(repair_script("author-a").replace("source.txt", "a.txt"))
+        code = repair_script("author-a").replace("source.txt", "a.txt")
+        if missing_draft:
+            code = code.replace('answer = json.dumps(', 'draft.unlink()\nanswer = json.dumps(', 1)
+        self.executable.write_text(code)
         with patch.object(slice_repair.implementation.review, "ensure_models"):
+            if interrupt_checkpoint:
+                initial = slice_repair.advance(*args)
+                identifier = initial["phase_id"]
+                publish = slice_repair.implementation.publish_once
+                def interrupt(contract, destination, value, **kwargs):
+                    result = publish(contract, destination, value, **kwargs)
+                    if destination.name == "checkpoint.json":
+                        raise OSError("controller interrupted after checkpoint")
+                    return result
+                with patch.object(slice_repair.implementation, "publish_once", side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, "controller interrupted"):
+                        self.run_step(slice_repair, args)
+                self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
+                checkpoint = self.run / "api/slices/a/repair" / identifier / "checkpoint.json"
+                saved = checkpoint.read_bytes()
             result = self.run_step(slice_repair, args)
+        if missing_draft:
+            self.assertEqual("blocked", result["status"], result)
+            end = self.run / "telemetry" / (result["phase_id"] + "-end.json")
+            self.assertEqual("blocked", json.loads(end.read_text())["status"])
+            return
+        if interrupt_checkpoint:
+            self.assertEqual(identifier, result["phase_id"])
+            self.assertEqual(saved, checkpoint.read_bytes())
+            self.assertEqual(1, workflow.history(self.run / "api/slices/a")[-1][2]["review_fix_count"])
         self.assertEqual("edited-unverified", result["status"], result)
         self.assertEqual("fixed\n", (self.repo / "a.txt").read_text())
         self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
@@ -494,6 +563,7 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
         result = self.run_step(slice_checks, (self.project, self.contract, "api", "a"))
         self.assertEqual("pre-review-passed", result["status"], result)
         self.assertIn("-retry-1", result["phase_id"])
+        self.assertEqual((1, 1), (result["technical_retries_used"], result["technical_retries_limit"]))
         self.assertEqual("valid", workflow.audit_slice_history(self.contract, "api", "a", strict=True)["status"])
 
     def test_slice_check_retry_rejects_rewritten_failure(self):
@@ -507,6 +577,7 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
             time.sleep(.05)
         else:
             self.fail("Slice check did not reach its retry decision")
+        self.assertEqual((1, 1), (result["technical_retries_used"], result["technical_retries_limit"]))
         value = workflow.contract(str(self.contract))
         state_path = workflow.history(self.run / "api/slices/a")[-1][1]
         state_hash = workflow.guarded_sha(state_path, value)
@@ -927,7 +998,8 @@ class AutonomousSliceImplementationTests(SliceAgentReviewTests):
             auto.implementation.artifact_helper(self.project, "--task", artifact_task, "scope-check")
 
     def test_slice_gate_repair_runs_author_and_rechecks_slice(self, retry_author=False, partial_author=False, new_file=False,
-                                                             git=False, unregistered=False, mixed_unregistered=False):
+                                                             git=False, unregistered=False, mixed_unregistered=False,
+                                                             interrupt_checkpoint=False, interrupt_reconciliation=False):
         path = Path(__file__).resolve().parents[2] / "lib/autonomous_slice_gate_repair.py"
         spec = importlib.util.spec_from_file_location("ship_test_autonomous_slice_gate_repair", path)
         gate = importlib.util.module_from_spec(spec)
@@ -1030,12 +1102,41 @@ for event in [{{"type":"thread.started","thread_id":"author-a"}},{{"type":"item.
         def load_module(name):
             return gate if name == "autonomous_slice_gate_repair" else original_load(name)
         with patch.object(schedule, "load", side_effect=load_module):
+            if interrupt_checkpoint or interrupt_reconciliation:
+                publish = gate.implementation.publish_once
+                def interrupt(contract, destination, value, **kwargs):
+                    result = publish(contract, destination, value, **kwargs)
+                    expected = "reconciliation.json" if interrupt_reconciliation else "checkpoint.json"
+                    if destination.name == expected:
+                        raise OSError("controller interrupted after publication")
+                    return result
+                with patch.object(gate.implementation, "publish_once", side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, "controller interrupted"):
+                        repaired = schedule.step(self.project, self.contract, "codex", str(self.executable))
+                        deadline = time.monotonic() + 600
+                        while repaired["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
+                            time.sleep(.05)
+                            repaired = schedule.step(self.project, self.contract, "codex", str(self.executable))
+                tasks = list((self.run / "operations").glob("auto-slice-gate-fix-*-task.json"))
+                self.assertEqual(1, len(tasks))
+                identifier = tasks[0].name.removesuffix("-task.json")
+                self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
+                name = "reconciliation.json" if interrupt_reconciliation else "checkpoint.json"
+                checkpoint = self.run / "api/slices/a/gate-repair" / identifier / name
+                saved = checkpoint.read_bytes()
             repaired = schedule.step(self.project, self.contract, "codex", str(self.executable))
             deadline = time.monotonic() + 600
             while repaired["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
                 time.sleep(.05)
                 repaired = schedule.step(self.project, self.contract, "codex", str(self.executable))
         self.assertEqual("edited-unverified", repaired["status"], repaired)
+        if interrupt_checkpoint or interrupt_reconciliation:
+            if interrupt_checkpoint:
+                self.assertEqual(identifier, repaired["phase_id"])
+            self.assertEqual(saved, checkpoint.read_bytes())
+            tasks = list((self.run / "operations").glob("auto-slice-gate-fix-*-task.json"))
+            self.assertEqual(2 if interrupt_reconciliation else 1, len(tasks))
+            self.assertEqual(1, workflow.validate_history(str(self.contract), "api")["gate_fix_budget"]["current_used_attempts"])
         if retry_author or partial_author or unregistered:
             self.assertTrue(repaired["phase_id"].endswith("-retry-" + str(2 if mixed_unregistered else partial_rounds or 1)))
         self.assertEqual("a2\n", (self.repo / "a.txt").read_text())
@@ -1062,6 +1163,13 @@ for event in [{{"type":"thread.started","thread_id":"author-a"}},{{"type":"item.
         (self.run / "telemetry" / (repaired["phase_id"] + "-end.json")).write_text("{}")
         with self.assertRaises(ValueError):
             workflow.audit_slice_history(self.contract, "api", "a", strict=True)
+
+    def test_slice_gate_repair_resumes_after_checkpoint_publication(self):
+        self.test_slice_gate_repair_runs_author_and_rechecks_slice(interrupt_checkpoint=True)
+
+    def test_slice_gate_repair_resumes_after_reconciliation_publication(self):
+        self.test_slice_gate_repair_runs_author_and_rechecks_slice(new_file=True, unregistered=True,
+                                                                  interrupt_reconciliation=True)
 
     def test_slice_gate_repair_retries_unchanged_technical_failure(self):
         self.test_slice_gate_repair_runs_author_and_rechecks_slice(retry_author=True)

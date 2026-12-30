@@ -1,6 +1,7 @@
 """Exercise scoped autonomous initialization with real setup and lifecycle helpers."""
 
 import importlib.util
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 from pathlib import Path
@@ -481,6 +482,14 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
     def test_non_git_retry_reconciles_completed_handoff_with_unregistered_work(self):
         self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(retry=True, completed_unowned=True)
 
+    def test_observed_author_handoff_continues_scope_reconciliation_with_original_budget(self):
+        self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(
+            retry=True, completed_unowned=True, observed=True)
+
+    def test_observed_author_handoff_respects_exhausted_scope_budget(self):
+        self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(
+            retry=True, completed_unowned=True, observed=True, exhausted=True)
+
     def test_non_git_scope_reconciliation_budget_is_enforced(self):
         self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(retry=True, completed_unowned=True, exhausted=True)
 
@@ -496,15 +505,23 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
     def test_non_git_scope_budget_does_not_reset_after_first_reconciliation(self):
         self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(retry=True, completed_unowned=True, scope_twice=True)
 
+    def test_later_author_attempt_rejects_changed_prior_reconciliation(self):
+        self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(
+            retry=True, completed_unowned=True, scope_twice=True, tamper_history=True)
+
     def test_non_git_reconciliation_refuses_source_drift_before_retry(self):
         self.test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(retry=True, retry_unowned=True, drift=True)
 
-    def test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(self, erase=False, retry=False, retry_unowned=False, drift=False, completed_unowned=False, exhausted=False, mixed=False, blocked_unowned=False, unknown=False, scope_twice=False):
+    def test_non_git_author_can_adopt_an_unprepared_edit_before_handoff(self, erase=False, retry=False, retry_unowned=False, drift=False, completed_unowned=False, exhausted=False, mixed=False, blocked_unowned=False, unknown=False, scope_twice=False, observed=False, tamper_history=False):
         self.c["telemetry_policy"]["non_git_inventory_required"] = True
         if completed_unowned:
             self.c["autonomy"]["scope_reconciliation_retries"] = 0 if exhausted else 1 if scope_twice else 2
             self.c["autonomy"]["technical_retries"] = 1 if mixed else 0
         self.save("contract.json", self.c)
+        if observed:
+            started = datetime.now(timezone.utc) - timedelta(minutes=1)
+            run_path = self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix",
+                "repos": ["api"], "started_at": started.isoformat(), "description": "Fix the original scenario"})
         self.descriptor()
         self.assertEqual("initialized", self.advance()["status"])
         event = workflow.history(self.run / "api")[-1][2]
@@ -512,6 +529,14 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
         proof = self.evidence("env.runtime", "static")
         preflight = self.save("preflight.json", self.artifact(status="passed", evidence_paths=[proof]))
         self.move("ready", preflight_path=preflight)
+        if observed:
+            self.save("operations/scheduler-start.json", {"schema_version": 1, "run_id": self.run.name,
+                "contract_path": self.contract, "contract_sha256": workflow.sha(self.contract),
+                "run_sha256": workflow.sha(run_path), "started_at": started.isoformat(),
+                "deadline_at": (started + timedelta(days=1)).isoformat()})
+            binding = workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract))
+            binding.__enter__()
+            self.addCleanup(binding.__exit__, None, None, None)
         (self.project / ".codex/agents").mkdir(parents=True)
         (self.project / ".codex/agents/implementer.toml").write_text(
             'name = "implementer"\ndeveloper_instructions = "Implement"\n')
@@ -607,9 +632,49 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
             return
         result = setup.implementation.advance(*args, verify_models=False)
         deadline = time.monotonic() + 120
+        if observed:
+            identifier = result["phase_id"]
+            while time.monotonic() < deadline:
+                result = setup.implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+                if result["status"] in {"retry-ready", "blocked"}:
+                    break
+                time.sleep(.02)
+            self.assertEqual("blocked" if exhausted else "retry-ready", result["status"], result)
+            self.assertEqual("scope-reconciliation", result["failure"], result)
+            self.assertFalse(list((self.run / "api/author").glob("*/retry-decision.json")))
+            task_path = self.run / "tasks" / (identifier + ".json")
+            before = {str(path.relative_to(self.run)): path.read_bytes() for path in self.run.rglob("*") if path.is_file()}
+            report = setup.implementation.observe_scope_reconciliation(self.project, task_path)
+            after = {str(path.relative_to(self.run)): path.read_bytes() for path in self.run.rglob("*") if path.is_file()}
+            self.assertEqual(["new-file.txt"], report["unowned_paths"])
+            self.assertEqual(before, after)
+            lock_path = self.run / "operations" / "failed-check-boundary.lock"
+            saved_lock = lock_path.with_suffix(".saved")
+            lock_path.rename(saved_lock)
+            try:
+                with self.assertRaises((OSError, ValueError)):
+                    setup.implementation.observe_scope_reconciliation(self.project, task_path)
+                self.assertFalse(lock_path.exists())
+            finally:
+                saved_lock.rename(lock_path)
+            with patch.object(setup.implementation, "observe_scope_reconciliation", side_effect=ValueError("invalid scope")):
+                rejected = setup.implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+                rejected_normal = setup.implementation.advance(*args, verify_models=False, enforce_deadline=True)
+            self.assertEqual("blocked", rejected["status"], rejected)
+            self.assertNotEqual("scope-reconciliation", rejected.get("failure"), rejected)
+            self.assertIn("invalid scope", rejected["reason"])
+            self.assertEqual("blocked", rejected_normal["status"], rejected_normal)
+            self.assertNotEqual("scope-reconciliation", rejected_normal.get("failure"), rejected_normal)
+            self.assertIn("invalid scope", rejected_normal["reason"])
+            for attempt in (rejected, rejected_normal):
+                self.assertEqual((0, 0 if exhausted else 2),
+                                 (attempt["scope_reconciliation_retries_used"],
+                                  attempt["scope_reconciliation_retries_limit"]))
+            if not exhausted:
+                result = setup.implementation.advance(*args, verify_models=False, enforce_deadline=True)
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
             time.sleep(.02)
-            result = setup.implementation.advance(*args, verify_models=False)
+            result = setup.implementation.advance(*args, verify_models=False, enforce_deadline=observed)
         if blocked_unowned or unknown:
             self.assertEqual("blocked", result["status"], result)
             self.assertIn("Unfamiliar concurrent change" if unknown else "Missing required credential", result["reason"])
@@ -624,6 +689,30 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
             if scope_twice:
                 self.assertEqual(1, result["scope_reconciliation_retries_used"])
                 self.assertEqual("other content\n", (self.repo / "another.txt").read_text())
+            if tamper_history:
+                decision = next((self.run / "api/author").glob("*/retry-decision.json"))
+                original = decision.read_bytes()
+                events = workflow.history(self.run / "api")
+                value = setup.implementation.workflow.contract(self.contract)
+                selected = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                    events[-1][1], events[-1][2], observe_phase_id=result["phase_id"], require_existing=True)
+                self.assertEqual(result["phase_id"], selected[0], selected)
+                self.assertIsNone(selected[2], selected)
+                altered = json.loads(original)
+                altered["reconciliation"]["unowned_paths"] = ["other.txt"]
+                try:
+                    decision.write_text(json.dumps(altered))
+                    rejected = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                        events[-1][1], events[-1][2], observe_phase_id=result["phase_id"], require_existing=True)
+                    self.assertEqual("blocked", rejected[2]["status"], rejected)
+                    self.assertIn("reconciliation", rejected[2]["reason"])
+                    decision.write_bytes(original + b" ")
+                    rejected = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                        events[-1][1], events[-1][2], observe_phase_id=result["phase_id"], require_existing=True)
+                    self.assertEqual("blocked", rejected[2]["status"], rejected)
+                    self.assertIn("does not bind its retry decision", rejected[2]["reason"])
+                finally:
+                    decision.write_bytes(original)
             return
         if erase:
             self.assertNotEqual("implemented", result["status"], result)
@@ -641,6 +730,61 @@ class AutonomousSetupTests(LifecycleFixture, unittest.TestCase):
             adoption = next(self.run.glob("**/adoptions/*.json"))
         self.assertEqual(workflow.sha(adoption), event["artifact_hashes"][str(adoption)])
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        if mixed:
+            decisions = list((self.run / "api/author").glob("*/retry-decision.json"))
+            technical = next(path for path in decisions if "reconciliation" not in json.loads(path.read_text()))
+            original_technical = technical.read_bytes()
+            ready = next(event for event in workflow.history(self.run / "api") if event[2]["status"] == "ready")
+            value = setup.implementation.workflow.contract(self.contract)
+            try:
+                technical.write_bytes(original_technical + b" ")
+                rejected = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                    ready[1], ready[2], observe_phase_id=result["phase_id"], require_existing=True)
+                self.assertEqual("blocked", rejected[2]["status"], rejected)
+                self.assertIn("does not bind its retry decision", rejected[2]["reason"])
+                technical.unlink()
+                missing = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                    ready[1], ready[2])
+                self.assertEqual("blocked", missing[2]["status"], missing)
+                self.assertIn("prior retry decision is missing", missing[2]["reason"])
+                self.assertFalse(technical.exists())
+                technical.write_bytes(original_technical)
+                verify_retry = setup.implementation.validate_recorded_retry
+                def remove_after_validation(*args):
+                    result = verify_retry(*args)
+                    if args[6] == technical:
+                        technical.unlink()
+                    return result
+                with patch.object(setup.implementation, "validate_recorded_retry", side_effect=remove_after_validation):
+                    missing = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                        ready[1], ready[2])
+                self.assertEqual("blocked", missing[2]["status"], missing)
+                self.assertIn("prior retry decision disappeared", missing[2]["reason"])
+                self.assertFalse(technical.exists())
+                technical.write_bytes(original_technical)
+                next_task = self.run / "operations" / (result["phase_id"] + "-task.json")
+                original_task = next_task.read_bytes()
+                try:
+                    next_task.unlink()
+                    technical.unlink()
+                    missing = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                        ready[1], ready[2])
+                    self.assertEqual("blocked", missing[2]["status"], missing)
+                    self.assertIn("prior retry decision is missing", missing[2]["reason"])
+                    self.assertFalse(technical.exists())
+                    technical.write_bytes(original_technical)
+                    def remove_during_scope_check(*args):
+                        technical.unlink()
+                        return "{}"
+                    with patch.object(setup.implementation, "artifact_helper", side_effect=remove_during_scope_check):
+                        missing = setup.implementation.select_attempt(self.project, Path(self.contract), value, "api",
+                            ready[1], ready[2])
+                    self.assertEqual("blocked", missing[2]["status"], missing)
+                    self.assertFalse(technical.exists())
+                finally:
+                    next_task.write_bytes(original_task)
+            finally:
+                technical.write_bytes(original_technical)
         if retry_unowned or completed_unowned:
             decisions = list((self.run / "api/author").glob("*/retry-decision.json"))
             decision = next(path for path in decisions if "reconciliation" in json.loads(path.read_text()))

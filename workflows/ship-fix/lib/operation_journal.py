@@ -285,7 +285,7 @@ def guard_operation(policy_contract, directory, identifier, cwd):
         suffixes += ("-slice-repair-retired.json",)
     if identifier.startswith("auto-slice-gate-fix-"):
         suffixes += ("-slice-gate-retired.json",)
-    if identifier.startswith("auto-slice-plan-gap-"):
+    if identifier.startswith(("auto-slice-plan-gap-", "auto-slice-failed-check-")):
         suffixes += ("-slice-gap-retired.json",)
     if identifier.startswith("auto-slice-repo-repair-"):
         suffixes += ("-slice-repo-retired.json",)
@@ -302,17 +302,24 @@ def guard_operation(policy_contract, directory, identifier, cwd):
     access.guard(policy_contract, [root, Path(cwd), *(root / (identifier + suffix) for suffix in suffixes)])
 
 
-def _inspect_at(directory, identifier):
+def _inspect_at(directory, identifier, *, guard=None):
     intent, result = identifier + "-intent.json", identifier + "-result.json"
     stdout, stderr = identifier + "-stdout", identifier + "-stderr"
+    if guard is not None:
+        guard(intent)
     if not exists_at(directory, intent):
         return {"status": "absent"}
     request, intent_sha256 = read_at(directory, intent)
     if not isinstance(request, dict):
         raise ValueError("Invalid operation intent")
+    if guard is not None:
+        guard(result)
     if not exists_at(directory, result):
         uncertain = {"status": "uncertain", "intent": request, "intent_sha256": intent_sha256}
         process_name, end_name = identifier + "-process.json", identifier + "-process-end.json"
+        if guard is not None:
+            guard(process_name)
+            guard(end_name)
         if exists_at(directory, process_name):
             process, process_hash = read_at(directory, process_name)
             require(isinstance(process, dict) and process.get("schema_version") == 1 and process.get("id") == identifier
@@ -341,26 +348,30 @@ def _inspect_at(directory, identifier):
             or observation.get("id") != identifier or observation.get("intent_sha256") != intent_sha256):
         raise ValueError("Operation result does not bind its intent")
     for path, key in ((stdout, "stdout_sha256"), (stderr, "stderr_sha256")):
+        if guard is not None:
+            guard(path)
         if sha256_at(directory, path) != observation.get(key):
             raise ValueError("Operation output changed after publication")
     return {"status": "finished", "intent": request, "result": observation}
 
 
-def inspect(directory, identifier):
+def inspect(directory, identifier, *, guard=None):
     """Report a running worker separately from an interrupted observation."""
     operation_paths(directory, identifier)
     with open_directory(directory) as parent:
+        if guard is not None:
+            guard(identifier + ".lock")
         try:
             fd = os.open(identifier + ".lock", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
         except FileNotFoundError:
-            return _inspect_at(parent, identifier)
+            return _inspect_at(parent, identifier, guard=guard)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {"status": "running"}
             try:
-                return _inspect_at(parent, identifier)
+                return _inspect_at(parent, identifier, guard=guard)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -1077,6 +1088,7 @@ def require_not_retired(parent, identifier):
                 ("auto-slice-repair-", "-slice-repair-retired.json"),
                 ("auto-slice-gate-fix-", "-slice-gate-retired.json"),
                 ("auto-slice-plan-gap-", "-slice-gap-retired.json"),
+                ("auto-slice-failed-check-", "-slice-gap-retired.json"),
                 ("auto-slice-repo-repair-", "-slice-repo-retired.json"))
     if any(identifier.startswith(prefix) and exists_at(parent, identifier + suffix) for prefix, suffix in suffixes):
         raise ValueError("Operation attempt has already been retired")

@@ -21,7 +21,7 @@ def require_eligible(value, *, workflow):
                      "Failed-check reservation requires autonomous operation-bound slice authors")
 
 
-def retired_writer(contract, value, repo, start, identifier, *, workflow, journal, agent):
+def retired_writer(contract, value, repo, start, identifier, *, workflow, journal, agent, live=True):
     """Accept only the existing stage-specific proof of a launch retired before intent."""
     phase, slice_id, action = start.get("phase"), start.get("slice_id"), start.get("action")
     previous = start.get("previous_state_path")
@@ -33,7 +33,8 @@ def retired_writer(contract, value, repo, start, identifier, *, workflow, journa
     elif phase == "review-fix" and action == "integration-fix" and slice_id and checkpoint and digest:
         saved = workflow.guarded_load(checkpoint, value)
         auth = workflow.guarded_load(saved["authorization_path"], value)
-        name = "slice_plan_gap_preintent" if auth.get("kind") == "autonomous-slice-plan-gap-v1" else "slice_repo_preintent"
+        name = ("slice_plan_gap_preintent" if auth.get("kind") in
+                {"autonomous-slice-plan-gap-v1", "autonomous-slice-failed-check-v2"} else "slice_repo_preintent")
         args = (contract, value, repo, slice_id, identifier, checkpoint, digest)
     elif phase == "review-fix" and action == "plan-gap" and not slice_id:
         name, args = "gate_author_preintent", (contract, value, repo, identifier, previous, "plan-gap")
@@ -58,12 +59,37 @@ def retired_writer(contract, value, repo, start, identifier, *, workflow, journa
     workflow.guard_path(marker, value)
     if not workflow.guarded_exists(marker, value):
         return None
-    return module.validate(*args, workflow=workflow, journal=journal, agent=agent)
+    return module.validate(*args, workflow=workflow, journal=journal, agent=agent, live=live)
 
 
-def require_settled_writers(contract, value, repo, *, workflow, journal, agent):
+def require_settled_writers(contract, value, repo, *, workflow, journal, agent, expected_hashes=None, as_of=None):
     """Never reserve over an author whose phase has no recorded end boundary."""
+    policies, expected = workflow.state.controller_binding.merge(
+        contract, workflow.read_policy(value), value.get("_expected_contract_sha256"))
+    if policies:
+        value = workflow.with_read_policy(value, policies)
+    if expected is not None:
+        value = {**value, "_expected_contract_sha256": expected}
+    if policies:
+        source = Path(__file__).with_name("direct_check_boundary.py")
+        workflow.guard_path(source, value)
+        with load("direct_check_boundary").policy_scope(contract, value, workflow=workflow):
+            return _require_settled_writers(contract, value, repo, workflow=workflow, journal=journal, agent=agent,
+                                            expected_hashes=expected_hashes, as_of=as_of)
+    return _require_settled_writers(contract, value, repo, workflow=workflow, journal=journal, agent=agent,
+                                    expected_hashes=expected_hashes, as_of=as_of)
+
+
+def _require_settled_writers(contract, value, repo, *, workflow, journal, agent, expected_hashes, as_of=None):
     evidence = []
+    historical_seals = frozenset(expected_hashes or ()) if as_of is not None else None
+    def bind(path, digest):
+        if expected_hashes is not None:
+            name = str(path)
+            workflow.require(expected_hashes.get(name, digest) == digest, "Conflicting settlement evidence hashes")
+            expected_hashes[name] = digest
+    def read_bound(path):
+        return journal.read(workflow.guarded_resolve(path, value))
     operations = contract.parent / "operations"
     workflow.guard_path(operations, value)
     if workflow.guarded_exists(operations, value):
@@ -71,36 +97,89 @@ def require_settled_writers(contract, value, repo, *, workflow, journal, agent):
             if not name.startswith("direct-check-") or not name.endswith("-start.json"):
                 continue
             path = operations / name
-            start = workflow.guarded_load(path, value)
+            workflow.guard_path(path, value)
+            start, start_sha = read_bound(path)
             workflow.require(isinstance(start, dict), "Invalid direct-check boundary")
             if start.get("repo") != repo:
+                continue
+            if as_of is not None and workflow.timestamp(start.get("at")) > as_of:
                 continue
             identifier = start.get("id")
             workflow.require(isinstance(identifier, str) and name == identifier + "-start.json"
                              and start.get("schema_version") == 1 and start.get("run_id") == value["run_id"],
                              "Invalid direct-check boundary")
+            bind(path, start_sha)
             end_path = operations / (identifier + "-end.json")
             workflow.guard_path(end_path, value)
-            if not workflow.guarded_exists(end_path, value) and load("direct_check_boundary").confirmed_exit(
-                    contract, value, repo, start, workflow=workflow, journal=journal):
+            has_end = (workflow.guarded_exists(end_path, value)
+                       and (historical_seals is None or str(end_path) in historical_seals))
+            origin = start.get("origin")
+            if isinstance(origin, dict):
+                workflow.require(load("direct_check_boundary").confirmed_exit(
+                    contract, value, repo, start, workflow=workflow, journal=journal),
+                    "A bound direct check is not settled")
+                if has_end:
+                    end, end_sha = read_bound(end_path)
+                    workflow.require(isinstance(end, dict) and end.get("schema_version") == 1 and end.get("id") == identifier
+                                     and end.get("start_sha256") == start_sha
+                                     and end.get("status") in {"returned", "returned-error"},
+                                     "A direct check has no valid completion boundary")
+                    if as_of is not None:
+                        workflow.require(workflow.timestamp(end.get("at")) <= as_of, "Direct check ended after reservation")
+                    bind(end_path, end_sha)
+                    evidence.append(str(end_path))
                 outer = start["origin"]["operation_id"]
                 is_author = start["origin"].get("kind") == "author"
+                process_end_path = operations / (outer + "-process-end.json")
+                workflow.guard_path(process_end_path, value)
+                process_end, process_end_sha = read_bound(process_end_path)
+                process_path = operations / (outer + "-process.json")
+                workflow.guard_path(process_path, value)
+                process, process_sha = read_bound(process_path)
+                workflow.require(isinstance(process_end, dict) and "output_error" not in process_end
+                                 and process_end.get("schema_version") == 1 and process_end.get("id") == outer
+                                 and isinstance(process, dict) and process.get("schema_version") == 1
+                                 and process.get("id") == outer and process_sha == start["origin"].get("process_sha256")
+                                 and process_end.get("group") == process.get("group")
+                                 and process_end.get("start_sha256") == start["origin"].get("process_sha256"),
+                                 "Settled check output is unavailable")
+                if as_of is not None:
+                    workflow.require(workflow.timestamp(process_end.get("observed_at")) <= as_of,
+                                     "Direct check group exited after reservation")
+                bind(process_end_path, process_end_sha)
+                bind(start["origin"]["process_path"], start["origin"]["process_sha256"])
+                for suffix, key in (("-stdout", "stdout_sha256"), ("-stderr", "stderr_sha256")):
+                    output = operations / (outer + suffix)
+                    workflow.guard_path(output, value)
+                    workflow.require(isinstance(process_end.get(key), str)
+                                     and workflow.guarded_sha(output, value) == process_end[key],
+                                     "Settled check output changed after guardian exit")
+                    bind(output, process_end[key])
                 suffixes = (("-task.json", "-role.json") if is_author else ("-gate-task.json",)) + (
                     "-intent.json", "-process.json", "-process-end.json", "-stdout", "-stderr")
-                evidence.extend([str(path), *(str(operations / (outer + suffix)) for suffix in suffixes)])
+                bound_paths = [path, *(operations / (outer + suffix) for suffix in suffixes)]
                 if is_author:
-                    evidence.append(str(contract.parent / "telemetry" / (outer + "-start.json")))
+                    bound_paths.append(contract.parent / "telemetry" / (outer + "-start.json"))
                 result_path = operations / (outer + "-result.json")
-                if workflow.guarded_exists(result_path, value):
-                    evidence.append(str(result_path))
+                if (workflow.guarded_exists(result_path, value)
+                        and (historical_seals is None or str(result_path) in historical_seals)):
+                    bound_paths.append(result_path)
+                if expected_hashes is not None:
+                    snapshots = {str(item): workflow.guarded_sha(item, value) for item in bound_paths}
+                    workflow.require(snapshots[str(path)] == start_sha
+                                     and snapshots[str(process_end_path)] == process_end_sha
+                                     and all(snapshots.get(name, digest) == digest
+                                             for name, digest in expected_hashes.items())
+                                     and load("direct_check_boundary").confirmed_exit(
+                                         contract, value, repo, start, workflow=workflow, journal=journal)
+                                     and all(workflow.guarded_sha(item, value) == snapshots[str(item)]
+                                             for item in bound_paths),
+                                     "Settled check evidence changed during validation")
+                    for name, digest in snapshots.items():
+                        bind(name, digest)
+                evidence.extend(str(item) for item in bound_paths)
                 continue
-            workflow.require(workflow.guarded_exists(end_path, value), "A direct check is not settled")
-            end = workflow.guarded_load(end_path, value)
-            workflow.require(isinstance(end, dict) and end.get("schema_version") == 1 and end.get("id") == identifier
-                             and end.get("start_sha256") == workflow.guarded_sha(path, value)
-                             and end.get("status") in {"returned", "returned-error"},
-                             "A direct check has no valid completion boundary")
-            evidence.extend((str(path), str(end_path)))
+            workflow.require(False, "A direct check is not settled: unbound operation requires reconciliation")
     telemetry = contract.parent / "telemetry"
     workflow.guard_path(telemetry, value)
     if not workflow.guarded_exists(telemetry, value):
@@ -109,51 +188,75 @@ def require_settled_writers(contract, value, repo, *, workflow, journal, agent):
         if not name.endswith("-start.json"):
             continue
         path = telemetry / name
-        start = workflow.guarded_load(path, value)
+        workflow.guard_path(path, value)
+        start, start_sha = read_bound(path)
         if (not isinstance(start, dict) or start.get("event") != "phase-start"
                 or start.get("repo") != repo or start.get("phase") not in {"implement", "review-fix", "gate-fix"}):
+            continue
+        if as_of is not None and workflow.timestamp(start.get("at")) > as_of:
             continue
         identifier = start.get("phase_id")
         workflow.require(isinstance(identifier, str) and name == identifier + "-start.json",
                          "Invalid author phase boundary")
+        bind(path, start_sha)
         end_path = telemetry / (identifier + "-end.json")
         workflow.guard_path(end_path, value)
-        if not workflow.guarded_exists(end_path, value):
-            retired = retired_writer(contract, value, repo, start, identifier, workflow=workflow, journal=journal, agent=agent)
+        has_end = (workflow.guarded_exists(end_path, value)
+                   and (historical_seals is None or str(end_path) in historical_seals))
+        if not has_end:
+            retired = retired_writer(contract, value, repo, start, identifier, workflow=workflow, journal=journal,
+                                     agent=agent, live=as_of is None)
             if retired:
+                if historical_seals is not None:
+                    workflow.require(all(str(item) in historical_seals for item in retired),
+                                     "Author retirement was not sealed by reservation")
+                    marker, _ = read_bound(retired[0])
+                    if isinstance(marker, dict) and marker.get("at") is not None:
+                        workflow.require(workflow.timestamp(marker["at"]) <= as_of,
+                                         "Author retirement occurred after reservation")
+                if expected_hashes is not None:
+                    snapshots = {str(item): workflow.guarded_sha(item, value) for item in (path, *retired)}
+                    workflow.require(snapshots[str(path)] == start_sha
+                                     and retired_writer(contract, value, repo, start, identifier,
+                                                        workflow=workflow, journal=journal, agent=agent,
+                                                        live=as_of is None) == retired
+                                     and all(workflow.guarded_sha(item, value) == snapshots[str(item)]
+                                             for item in (path, *retired)),
+                                     "Retired author evidence changed during validation")
+                    for name, digest in snapshots.items():
+                        bind(name, digest)
                 evidence.extend(retired)
                 continue
-        workflow.require(workflow.guarded_exists(end_path, value), "An author operation is not settled")
-        end = workflow.guarded_load(end_path, value)
+        workflow.require(has_end, "An author operation is not settled")
+        end, end_sha = read_bound(end_path)
         workflow.require(isinstance(end, dict) and end.get("event") == "phase-end"
                          and end.get("phase_id") == identifier and end.get("repo") == repo
                          and end.get("phase") == start["phase"]
-                         and end.get("start_sha256") == workflow.guarded_sha(path, value),
+                         and end.get("start_sha256") == start_sha,
                          "An author operation has no valid end boundary")
+        if as_of is not None:
+            workflow.require(workflow.timestamp(end.get("at")) <= as_of, "Author operation ended after reservation")
+        bind(end_path, end_sha)
         evidence.extend((str(path), str(end_path)))
         task_path = operations / (identifier + "-task.json")
         workflow.guard_path(task_path, value)
         workflow.require(workflow.guarded_exists(task_path, value),
                          "An author phase without a bound operation cannot prove process exit")
-        observed = agent.inspect(contract.parent / "operations", identifier, recorded_end=end)
+        observed = agent.inspect(contract.parent / "operations", identifier, recorded_end=end,
+                                 read_policy=lambda _: workflow.read_policy(value))
         workflow.require(observed.get("status") in {"result", "recovered-result", "process-failed", "invalid-result"}
                          or (observed.get("status") == "incomplete-result"
                              and observed.get("process", {}).get("status") == "exited"),
                          "An author operation is not confirmed complete")
         operation_evidence = workflow.agent_operation_seals(str(contract), value, end)
         workflow.require(operation_evidence, "Settled author operation lacks sealed evidence")
+        if expected_hashes is not None:
+            hashes = end.get("agent_operation_artifact_hashes", {})
+            for name in operation_evidence:
+                workflow.require(name in hashes, "Settled author operation is missing a seal")
+                bind(name, hashes[name])
         evidence.extend(operation_evidence)
     return sorted(set(evidence))
-
-
-def require_descendant_containment():
-    """Fail closed until an independently verifiable process-tree boundary exists.
-
-    The current guardian observes a process group, which does not include children
-    that create another group or session. A group exit therefore cannot authorize
-    a new writer. No supported containment proof exists yet.
-    """
-    raise ValueError("Failed-check repair cannot reserve until descendant process containment is confirmed")
 
 
 def pending(contract_path, repo, *, attribution=None):
@@ -170,6 +273,9 @@ def pending(contract_path, repo, *, attribution=None):
     if not isinstance(reference, dict):
         return None
     workflow.validate_history(str(contract), repo)
+    if any(row.get("slice_failed_check_reservation") == reference and row.get("slice_failed_check_recovery_path")
+           for _, _, row in events):
+        return None
     matches = [path for index, (_, path, row) in enumerate(events)
                if row.get("slice_failed_check_reservation") == reference
                and index and events[index - 1][2].get("slice_failed_check_reservation") != reference]
@@ -200,7 +306,9 @@ def verify_historical(contract_path, repo, path, expected_sha, *, attribution=No
                      "Repository event is not a failed-check reservation")
     snapshot = [(number, candidate, record, workflow.guarded_sha(candidate, value))
                 for number, candidate, record in events[:index + 1]]
-    workflow.validate_history(str(contract), repo, _snapshot=snapshot)
+    # Replay the reservation prefix against the slice states that existed at
+    # its integration gates, rather than recursing into later slice repairs.
+    workflow.validate_history_historical(str(contract), repo, snapshot)
     auth = load("slice_failed_check_authorization").verify_historical(contract, repo, reference["path"],
                                                                         reference["sha256"], attribution=attribution)
     return {"path": str(path), "sha256": expected_sha, "authorization": auth, "reference": reference}
@@ -266,11 +374,11 @@ def reserve(project, contract_path, repo, attribution_path, attribution_sha, *, 
                                  "Slice changed before failed-check reservation")
             workflow.check_related_budgets(value, repo, str(contract))
             audited = workflow.validate_history(str(contract), repo)
+            settlement_hashes = {}
             settled = require_settled_writers(contract, value, repo, workflow=workflow, journal=journal,
-                                              agent=attribution.phase.agent_operation)
+                                              agent=attribution.phase.agent_operation, expected_hashes=settlement_hashes)
             budget = dict(audited["gate_fix_budget"])
             workflow.require(budget["remaining_attempts"] > 0, "Gate-fix budget exhausted")
-            require_descendant_containment()
             workflow.require(previous.get("gate_fix_count", 0) == budget["current_used_attempts"],
                              "Repository gate-fix counter differs from the audited budget")
             count = budget["current_used_attempts"] + 1
@@ -283,10 +391,15 @@ def reserve(project, contract_path, repo, attribution_path, attribution_sha, *, 
             seals = workflow.extend_seals(value, previous, [str(previous_path), authorized["path"],
                                           str(boundary), str(intent), auth["attribution_path"],
                                           *proof["artifact_hashes"], *settled], None)
+            prior_seals = previous.get("artifact_hashes", {})
+            workflow.require(all(seals.get(path) == digest and prior_seals.get(path, digest) == digest
+                                 for path, digest in settlement_hashes.items()),
+                             "Settled check evidence changed before reservation publication")
             event = {**previous, "sequence": len(events) + 1, "at": datetime.now(timezone.utc).isoformat(),
                      "gate_fix_count": count, "gate_fix_budget": budget, "slice_failed_check_reservation": reference,
                      "slice_failed_check_settlement_paths": settled,
                      "artifact_hashes": seals}
+            event.pop("slice_failed_check_recovery_path", None)
             output = contract.parent / repo / ("state-" + str(len(events) + 1) + ".json")
             workflow.guard_path(output, value)
             workflow.state.write_once(output, event, pinned=True)

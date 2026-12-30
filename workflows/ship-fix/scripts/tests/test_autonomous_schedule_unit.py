@@ -30,6 +30,45 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         self.executable = self.project / "codex"
         self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
+    def test_reserved_failed_check_with_read_exclusions_reports_reconciliation(self):
+        value = {"repos": ["repo"]}
+        reference = {"path": "/run/auth.json", "sha256": "sha"}
+        events = [(1, Path("/run/repo/state-1.json"), {"status": "implemented", "slice_failed_check_reservation": reference})]
+        with patch.object(schedule.workflow, "digest", return_value={"status": "ok", "current_status": "implemented"}), \
+             patch.object(schedule.workflow, "history", return_value=events), \
+             patch.object(schedule.workflow, "validate_history"), \
+             patch.object(schedule.workflow, "pending_slice_failed_check", side_effect=ValueError(
+                 "Failed-check reservation with read exclusions requires reconciliation")):
+            result = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
+        self.assertEqual("slice-check-repair", result["stage"])
+        self.assertEqual("inspect-evidence", result["next_action"])
+        self.assertEqual(reference["path"], result["authorization_path"])
+
+    def test_inherited_restrictions_report_reservation_before_unavailable_audit(self):
+        value = {"repos": ["repo"], "slice_schedules": {"repo": {}}}
+        reference = {"path": "/run/auth.json", "sha256": "sha"}
+        events = [(1, Path("/run/repo/state-1.json"), {"status": "implemented", "slice_failed_check_reservation": reference})]
+        with patch.object(schedule.workflow, "helper_contract_binding", return_value=((("/private", ("file",)),), None)), \
+             patch.object(schedule.workflow, "history", return_value=events), \
+             patch.object(schedule.workflow, "digest", side_effect=AssertionError("unsupported audit was called")) as digest:
+            result = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
+        self.assertEqual("slice-check-repair", result["stage"])
+        self.assertEqual("inspect-evidence", result["next_action"])
+        self.assertEqual(reference["path"], result["authorization_path"])
+        self.assertEqual("unavailable", result["diagnostic"]["history_audit"])
+        digest.assert_not_called()
+
+    def test_inherited_restrictions_preserve_structured_history_error(self):
+        value = {"repos": ["repo"], "slice_schedules": {"repo": {}}}
+        failure = {"status": "failed", "errors": {"history": "Malformed lifecycle state"}}
+        with patch.object(schedule.workflow, "helper_contract_binding", return_value=((("/private", ("file",)),), None)), \
+             patch.object(schedule.workflow, "history", side_effect=ValueError("Malformed lifecycle state")), \
+             patch.object(schedule.workflow, "digest", return_value=failure) as digest:
+            result = schedule._step(self.project, Path(self.contract), value, "codex", str(self.executable), self.now)
+        self.assertEqual("Lifecycle digest failed", result["reason"])
+        self.assertEqual(failure, result["digest"])
+        digest.assert_called_once()
+
     def test_direct_new_policy_step_carries_selected_contract_binding(self):
         value = {"autonomy": {"amendment_operation_binding": True}}
         digest = hashlib.sha256(b"contract").hexdigest()
@@ -101,6 +140,35 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
             self.assertIs(unavailable, schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api",
                                                                           "codex", str(self.executable), "gates", unavailable))
 
+    def test_attribution_refuses_excluded_helper_before_import(self):
+        library = Path(schedule.__file__).absolute().parent
+        value = {"slice_schedules": {"api": {"path": "schedule"}},
+                 "telemetry_policy": {"agent_slice_implementation_required": True},
+                 "_read_policy": ((str(library), ("slice_failed_check_attribution.py",)),)}
+        failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase",
+                  "observation": {"status": "finished"}}
+        with patch.object(schedule, "load", side_effect=AssertionError("Excluded helper was imported")) as load:
+            result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
+                                                       str(self.executable), "gates", failed)
+        load.assert_not_called()
+        self.assertEqual(("uncertain", "observe", "check-phase"),
+                         (result["status"], result["next_action"], result["failed_phase_id"]))
+        self.assertEqual("failed", result["failed_phase_status"])
+        self.assertEqual(failed["observation"], result["failed_check_observation"])
+        self.assertTrue(result["reconciliation_required"])
+
+    def test_attribution_refuses_unrelated_exclusions_until_observation_supports_them(self):
+        value = {"slice_schedules": {"api": {"path": "schedule"}},
+                 "telemetry_policy": {"agent_slice_implementation_required": True},
+                 "_read_policy": ((str(self.project), ("private.py",)),)}
+        failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase"}
+        with patch.object(schedule, "load", side_effect=AssertionError("Unobservable operation was dispatched")) as load:
+            result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
+                                                       str(self.executable), "gates", failed)
+        load.assert_not_called()
+        self.assertIn("read exclusions", result["reason"])
+        self.assertEqual("uncertain", result["status"])
+
     def test_uncertain_authorization_is_not_reported_as_a_clean_block(self):
         value = {"slice_schedules": {"api": {"path": "schedule"}},
                  "telemetry_policy": {"agent_slice_implementation_required": True}}
@@ -122,7 +190,7 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
                  "telemetry_policy": {"agent_slice_implementation_required": True}}
         check_observation = {"status": "finished", "result": {"exit_code": 1}}
         failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase",
-                  "observation": check_observation}
+                  "technical_retries_used": 1, "technical_retries_limit": 2, "observation": check_observation}
         checker = type("Checker", (), {"advance": lambda *args, **kwargs: {
             "status": "running", "stage": "slice-check-attribution", "phase_id": "attribution-phase"}})()
         with patch.object(schedule, "load", return_value=checker):
@@ -137,13 +205,24 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         self.assertEqual("attribution-phase", diagnosis["operation"])
         self.assertEqual("observe", diagnosis["next_action"])
         self.assertEqual(check_observation, diagnosis["evidence"]["failed_check_observation"])
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnosis["evidence"]["failed_check_budget"])
+        self.assertNotIn("technical_retries", diagnosis["budgets"])
+        self.assertEqual({"used": 1, "limit": 2, "remaining": 1}, diagnosis["budgets"]["failed_check_technical_retries"])
+
+    def test_invalid_failed_check_budget_is_not_reported_as_an_exact_counter(self):
+        diagnosis = schedule.load("status_diagnosis")
+        for value in ({"used": 1, "limit": 2, "remaining": 2},
+                      {"used": True, "limit": 2, "remaining": 1}):
+            with self.subTest(value=value):
+                result = diagnosis.describe({"status": "uncertain", "failed_check_budget": value})
+                self.assertNotIn("failed_check_technical_retries", result["budgets"])
 
     def test_attribution_uses_selected_failed_check_and_dispatch_marker(self):
         value = {"slice_schedules": {"api": {"path": "schedule"}},
                  "telemetry_policy": {"agent_slice_implementation_required": True}}
         check_observation = {"status": "finished", "result": {"exit_code": 1}}
         failed = {"status": "blocked", "phase_status": "failed", "phase_id": "check-phase",
-                  "observation": check_observation}
+                  "technical_retries_used": 1, "technical_retries_limit": 2, "observation": check_observation}
         recorded = []
         def advance(*args, **kwargs):
             self.assertEqual("check-phase", kwargs["selected_failed_phase_id"])
@@ -152,8 +231,9 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
         checker = type("Checker", (), {"advance": staticmethod(advance)})()
         with patch.object(schedule, "load", return_value=checker):
             schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
-                str(self.executable), "gates", failed, before_dispatch=lambda *args: recorded.append(args))
-        self.assertEqual([("api", "gates", "attribution-phase", "check-phase", check_observation)], recorded)
+                str(self.executable), "gates", failed, before_dispatch=lambda *args, **kwargs: recorded.append((args, kwargs)))
+        self.assertEqual([(("api", "gates", "attribution-phase", "check-phase", check_observation),
+                           {"failed_check_budget": {"used": 1, "limit": 2, "remaining": 1}})], recorded)
 
     def test_multi_repo_initialization_precedes_implementation_and_refuses_late_capture(self):
         value = {"repos": ["api", "service"], "initialize_all_repos": True}

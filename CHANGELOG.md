@@ -4,6 +4,33 @@
 
 ### Improvements
 
+- Reobserve a confirmed scenario failure in bound status and continue after a recorded dependency correction,
+  preserving its original task, participant locks, retry history and deadline.
+- Clarify CLI help for bound resume and recovery, including the original selection, deadline and budgets.
+- Preserve implementation and repair author operations for reobservation when checkpoint publication fails instead of recording a false blocker.
+- Preserve a slice gate-repair reconciliation report and operation if publication is interrupted.
+- Identify the selected executable, operation role and available slice in a pre-dispatch host blocker.
+- Reobserve a stopped or interrupted initial author or reviewer with bound `resume`, preserving its operation and deadline and
+  reconciling its confirmed handoff before continuing.
+- Continue a confirmed author or reviewer technical failure only within its original retry budget, and revalidate
+  exhausted operation evidence before reporting that budget in bound status.
+- Confirm unregistered paths against the starting inventory without changing scope history before reporting or
+  retrying an author's scope-reconciliation failure.
+- Record the selected initial-author or reviewer operation before dispatch so interrupted starts retain its identity.
+- Preserve an original slice author's confirmed deletion when checking a later repair's narrower scope.
+- Recheck guardian output hashes before sealing an interrupted direct check into a failed-check reservation, and
+  apply the read policy before inspecting operation output.
+- Recognize the original pre-intent retirement proof for a failed-check slice author during later settlement.
+- Preserve the selected worker binding while applying additional read restrictions during settlement inspection.
+- Omit inconsistent repair-budget counters from status and require evidence inspection when an audited budget
+  contradicts its used, reserved or remaining values.
+- Report technical retry usage for slice and whole-repository pre-review checks and gates, keeping the failed check's
+  budget separate from a subsequent attribution operation and its dependency recovery budget.
+- Refuse integrated-slice attribution dispatch when read exclusions prevent the supervisor from safely reobserving it;
+  report the operation as uncertain without importing its helpers.
+- Report matching or inaccessible attribution evidence as uncertain when controller status is missing, without
+  opening unbound operations. Direct status, resume and recovery reject an already-symlinked contract file; stop
+  retains its existing behavior.
 - Document proportional design and verification so changes focus on requested behavior and concrete risks.
 - Permit bound recovery and continuation of an exhausted initial-author or reviewer host launch after independently observing its
   correction, preserving the original retirement evidence and recovery budget.
@@ -68,7 +95,8 @@
 - Bind new scoped failed-check authorization intents to the exact published bytes and record that requirement in
   new contracts. Record an earlier publication boundary and report missing, mismatched or unproven legacy
   publication evidence as uncertain.
-- Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
+- Route independently attributed failures after slice integration to the original author, recheck affected slices,
+  and preserve the existing gate-fix budget and evidence.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
 - Retain recorded review-budget reservations and historical and cumulative usage in status diagnostics, including

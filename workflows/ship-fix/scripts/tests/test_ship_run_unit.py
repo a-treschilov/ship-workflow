@@ -1,6 +1,7 @@
 """Check controller-join decisions without starting another worker."""
 
 import importlib.util
+import copy
 import hashlib
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -15,6 +16,94 @@ spec.loader.exec_module(subject)
 
 
 class ControllerJoinTests(unittest.TestCase):
+    def test_bound_reviewer_status_checks_selected_operation_and_handoff(self):
+        supervisor = Mock()
+        previous = {"phase_id": "auto-review-" + "a" * 64, "repo": "api", "deadline_at": "selected"}
+        supervisor.reviewer_observation_request.return_value = previous
+        supervisor.reviewer_handoff_request.return_value = None
+        supervisor.journal.autonomous_deadline.return_value = "deadline"
+        supervisor.journal.parse_deadline.return_value = "deadline"
+        controller = {"status": "uncertain", "last_result": {"status": "stopped"},
+                      "reason": "A recorded worker observation requires reconciliation before controller restart",
+                      "observation": {"status": "unavailable", "possibly_live": True}}
+        template = {"diagnosis": {"next_action": "observe", "active_operations": [
+            {"kind": "phase", "operation": previous["phase_id"], "scope": {"stage": "review",
+             "repo": "api", "phase_id": previous["phase_id"]}}]}}
+        for current in (controller, {"controller_observation": controller}):
+            result = subject.supported_reviewer_observation_action(copy.deepcopy(template), current, supervisor, "/run/contract.json")
+            self.assertEqual("resume", result["diagnosis"]["next_action"])
+        template["diagnosis"]["active_operations"].append({"operation": "other"})
+        result = subject.supported_reviewer_observation_action(template, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        supervisor.reviewer_handoff_request.return_value = {"deadline_at": "selected", "repo": "api",
+            "review_phase_id": previous["phase_id"], "state_path": "/run/api/state.json"}
+        controller = {"status": "stopped", "last_result": {"stage": "review-handoff"}}
+        result = subject.supported_reviewer_observation_action({"diagnosis": {"next_action": "inspect-evidence"}},
+                                                               controller, supervisor, "/run/contract.json")
+        self.assertEqual("resume", result["diagnosis"]["next_action"])
+        supervisor.verify_reviewer_handoff.side_effect = ValueError("changed")
+        result = subject.supported_reviewer_observation_action({"diagnosis": {"next_action": "inspect-evidence"}},
+                                                               {"controller_observation": controller}, supervisor, "/run/contract.json")
+        self.assertEqual("inspect-evidence", result["diagnosis"]["next_action"])
+
+    def test_bound_status_offers_resume_only_for_the_selected_author(self):
+        supervisor = Mock()
+        previous = {"phase_id": "auto-implement-" + "a" * 64, "repo": "api", "deadline_at": "selected-deadline"}
+        supervisor.author_observation_request.return_value = previous
+        supervisor.journal.autonomous_deadline.return_value = "deadline"
+        supervisor.journal.parse_deadline.return_value = "deadline"
+        controller = {"status": "uncertain", "last_result": {"status": "stopped"},
+                      "reason": "A recorded worker observation requires reconciliation before controller restart",
+                      "observation": {"status": "unavailable", "possibly_live": True}}
+        template = {"diagnosis": {"next_action": "observe", "active_operations": [
+            {"kind": "observation", "layer": 0, "operation": None, "observation": controller["observation"]},
+            {"kind": "phase", "operation": previous["phase_id"], "scope": {"stage": "implementation",
+             "repo": "api", "phase_id": previous["phase_id"]}}]}}
+        for current in (controller, {"controller_observation": controller}):
+            result = subject.supported_author_observation_action(copy.deepcopy(template), current, supervisor, "/run/contract.json")
+            self.assertEqual("resume", result["diagnosis"]["next_action"])
+        unrelated = copy.deepcopy(template)
+        unrelated["diagnosis"]["active_operations"].append({"operation": "other"})
+        result = subject.supported_author_observation_action(unrelated, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        other_controller = copy.deepcopy(template)
+        other_controller["diagnosis"]["active_operations"][1]["controller_contract"] = "/other/contract.json"
+        result = subject.supported_author_observation_action(other_controller, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        invalid = copy.deepcopy(template)
+        invalid["diagnosis"]["operation_binding_error"] = "binding cannot be verified"
+        result = subject.supported_author_observation_action(invalid, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        other_live = copy.deepcopy(template)
+        other_live["diagnosis"]["inspected_live_operations"] = [{"operation": "other"}]
+        result = subject.supported_author_observation_action(other_live, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        expired = copy.deepcopy(template)
+        expired["diagnosis"]["deadline_expired"] = True
+        result = subject.supported_author_observation_action(expired, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+
+    def test_bound_status_offers_resume_after_verified_author_handoff(self):
+        supervisor = Mock()
+        handoff = {"deadline_at": "selected-deadline", "repo": "api", "author_phase_id": "author",
+                   "state_path": "/run/api/state-3.json"}
+        supervisor.author_handoff_request.return_value = handoff
+        supervisor.journal.autonomous_deadline.return_value = "deadline"
+        supervisor.journal.parse_deadline.return_value = "deadline"
+        controller = {"status": "stopped", "last_result": {"stage": "implementation-handoff"}}
+        template = {"diagnosis": {"next_action": "inspect-evidence"}}
+        result = subject.supported_author_observation_action(copy.deepcopy(template), controller, supervisor, "/run/contract.json")
+        self.assertEqual("resume", result["diagnosis"]["next_action"])
+        supervisor.verify_author_handoff.side_effect = ValueError("changed")
+        result = subject.supported_author_observation_action(copy.deepcopy(template), controller, supervisor, "/run/contract.json")
+        self.assertEqual("inspect-evidence", result["diagnosis"]["next_action"])
+        supervisor.verify_author_handoff.side_effect = None
+        for key in ("operation_error", "operation_binding_error", "inspected_live_operations"):
+            unsafe = copy.deepcopy(template)
+            unsafe["diagnosis"][key] = [{"operation": "other"}] if key == "inspected_live_operations" else "unverified"
+            result = subject.supported_author_observation_action(unsafe, controller, supervisor, "/run/contract.json")
+            self.assertEqual("inspect-evidence", result["diagnosis"]["next_action"])
+
     def test_bound_resume_rejects_replaced_host_blocker(self):
         bootstrap, supervisor = Mock(), Mock()
         bootstrap.state.controller_binding.scope.return_value = nullcontext()

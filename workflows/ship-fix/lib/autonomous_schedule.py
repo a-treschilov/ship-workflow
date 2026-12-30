@@ -106,7 +106,7 @@ def binding(contract, value, now, *, inherited_policy=(), expected_contract_sha2
 
 
 def step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(), expected_contract_sha256=None,
-         attribution_dispatch=None):
+         attribution_dispatch=None, author_dispatch=None, reviewer_dispatch=None):
     """Reconcile one eligible repository step; callers control the outer loop."""
     policies = runtime.normalize_policy(inherited_policy)
     policies, expected_contract_sha256 = runtime.state.controller_binding.merge(
@@ -127,11 +127,13 @@ def step(project_root, contract_path, host, executable, *, now=None, inherited_p
     with runtime.state.controller_binding.scope(contract_path, policies, expected_contract_sha256):
         return _bound_step(project_root, contract_path, host, executable, now=now, inherited_policy=policies,
                            expected_contract_sha256=expected_contract_sha256,
-                           **({"attribution_dispatch": attribution_dispatch} if attribution_dispatch is not None else {}))
+                           **({"attribution_dispatch": attribution_dispatch} if attribution_dispatch is not None else {}),
+                           **({"author_dispatch": author_dispatch} if author_dispatch is not None else {}),
+                           **({"reviewer_dispatch": reviewer_dispatch} if reviewer_dispatch is not None else {}))
 
 
 def _bound_step(project_root, contract_path, host, executable, *, now=None, inherited_policy=(),
-                expected_contract_sha256=None, attribution_dispatch=None):
+                expected_contract_sha256=None, attribution_dispatch=None, author_dispatch=None, reviewer_dispatch=None):
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Scheduler needs absolute project and contract paths")
@@ -175,7 +177,9 @@ def _bound_step(project_root, contract_path, host, executable, *, now=None, inhe
                     return {**result, "deadline_at": deadline.isoformat()}
             return _step(project, contract, value, host, executable, deadline, inherited_policy=inherited_policy,
                          expected_contract_sha256=expected_contract_sha256,
-                         **({"attribution_dispatch": attribution_dispatch} if attribution_dispatch is not None else {}))
+                         **({"attribution_dispatch": attribution_dispatch} if attribution_dispatch is not None else {}),
+                         **({"author_dispatch": author_dispatch} if author_dispatch is not None else {}),
+                         **({"reviewer_dispatch": reviewer_dispatch} if reviewer_dispatch is not None else {}))
         finally:
             os.close(fd)
 
@@ -212,9 +216,25 @@ def attribute_sliced_failure(project, contract, value, repo, host, executable, k
     if before_dispatch is not None and not isinstance(result.get("phase_id"), str):
         return {**result, "status": "uncertain", "reason": "Failed check identity requires reconciliation",
                 "reconciliation_required": True, "next_action": "observe"}
+    used, limit = result.get("technical_retries_used"), result.get("technical_retries_limit")
+    if type(used) is int and type(limit) is int and 0 <= used <= limit:
+        result = {**{key: item for key, item in result.items()
+                     if key not in {"technical_retries_used", "technical_retries_limit"}},
+                  "failed_check_budget": {"used": used, "limit": limit, "remaining": limit - used}}
+    # The supervisor cannot yet safely reobserve attribution with exclusions.
+    # Do not dispatch a new operation that it would immediately lose sight of.
+    if workflow.read_policy(value):
+        return {**{key: item for key, item in result.items() if key not in {"phase_id", "phase_status", "observation"}},
+                "status": "uncertain", "stage": "slice-check-attribution", "failed_phase_id": result.get("phase_id"),
+                "failed_phase_status": result["phase_status"],
+                "reason": "Attribution with read exclusions requires reconciliation before dispatch or observation",
+                "failed_check_observation": result.get("observation"),
+                "observation": {"status": "unavailable", "possibly_live": True},
+                "reconciliation_required": True, "next_action": "observe"}
     attribution = load("slice_failed_check_attribution")
     def mark_attribution(repo_id, check_kind, identifier, failed):
-        before_dispatch(repo_id, check_kind, identifier, failed, result.get("observation"))
+        before_dispatch(repo_id, check_kind, identifier, failed, result.get("observation"),
+                        **({"failed_check_budget": result["failed_check_budget"]} if "failed_check_budget" in result else {}))
     observed = attribution.advance(project, contract, repo, host, executable, kind=kind,
                                    **({"before_dispatch": mark_attribution, "selected_failed_phase_id": result.get("phase_id")}
                                       if before_dispatch is not None else {}))
@@ -240,19 +260,48 @@ def attribute_sliced_failure(project, contract, value, repo, host, executable, k
         except (ValueError, KeyError, TimeoutError) as error:
             return {**result, "failed_phase_id": result.get("phase_id"), **observed, "status": "blocked",
                     "reason": "Failed-check authorization could not be verified: " + str(error)}
-        observed = {**observed, "status": "blocked",
+        try:
+            reserved = load("slice_failed_check_reservation").reserve(
+                project, contract, repo, observed["attribution_path"], observed["attribution_sha256"],
+                attribution=attribution)
+        except RuntimeError as error:
+            return {**result, "failed_phase_id": result.get("phase_id"), **observed, "status": "uncertain",
                     "authorization_path": authorized["path"], "authorization_sha256": authorized["sha256"],
-                    "reason": "Scoped slice author dispatch is unavailable; process-group exit does not confirm "
-                              "that all descendants of earlier writers and checks have exited"}
+                    "reason": str(error), "reconciliation_required": True, "next_action": "inspect-evidence"}
+        except (ValueError, KeyError, TimeoutError) as error:
+            return {**result, "failed_phase_id": result.get("phase_id"), **observed, "status": "blocked",
+                    "authorization_path": authorized["path"], "authorization_sha256": authorized["sha256"],
+                    "reason": "Failed-check repair could not be reserved: " + str(error)}
+        observed = {**observed, **reserved, "status": "recorded", "reservation_path": reserved["state_path"],
+                    "authorization_path": authorized["path"], "authorization_sha256": authorized["sha256"]}
     return {**result, "failed_phase_id": result.get("phase_id"), **observed}
 
 
 def _step(project, contract, value, host, executable, deadline, *, inherited_policy=(), expected_contract_sha256=None,
-          attribution_dispatch=None):
-    def before_attribution(repo, kind, identifier, failed, failed_observation):
-        attribution_dispatch(repo, kind, identifier, failed, deadline.isoformat(), failed_observation)
+          attribution_dispatch=None, author_dispatch=None, reviewer_dispatch=None):
+    def before_attribution(repo, kind, identifier, failed, failed_observation, *, failed_check_budget=None):
+        attribution_dispatch(repo, kind, identifier, failed, deadline.isoformat(), failed_observation,
+                             **({"failed_check_budget": failed_check_budget} if failed_check_budget is not None else {}))
     attribution_hook = {"before_dispatch": before_attribution} if attribution_dispatch is not None else {}
     for index, repo in enumerate(value["repos"]):
+        policies, _ = workflow.helper_contract_binding(str(contract), (*workflow.read_policy(value), *inherited_policy),
+                                                        expected_contract_sha256)
+        if policies and repo in value.get("slice_schedules", {}):
+            protected = workflow.with_read_policy(value, policies)
+            try:
+                protected_events = workflow.history(contract.parent / repo, protected)
+            except (ValueError, OSError, KeyError, TypeError):
+                # Preserve the digest's normal structured history error.
+                protected_events = []
+            reference = next((row[2].get("slice_failed_check_reservation") for row in reversed(protected_events)
+                              if row[2].get("slice_failed_check_reservation") is not None), None)
+            if (isinstance(reference, dict) and protected_events
+                    and protected_events[-1][2].get("status") not in workflow.TERMINAL):
+                return {"status": "blocked", "repo": repo, "stage": "slice-check-repair",
+                        "reason": "Failed-check reservation history cannot be audited under read exclusions",
+                        "diagnostic": {"history_audit": "unavailable"},
+                        "authorization_path": reference.get("path"), "next_action": "inspect-evidence",
+                        "deadline_at": deadline.isoformat()}
         summary = workflow.digest(str(contract), repo, inherited_policy=inherited_policy,
                                   expected_sha256=expected_contract_sha256)
         stale_assessment = (summary.get("status") == "failed" and value.get("workflow") == "fix"
@@ -268,13 +317,20 @@ def _step(project, contract, value, host, executable, deadline, *, inherited_pol
             reference = next((row[2].get("slice_failed_check_reservation") for row in reversed(events)
                               if row[2].get("slice_failed_check_reservation") is not None), None)
             if isinstance(reference, dict) and latest.get("status") not in workflow.TERMINAL:
-                pending = load("slice_failed_check_reservation").pending(contract, repo)
-                workflow.require(pending is not None, "Failed-check reservation is not auditable")
-                return {"status": "blocked", "repo": repo, "stage": "slice-check-repair",
-                        "reason": "A failed-check repair is reserved; scoped author dispatch and descendant "
-                                  "containment verification are unavailable",
-                        "reservation_path": pending["path"], "authorization_path": reference["path"],
-                        "deadline_at": deadline.isoformat()}
+                try:
+                    pending = workflow.pending_slice_failed_check(str(contract), repo)
+                except ValueError as error:
+                    if str(error) != "Failed-check reservation with read exclusions requires reconciliation":
+                        raise
+                    return {"status": "blocked", "repo": repo, "stage": "slice-check-repair", "reason": str(error),
+                            "authorization_path": reference.get("path"), "next_action": "inspect-evidence",
+                            "deadline_at": deadline.isoformat()}
+                if pending is not None:
+                    result = load("autonomous_slice_failed_check").advance(project, contract, repo, host, executable,
+                                                                            verify_models=True)
+                    return {"repo": repo, "stage": "slice-check-repair", **result,
+                            "reservation_path": pending["path"], "authorization_path": reference["path"],
+                            "deadline_at": deadline.isoformat()}
         current = summary.get("current_status")
         if current == "verified":
             latest = events[-1][2]
@@ -394,7 +450,10 @@ def _step(project, contract, value, host, executable, deadline, *, inherited_pol
             if not value.get("telemetry_policy", {}).get("agent_implementation_required"):
                 return {"status": "blocked", "repo": repo, "stage": current,
                         "reason": "Autonomous author requires operation-bound implementation policy"}
-            result = implementation.advance(project, contract, repo, host, executable)
+            options = ({"before_dispatch": lambda identifier: author_dispatch(repo, identifier, deadline.isoformat()),
+                        "enforce_deadline": True}
+                       if author_dispatch is not None else {})
+            result = implementation.advance(project, contract, repo, host, executable, **options)
         elif current in {"implemented", "edited-unverified"}:
             if (any(item.get("kind") == "static" for item in value["pre_review_checks"][repo])
                     and not checks_started(contract, value, events, "pre-review")):
@@ -419,7 +478,10 @@ def _step(project, contract, value, host, executable, deadline, *, inherited_pol
                 result = attribute_sliced_failure(project, contract, value, repo, host, executable, "pre-review", result,
                                                   **attribution_hook)
         elif current == "pre-review-passed":
-            result = review.advance(project, contract, repo, host, executable, verify_models=True)
+            options = ({"before_dispatch": lambda identifier: reviewer_dispatch(repo, identifier, deadline.isoformat()),
+                        "enforce_deadline": True}
+                       if reviewer_dispatch is not None else {})
+            result = review.advance(project, contract, repo, host, executable, verify_models=True, **options)
         elif current == "needs-fix" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
             if not value.get("telemetry_policy", {}).get("agent_slice_implementation_required"):
                 return {"status": "blocked", "repo": repo, "stage": current,

@@ -186,7 +186,12 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                                                  "contract_sha256": digest}}
         diagnosis = supervisor.load("status_diagnosis")
         fake_supervisor = SimpleNamespace(load=lambda _: diagnosis, workflow=supervisor.workflow,
-                                          journal=supervisor.journal, runtime=supervisor.runtime)
+                                          journal=supervisor.journal, runtime=supervisor.runtime,
+                                          stopped_attribution_observation=supervisor.stopped_attribution_observation,
+                                          author_observation_request=supervisor.author_observation_request,
+                                          reviewer_observation_request=supervisor.reviewer_observation_request,
+                                          author_handoff_request=supervisor.author_handoff_request,
+                                          reviewer_handoff_request=supervisor.reviewer_handoff_request)
         with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
              patch.object(bootstrap, "status", return_value=recorded) as observe, \
              patch.object(runner, "supervisor_module", return_value=fake_supervisor), \
@@ -946,8 +951,10 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
     def test_conflicting_completed_response_observes_busy_control_lock(self):
         contract = self.project / "plans/.fix-runs/adopted/contract.json"
         operations = contract.parent / "operations"
-        operations.mkdir(parents=True)
-        contract.write_text("{}")
+        operations.mkdir(parents=True, exist_ok=True)
+        value = json.loads(Path(self.contract).read_text())
+        value["run_id"] = contract.parent.name
+        contract.write_text(json.dumps(value))
         recorded = {"contract_path": str(contract), "bootstrap_response": {"status": "completed"}}
         with bootstrap.state.open_directory(operations) as parent:
             descriptor = supervisor.lock_file(parent, "supervisor-control.lock")
@@ -958,6 +965,7 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
             finally:
                 os.close(descriptor)
         self.assertEqual("uncertain", result["status"], result)
+        self.assertIn("controller_observation", result, result)
         self.assertEqual("Supervisor control operation is in progress", result["controller_observation"]["reason"])
         diagnostic = supervisor.load("status_diagnosis").attach(result)["diagnosis"]
         self.assertEqual("observe", diagnostic["next_action"])

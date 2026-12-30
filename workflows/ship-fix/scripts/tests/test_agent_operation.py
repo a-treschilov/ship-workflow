@@ -20,6 +20,52 @@ spec.loader.exec_module(agent_operation)
 
 
 class AgentOperationTests(unittest.TestCase):
+    def test_failed_check_gate_dispatch_requires_auditable_history(self):
+        phase = {"phase": "gate-fix", "slice_id": "a", "repo": "api", "slice_repair_source": {"gate_failure": {}}}
+        contract = {"telemetry_policy": {"agent_slice_implementation_required": True}}
+        task = {"role": "implementer", "contract_path": "/run/contract.json", "contract_sha256": "contract-hash",
+                "phase_start_path": "/run/phase.json", "phase_start_sha256": "phase-hash"}
+        fake_workflow = SimpleNamespace(contract=lambda _: contract, read_policy=Mock(return_value=()),
+                                        validate_history=Mock(side_effect=ValueError("history cannot be audited")))
+        fake_spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _: None))
+        def read(path):
+            return (phase, "phase-hash") if str(path) == task["phase_start_path"] else (contract, "contract-hash")
+        with patch.object(agent_operation.runtime_access.state, "contract_read_policy", return_value=()), \
+             patch.object(agent_operation.runtime_access.state, "guard_excluded_paths"), \
+             patch.object(agent_operation.runtime_access.state, "guarded_exists", return_value=False), \
+             patch.object(agent_operation.runtime_access, "guard"), \
+             patch.object(agent_operation.operation_journal, "read", side_effect=read), \
+             patch.object(agent_operation.importlib.util, "spec_from_file_location", return_value=fake_spec), \
+             patch.object(agent_operation.importlib.util, "module_from_spec", return_value=fake_workflow):
+            with self.assertRaisesRegex(ValueError, "history cannot be audited"):
+                agent_operation.verify_repair_source(task)
+            fake_workflow.validate_history.assert_called_once()
+
+    def test_existing_failed_check_author_operation_requires_valid_start(self):
+        phase = {"phase": "review-fix", "action": "integration-fix", "slice_id": "a", "repo": "api",
+                 "integration_checkpoint_path": "/run/checkpoint.json"}
+        contract = {"telemetry_policy": {"agent_slice_implementation_required": True}}
+        task = {"role": "implementer", "contract_path": "/run/contract.json", "contract_sha256": "contract-hash",
+                "phase_start_path": "/run/phase.json", "phase_start_sha256": "phase-hash"}
+        fake_workflow = SimpleNamespace(contract=lambda _: contract,
+            guarded_load=Mock(side_effect=[{"authorization_path": "/run/auth.json"},
+                                           {"kind": "autonomous-slice-failed-check-v2"}]))
+        fake_spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _: None))
+        verifier = SimpleNamespace(validate_start=Mock(side_effect=ValueError("invalid author start")))
+        def read(path):
+            return (phase, "phase-hash") if str(path) == task["phase_start_path"] else (contract, "contract-hash")
+        with patch.object(agent_operation.runtime_access.state, "contract_read_policy", return_value=()), \
+             patch.object(agent_operation.runtime_access.state, "guard_excluded_paths"), \
+             patch.object(agent_operation.runtime_access.state, "guarded_exists", return_value=False), \
+             patch.object(agent_operation.runtime_access, "guard"), \
+             patch.object(agent_operation.operation_journal, "read", side_effect=read), \
+             patch.object(agent_operation.importlib.util, "spec_from_file_location", return_value=fake_spec), \
+             patch.object(agent_operation.importlib.util, "module_from_spec", return_value=fake_workflow), \
+             patch.object(agent_operation, "load", return_value=verifier):
+            with self.assertRaisesRegex(ValueError, "invalid author start"):
+                agent_operation.verify_repair_source(task)
+        verifier.validate_start.assert_called_once()
+
     def test_changed_task_is_rejected_before_inspecting_its_inputs(self):
         changed = {"cwd": "/excluded"}
         with patch.object(agent_operation.runtime_access, "guard") as guard, \
@@ -35,10 +81,11 @@ class AgentOperationTests(unittest.TestCase):
                 "contract_path": "/run/contract.json", "phase_start_path": "/run/telemetry/review-1-start.json"}
         with patch.object(agent_operation, "load_task", return_value=task), \
              patch.object(agent_operation.operation_journal, "inspect", return_value={"status": "absent"}), \
-             patch.object(agent_operation.operation_journal, "read", return_value=({"repo": "api", "phase": "review"}, "hash")), \
+             patch.object(agent_operation.operation_journal, "read", return_value=({"repo": "api", "phase": "review", "slice_id": "slice-a"}, "hash")), \
              patch.object(agent_operation.operation_journal, "start_worker") as start:
-            with self.assertRaisesRegex(FileNotFoundError, "missing or not executable"):
+            with self.assertRaisesRegex(FileNotFoundError, "missing or not executable") as failure:
                 agent_operation.start(Path("/run/operations"), "review-1")
+            self.assertEqual("slice-a", failure.exception.slice_id)
             start.assert_not_called()
         with patch.object(agent_operation, "load_task", return_value=task), \
              patch.object(agent_operation.operation_journal, "inspect", return_value={"status": "running"}), \

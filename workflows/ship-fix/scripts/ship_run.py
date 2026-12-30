@@ -206,10 +206,15 @@ def bootstrap_module():
     return module
 
 
-def contract_path(text):
+def contract_path(text, *, reject_symlink=False):
     path = Path(text)
     if not path.is_absolute() or path.name != "contract.json" or ".." in path.parts:
         raise ValueError("An absolute contract.json path is required")
+    # A direct command has no independently supplied inherited policy. Do
+    # not follow a contract entry retargeted to a different file before the
+    # controller has established its policy and original selection.
+    if reject_symlink and path.is_symlink():
+        raise ValueError("Symlinked contract requires reconciliation")
     return path.parent.resolve() / path.name
 
 
@@ -261,8 +266,9 @@ def parser():
     for name in ("start", "status", "resume", "stop"):
         description = ("Supply all four original selection and policy options together for bound observation."
                        if name == "status" else
-                       "Supply all four original selection and policy options together to resume a recorded preflight "
-                       "or unavailable pre-review/gates dependency correction."
+                       "Supply all four original selection and policy options together to reobserve a stopped "
+                       "author or reviewer, or continue an eligible recorded correction. Check status for the "
+                       "permitted action; the original deadline and budgets still apply."
                        if name == "resume" else None)
         command = commands.add_parser(name, description=description)
         command.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
@@ -274,7 +280,9 @@ def parser():
             command.add_argument("--controller-config-sha256", help="Original controller configuration SHA-256 retained from start")
             command.add_argument("--repositories", help="Original JSON array of {id,path} objects")
             command.add_argument("--read-policy", help="Original JSON read policy")
-    recovery = commands.add_parser("recover-preflight", help="Record a bounded preflight recheck after an environment correction")
+    recovery = commands.add_parser("recover-preflight", help="Record a bounded preflight recheck after an environment correction",
+                                   description="For an existing controller, supply all four original selection and policy options. "
+                                   "A correction authorizes a recheck, not a pass, and retains the original run and budget.")
     recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--reason", required=True, help="Describe the correction that warrants a recheck")
@@ -283,7 +291,9 @@ def parser():
     recovery.add_argument("--repositories", help="Original JSON array of {id,path} objects")
     recovery.add_argument("--read-policy", help="Original JSON read policy")
     recovery = commands.add_parser("recover", help="Record a bounded recovery after correcting a diagnosed blocker",
-                                   description="Recheck a recorded dependency or retired author or reviewer host executable after a concrete correction.")
+                                   description="Recheck a recorded dependency or retired author or reviewer host executable "
+                                   "after a concrete correction. Existing controllers require all four original selection "
+                                   "and policy options; repeated requests join the recorded recovery when possible.")
     recovery.add_argument("--contract", required=True, help="Absolute path to the prepared contract.json")
     recovery.add_argument("--blocker", required=True, help="Blocker identifier reported by status")
     recovery.add_argument("--reason", required=True, help="Describe the concrete correction")
@@ -745,7 +755,78 @@ def bound_status(contract_text, contract_sha256, config_sha256, repositories_tex
         with bootstrap.state.capture_open(guarded) as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != contract_sha256:
                 raise ValueError("Caller-selected contract changed during observation")
-        return supported_stopped_attribution_action(supported_bound_actions(result), current, supervisor, contract, policies)
+        result = supported_stopped_attribution_action(supported_bound_actions(result), current, supervisor, contract, policies)
+        result = supported_author_observation_action(result, current, supervisor, contract)
+        return supported_reviewer_observation_action(result, current, supervisor, contract)
+
+
+def supported_agent_observation_action(result, current, supervisor, contract, *, reviewer):
+    """Offer bound resume only for the selected operation or confirmed handoff."""
+    controller = current.get("controller_observation", current)
+    if not isinstance(controller, dict):
+        return result
+    saved = selected_controller_status(controller)
+    previous = (supervisor.reviewer_observation_request if reviewer else supervisor.author_observation_request)(saved)
+    diagnostic = result.get("diagnosis")
+    handoff = (supervisor.reviewer_handoff_request if reviewer else supervisor.author_handoff_request)(controller)
+    if (isinstance(handoff, dict) and controller.get("status") in {"stopped", "interrupted"}
+            and isinstance(diagnostic, dict) and not result.get("unresolved_operations")
+            and not any(diagnostic.get(key) for key in ("active_operations", "uncertain_operations", "budget_error",
+                "inspected_live_operations", "operation_error", "operation_binding_error", "deadline_expired",
+                "deadline_error", "deadline_audit_error"))):
+        try:
+            deadline = supervisor.journal.autonomous_deadline(str(contract))
+            value = supervisor.workflow.contract(str(contract))
+            if deadline is not None and supervisor.journal.parse_deadline(handoff["deadline_at"]) == deadline:
+                (supervisor.verify_reviewer_handoff if reviewer else supervisor.verify_author_handoff)(contract, value, handoff)
+                diagnostic["next_action"] = "resume"
+                diagnostic["next_action_reason"] = "Resume after the confirmed " + ("reviewer" if reviewer else "author") + " handoff"
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return result
+    if (not isinstance(previous, dict) or not isinstance(diagnostic, dict) or result.get("unresolved_operations")
+            or controller.get("reason") != "A recorded worker observation requires reconciliation before controller restart"
+            or any(diagnostic.get(key) for key in ("budget_error", "deadline_expired", "deadline_error", "deadline_audit_error",
+                "operation_error", "operation_binding_error"))):
+        return result
+    operations = diagnostic.get("active_operations", []) + diagnostic.get("uncertain_operations", [])
+    def selected(item):
+        if not isinstance(item, dict):
+            return False
+        if any(key in item for key in ("controller_layer", "bootstrap_operation", "controller_contract",
+                                       "controller_contract_sha256")):
+            return False
+        if item.get("operation") == previous["phase_id"]:
+            scope = item.get("scope")
+            return (item.get("kind") in {"phase", "observation"} and isinstance(scope, dict)
+                    and scope.get("stage") == ("review" if reviewer else "implementation") and scope.get("repo") == previous["repo"]
+                    and scope.get("phase_id") == previous["phase_id"])
+        return (item.get("layer") == 0 and item.get("kind") == "observation" and item.get("operation") is None
+                and item.get("observation") == controller.get("observation")
+                and controller.get("observation") == {"status": "unavailable", "possibly_live": True})
+    if not all(selected(item) for item in operations):
+        return result
+    inspected = diagnostic.get("inspected_live_operations", [])
+    if (not isinstance(inspected, list) or any(not isinstance(item, dict) or item.get("operation") != previous["phase_id"]
+            or any(key in item for key in ("controller_layer", "bootstrap_operation", "controller_contract",
+                                           "controller_contract_sha256")) for item in inspected)):
+        return result
+    try:
+        deadline = supervisor.journal.autonomous_deadline(str(contract))
+        if deadline is not None and supervisor.journal.parse_deadline(previous["deadline_at"]) == deadline:
+            diagnostic["next_action"] = "resume"
+            diagnostic["next_action_reason"] = "Resume observation of the original " + ("reviewer" if reviewer else "author") + " operation"
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return result
+
+
+def supported_reviewer_observation_action(result, current, supervisor, contract):
+    return supported_agent_observation_action(result, current, supervisor, contract, reviewer=True)
+
+
+def supported_author_observation_action(result, current, supervisor, contract):
+    return supported_agent_observation_action(result, current, supervisor, contract, reviewer=False)
 
 
 def supported_stopped_attribution_action(result, current, supervisor, contract, policies):
@@ -822,7 +903,7 @@ def supported_bound_actions(result):
         diagnostic["next_action"] = "resume"
         return result
     if (isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume"
-            and result.get("status") == "blocked" and diagnostic.get("stage") in {"pre-review", "gates"}
+            and result.get("status") == "blocked" and diagnostic.get("stage") in {"pre-review", "gates", "scenario-before", "scenario-after"}
             and diagnostic.get("evidence", {}).get("recovery_result", {}).get("status") == "available"):
         return result
     if (isinstance(diagnostic, dict) and diagnostic.get("next_action") == "resume"
@@ -882,11 +963,22 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
         unstarted = (current.get("status") in {"interrupted", "stopped"} and current.get("last_result") is None
                      and current.get("launch_observation", {}).get("status") in {"cancelled", "failed"})
         saved = selected_controller_status(current)
+        if current.get("status") == "interrupted" and isinstance(supervisor.author_handoff_request(current), dict):
+            saved = current["last_result"]
+        if current.get("status") == "interrupted" and isinstance(supervisor.reviewer_handoff_request(current), dict):
+            saved = current["last_result"]
         attribution_resume = supervisor.stopped_attribution_observation(saved) is not None
+        author_resume = isinstance(supervisor.author_observation_request(saved), dict)
+        handoff_resume = isinstance(supervisor.author_handoff_request(saved), dict)
+        reviewer_resume = isinstance(supervisor.reviewer_observation_request(saved), dict)
+        review_handoff_resume = isinstance(supervisor.reviewer_handoff_request(saved), dict)
         host_resume = (isinstance(saved, dict) and saved.get("stage") in {"review", "implementation"}
                        and saved.get("failure") == "pre-intent" and isinstance(saved.get("blocker"), str))
-        if not unstarted and not attribution_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
-                or (saved.get("stage") not in {"preflight", "pre-review", "gates"} and not host_resume)):
+        scenario_resume = (isinstance(saved, dict) and saved.get("stage") in {"scenario-before", "scenario-after"}
+                           and saved.get("reason") == "Declared scenario dependency is unavailable"
+                           and isinstance(saved.get("blocker"), str))
+        if not unstarted and not attribution_resume and not author_resume and not handoff_resume and not reviewer_resume and not review_handoff_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
+                or (saved.get("stage") not in {"preflight", "pre-review", "gates"} and not host_resume and not scenario_resume)):
             return current
         if unstarted:
             saved = None
@@ -895,7 +987,7 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
             status_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-status.json"
             supervisor.runtime.guard(contract, [status_path], inherited_policy=policies, expected_sha256=contract_sha256)
             saved, _ = supervisor.journal.read(status_path)
-            if (not isinstance(saved, dict) or ((attribution_resume or host_resume) and saved != observed)
+            if (not isinstance(saved, dict) or ((attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume) and saved != observed)
                     or any(saved.get(key) != observed.get(key) for key in ("status", "stage", "repo", "phase_id"))):
                 raise ValueError("Controller status changed after observation")
         config_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-config.json"
@@ -989,6 +1081,8 @@ def main(argv=None, *, prepared_callback=None):
                 if args.controller_config_sha256 is not None:
                     diagnosed = supported_bound_actions(diagnosed)
                     diagnosed = supported_stopped_attribution_action(diagnosed, result, supervisor, selected, policies)
+                    diagnosed = supported_author_observation_action(diagnosed, result, supervisor, selected)
+                    diagnosed = supported_reviewer_observation_action(diagnosed, result, supervisor, selected)
                 return diagnosed
         except (OSError, ValueError, TypeError, KeyError) as error:
             return unverified(result, error, diagnosis)
@@ -1117,7 +1211,7 @@ def main(argv=None, *, prepared_callback=None):
             if args.command == "recover-preflight":
                 return bound_recover_preflight(args.contract, args.repo, args.reason, *selected)
             return bound_recover(args.contract, args.blocker, args.reason, *selected)
-    contract = contract_path(args.contract)
+    contract = contract_path(args.contract, reject_symlink=args.command in {"status", "resume", "recover-preflight", "recover"})
     if args.command == "recover":
         return supervisor_module().legacy_dependency_recovery(Path.cwd().resolve(), contract, args.blocker, args.reason)
     if args.command == "recover-preflight":

@@ -258,7 +258,8 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
               deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None, empirical_only=False):
     """Publish a durable direct-check boundary before running any configured command."""
     workflow = workflow_module()
-    with workflow._load_internal("direct_check_boundary").track(contract_path, repo, out_dir, group, workflow=workflow) as boundary:
+    with workflow._load_internal("direct_check_boundary").track(contract_path, repo, out_dir, group, workflow=workflow,
+                                                               slice_id=slice_id) as boundary:
         return _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail,
                           deliverable_manifest=deliverable_manifest, slice_id=slice_id, schedule=schedule,
                           progress=progress, summary=summary, empirical_only=empirical_only, boundary=boundary)
@@ -321,8 +322,8 @@ def _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, sto
         inputs, observed = workflow.before_check_inputs(contract, repo, check, inputs_dir,
                                                         pinned_out_dir=inputs_dir)
         command = workflow.check_command(check)
-        # A returned command leader cannot prove that its descendants exited.
-        # A bound outer guardian may settle the open boundary after group exit.
+        # A bound worker may continue its own check batch after a command returns.
+        # A different writer still needs confirmation that the outer group exited.
         if boundary is not None:
             boundary.unconfirmed = True
         done = (run(check["argv"], cwd=repo_path) if "argv" in check
@@ -402,6 +403,8 @@ def _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, sto
             progress[cid].pop("reason", None)
         if status == "failed" and stop_on_fail:
             break
+    if boundary is not None and getattr(boundary, "bound", False):
+        boundary.unconfirmed = False
     return results
 
 

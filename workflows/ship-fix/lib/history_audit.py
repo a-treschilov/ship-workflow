@@ -51,6 +51,7 @@ class HistoryAuditAccess(NamedTuple):
     scope_amendment: Any
     slice_repair_recovery: Any
     slice_plan_gap_recovery: Any
+    slice_failed_check_recovery: Any
     slicer: Any
     state: Any
     validate_repo_finding_freshness: Any
@@ -191,6 +192,7 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         require=require,
         slice_repair_recovery=slice_repair_recovery,
         slice_plan_gap_recovery=slice_plan_gap_recovery,
+        slice_failed_check_recovery=access.slice_failed_check_recovery,
         validate_repo_finding_freshness=validate_repo_finding_freshness,
         validate_repo_partial_retry=validate_repo_partial_retry)
     verified_seals = repo_history.audit_recovery_seals(contract_file, value, repo, events, access=recovery_audit,

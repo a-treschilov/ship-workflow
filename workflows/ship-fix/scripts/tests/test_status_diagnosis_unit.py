@@ -14,6 +14,35 @@ spec.loader.exec_module(diagnosis)
 
 
 class StatusDiagnosisTests(unittest.TestCase):
+    def test_missing_host_blocker_preserves_selected_operation_and_path(self):
+        supervisor_spec = importlib.util.spec_from_file_location("host_blocker_subject", path.with_name("autonomous_supervisor.py"))
+        supervisor = importlib.util.module_from_spec(supervisor_spec)
+        supervisor_spec.loader.exec_module(supervisor)
+        error = FileNotFoundError(2, "Selected host executable is missing or not executable", "/project/codex")
+        error.phase_id, error.repo, error.phase = "author-1", "api", "implement"
+        result = diagnosis.attach(supervisor.missing_host_blocker(error))["diagnosis"]
+        self.assertEqual(("agent-dispatch", "api", "author-1"),
+                         (result["stage"], result["repo"], result["operation"]))
+        self.assertEqual({"executable": "/project/codex", "condition": "missing-or-not-executable", "phase": "implement"},
+                         result["evidence"]["diagnostic"])
+        self.assertEqual("inspect-evidence", result["next_action"])
+        error.slice_id = "slice-a"
+        result = diagnosis.attach(supervisor.missing_host_blocker(error))["diagnosis"]
+        self.assertEqual(("agent-dispatch", "slice-a"), (result["stage"], result["slice_id"]))
+
+    def test_failed_check_author_exhaustion_preserves_scope_budget_and_evidence(self):
+        record = {"status": "blocked", "stage": "slice-check-repair", "repo": "api", "slice_id": "a",
+                  "phase_id": "author-2", "reason": "Failed-check technical retry budget exhausted",
+                  "failure": "pre-intent", "diagnostic_path": "/run/worker-stderr",
+                  "evidence_paths": {"retirement": "/run/retired.json", "supporting": ["/run/retired.json"]},
+                  "technical_retries_used": 2, "technical_retries_limit": 2, "next_action": "inspect-evidence"}
+        observed = diagnosis.attach(record)["diagnosis"]
+        self.assertEqual(("slice-check-repair", "api", "a", "author-2"),
+                         tuple(observed[key] for key in ("stage", "repo", "slice_id", "operation")))
+        self.assertEqual({"used": 2, "limit": 2, "remaining": 0}, observed["budgets"]["technical_retries"])
+        self.assertEqual("/run/worker-stderr", observed["evidence"]["diagnostic_path"])
+        self.assertEqual("inspect-evidence", observed["next_action"])
+
     def test_stopped_attribution_never_recommends_unbound_resume(self):
         prior = {"status": "running", "stage": "slice-check-attribution", "phase_id": "attribution",
                  "observation_only": True, "observation": {"status": "running"}}
@@ -893,8 +922,7 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual(budget, diagnosis.attach(record)["diagnosis"]["budgets"]["review_fix"])
         record["precheck"] = record["precheck"]["budget"]
         record["precheck"].update(reserved_passes=True, historical_used_passes=-1, cumulative_used_passes="3")
-        self.assertEqual({"used": 1, "limit": 3, "remaining": 1},
-                         diagnosis.attach(record)["diagnosis"]["budgets"]["review_fix"])
+        self.assertNotIn("review_fix", diagnosis.attach(record)["diagnosis"]["budgets"])
 
     def test_blocker_requires_inspection_and_bootstrap_interruption_repeats_auto(self):
         self.assertEqual("inspect-evidence", diagnosis.describe({"status": "blocked"})["next_action"])
@@ -920,6 +948,33 @@ class StatusDiagnosisTests(unittest.TestCase):
         self.assertEqual(4, result["budgets"]["slice_review_fix"]["remaining"])
         self.assertEqual(3, result["budgets"]["slice_review_fix"]["cumulative_used"])
         workflow.review_budget_status.assert_any_call("/run/contract.json", "api", slice_id="part")
+
+    def test_inconsistent_repair_budget_is_not_reported_as_available(self):
+        invalid = {"status": "valid", "used_passes": 2, "limit": 2, "remaining_passes": 1,
+                   "gate_fix_budget": {"cumulative_used_attempts": 0, "limit": 2, "remaining_attempts": 2}}
+        result = {"status": "blocked", "repo": "api", "precheck": invalid}
+        self.assertNotIn("review_fix", diagnosis.recorded_budgets(result))
+        workflow = Mock()
+        workflow.review_budget_status.return_value = invalid
+        observed = diagnosis.attach_budget(result, "/run/contract.json", workflow)["diagnosis"]
+        self.assertNotIn("review_fix", observed["budgets"])
+        self.assertNotIn("gate_fix", observed["budgets"])
+        self.assertEqual("inspect-evidence", observed["next_action"])
+        self.assertIn("inconsistent", observed["budget_error"])
+
+        valid = {"status": "valid", "used_passes": 0, "limit": 2, "remaining_passes": 2,
+                 "gate_fix_budget": {"cumulative_used_attempts": 2, "limit": 2, "remaining_attempts": 1}}
+        workflow.review_budget_status.return_value = valid
+        observed = diagnosis.attach_budget({"status": "blocked", "repo": "api", "precheck": valid},
+                                           "/run/contract.json", workflow)["diagnosis"]
+        self.assertNotIn("gate_fix", observed["budgets"])
+        self.assertEqual("inspect-evidence", observed["next_action"])
+        self.assertIn("Gate repair budget counters", observed["budget_error"])
+        completed = diagnosis.attach_budget({"status": "completed", "repo": "api"},
+                                            "/run/contract.json", workflow)
+        self.assertEqual("uncertain", completed["status"])
+        self.assertEqual("completed", completed["recorded_status"])
+        self.assertEqual("inspect-evidence", completed["diagnosis"]["next_action"])
 
     def test_unavailable_budget_does_not_offer_new_work(self):
         journal, runtime, workflow = Mock(), Mock(), Mock()

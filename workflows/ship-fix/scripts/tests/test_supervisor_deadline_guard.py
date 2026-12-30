@@ -38,10 +38,46 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
             return popen(argv, *args, **kwargs)
         with patch.object(supervisor, "datetime", Clock), \
              patch.object(supervisor.subprocess, "Popen", side_effect=prevent_controller):
-            with self.assertRaisesRegex(ValueError, "deadline reached before controller launch"):
-                supervisor.start(self.project, self.contract, "codex", str(self.executable))
+            result = supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        self.assertEqual("uncertain", result["status"], result)
+        self.assertIn("deadline reached before controller launch", result["reason"])
+        self.assertTrue(result["reconciliation_required"])
         self.assertEqual([], launched)
         self.assertFalse((operations / "supervisor-status.json").exists())
+
+    def test_controller_deadline_is_rechecked_after_launch_reservation(self):
+        self.ready()
+        reserved = [False]
+        real_datetime = datetime
+        class Clock(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = real_datetime.now(tz)
+                return current + timedelta(days=2) if reserved[0] else current
+        real_load = supervisor.load
+        def load_with_clock(name):
+            module = real_load(name)
+            if name == "controller_launch_fence":
+                reserve = module.reserve
+                def reserve_then_expire(*args, **kwargs):
+                    result = reserve(*args, **kwargs)
+                    reserved[0] = True
+                    return result
+                module.reserve = reserve_then_expire
+            return module
+        popen = subprocess.Popen
+        launched = []
+        def prevent_controller(argv, *args, **kwargs):
+            if "--worker" in argv and any(str(item).endswith("autonomous_supervisor.py") for item in argv):
+                launched.append(argv)
+                raise AssertionError("Controller was launched after its deadline")
+            return popen(argv, *args, **kwargs)
+        with patch.object(supervisor, "datetime", Clock), patch.object(supervisor, "load", side_effect=load_with_clock), \
+             patch.object(supervisor.subprocess, "Popen", side_effect=prevent_controller):
+            with self.assertRaisesRegex(ValueError, "deadline reached before controller launch"):
+                supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        self.assertTrue(reserved[0])
+        self.assertEqual([], launched)
 
     def test_hash_is_sent_to_guards_without_inherited_exclusions(self):
         operations = self.run / "operations"
@@ -117,6 +153,21 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
         controller = supervisor
         guard_path = None
         policy_observations = self.project / "controller-inherited-policies.jsonl"
+        if action in {"guard-cap", "guard-cap-resume", "guard-cap-race"}:
+            isolated = self.root / "isolated-pre-dispatch-workflow"
+            shutil.copytree(source, isolated, ignore=shutil.ignore_patterns("__pycache__"))
+            module_path = isolated / "lib/autonomous_supervisor.py"
+            content = module_path.read_text()
+            marker = '                        result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"],'
+            self.assertEqual(1, content.count(marker))
+            hook = ('                        child = subprocess.Popen([sys.executable, "-c", ' + repr(child) + '])\n'
+                    '                        Path(' + repr(str(child_pid)) + ').write_text(str(child.pid))\n'
+                    '                        Path(' + repr(str(started)) + ').touch()\n'
+                    '                        time.sleep(120)\n')
+            module_path.write_text(content.replace(marker, hook + marker))
+            spec = importlib.util.spec_from_file_location("ship_test_pre_dispatch_supervisor", module_path)
+            controller = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(controller)
         if getattr(self, "inherited_guard_test", False):
             isolated = self.root / "isolated-policy-workflow"
             shutil.copytree(source, isolated, ignore=shutil.ignore_patterns("__pycache__"))
@@ -222,6 +273,9 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
                 if action == "guard-freeze-stop":
                     self.assertEqual("stopping", controller.stop(self.contract)["status"])
                 if action in {"guard-cap-resume", "guard-cap-race"} and number == 0:
+                    first_child_pid = int(child_pid.read_text())
+                    original_config_sha = launched["controller_config_sha256"]
+                    original_deadline = launched["deadline_at"]
                     recorded = self.run / "operations/supervisor-guard-recovery/attempt-1.json"
                     if action == "guard-cap-resume":
                         while not recorded.exists() and time.monotonic() < deadline:
@@ -232,9 +286,15 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
                         time.sleep(.05)
                     self.assertEqual("stopped", controller.status(self.contract)["status"])
                     self.assertTrue(recorded.exists())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(first_child_pid, 0)
                     started.unlink()
-                    launched = controller.start(self.project, self.contract, "codex", str(self.executable))
+                    launched = controller.start(self.project, self.contract, "codex", str(self.executable),
+                        expected_contract_sha256=workflow.sha(self.contract),
+                        expected_config_sha256=original_config_sha)
                     self.assertEqual("running", launched["status"])
+                    self.assertEqual(original_config_sha, launched["controller_config_sha256"])
+                    self.assertEqual(original_deadline, launched["deadline_at"])
                     while not started.exists() and time.monotonic() < deadline:
                         time.sleep(.05)
                     self.assertTrue(started.exists())
@@ -263,7 +323,9 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
         status = {}
         while time.monotonic() < deadline:
             status = controller.status(self.contract)
-            if status.get("status") in {"blocked", "stopped", "interrupted"}:
+            if (status.get("status") in {"blocked", "stopped", "interrupted"}
+                    or (status.get("status") == "uncertain"
+                        and status.get("recorded_status") in {"blocked", "stopped"})):
                 break
             time.sleep(.05)
         else:
@@ -276,6 +338,11 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
                     "guard-freeze-stop": "stopped", "guard-freeze-deadline": "blocked",
                     "anchor-crash": "blocked",
                     "guard-rearm-fail": "blocked"}[action]
+        if status.get("status") == "uncertain":
+            self.assertEqual(expected, status.get("recorded_status"), status)
+            self.assertTrue(status.get("reconciliation_required"), status)
+            self.assertEqual("observe", status.get("next_action"), status)
+            status = status["last_result"]
         self.assertEqual(expected, status.get("status"), {"status": status, "diagnostic": diagnostic.read_text() if diagnostic.exists() else ""})
         if action.startswith("deadline") or action in {"guard-crash", "guard-freeze-deadline"}:
             self.assertEqual("Autonomous deadline reached", status.get("reason"))
@@ -383,9 +450,11 @@ class SupervisorDeadlineGuardTests(AutonomousScheduleFixture, unittest.TestCase)
         self.assertFalse(thread.is_alive())
         self.assertEqual([], errors)
         popen.assert_not_called()
-        self.assertEqual("uncertain", results[0]["status"])
-        self.assertTrue(results[0]["reconciliation_required"])
-        self.assertEqual("uncertain", supervisor.status(self.contract)["status"])
+        self.assertEqual("stopped", results[0]["status"], results[0])
+        self.assertEqual("Stop requested before controller creation", results[0]["reason"])
+        status = supervisor.status(self.contract)
+        self.assertEqual(("stopped", "pre-start", "start"),
+                         (status["status"], status["stage"], status["next_action"]))
         self.assertTrue((self.run / "operations/supervisor-stop.json").exists())
         self.assertFalse((self.run / "operations/supervisor-config.json").exists())
         self.assertEqual("pre-review-passed", workflow.history(self.run / "api")[-1][2]["status"])

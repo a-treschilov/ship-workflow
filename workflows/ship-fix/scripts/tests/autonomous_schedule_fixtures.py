@@ -648,11 +648,17 @@ class AutonomousScheduleFixture(LifecycleFixture):
         outcome = {}
         while time.monotonic() < deadline:
             outcome = supervisor.status(contract)
-            if outcome["status"] in {"blocked", "completed"}:
+            if (outcome["status"] in {"blocked", "completed"} or
+                    (outcome["status"] == "uncertain" and outcome.get("recorded_status") == "blocked")):
                 break
             time.sleep(.05)
         if getattr(self, "overwrite_protected", False):
+            if outcome["status"] == "uncertain":
+                self.assertTrue(outcome.get("reconciliation_required"), outcome)
+                self.assertEqual("observe", outcome.get("next_action"), outcome)
+                outcome = outcome["last_result"]
             self.assertEqual("blocked", outcome["status"], outcome)
+            self.assertFalse((run / "completion.json").exists())
             return
         self.assertEqual("completed", outcome["status"], outcome)
         self.assertEqual("after\n", self.source.read_text())

@@ -1,6 +1,7 @@
 """Exercise durable operation records with real processes and concurrent callers."""
 
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -28,6 +29,35 @@ class OperationJournalTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
+
+    def test_interrupted_exit_observation_guards_only_files_it_reads(self):
+        identifier = "guarded-observation"
+        intent = self.root / (identifier + "-intent.json")
+        process = self.root / (identifier + "-process.json")
+        journal.publish(intent, {"schema_version": 1, "id": identifier})
+        intent_sha = journal.read(intent)[1]
+        journal.publish(process, {"schema_version": 1, "id": identifier, "group": 123,
+                                  "intent_sha256": intent_sha})
+        process_sha = journal.read(process)[1]
+        journal.publish(self.root / (identifier + "-process-end.json"),
+                        {"schema_version": 1, "id": identifier, "group": 123, "start_sha256": process_sha})
+        def guard(name):
+            if name.endswith("-stdout"):
+                raise ValueError("excluded output")
+        observed = journal.inspect(self.root, identifier, guard=guard)
+        self.assertEqual("exited", observed["process"]["status"])
+        stdout, stderr = self.root / (identifier + "-stdout"), self.root / (identifier + "-stderr")
+        stdout.write_bytes(b"output")
+        stderr.write_bytes(b"")
+        journal.publish(self.root / (identifier + "-result.json"),
+                        {"schema_version": 1, "id": identifier, "intent_sha256": intent_sha,
+                         "stdout_sha256": hashlib.sha256(b"output").hexdigest(),
+                         "stderr_sha256": hashlib.sha256(b"").hexdigest()})
+        with self.assertRaisesRegex(ValueError, "excluded output"):
+            journal.inspect(self.root, identifier, guard=guard)
+        with self.assertRaisesRegex(ValueError, "excluded result"):
+            journal.inspect(self.root, identifier, guard=lambda name: (_ for _ in ()).throw(ValueError("excluded result"))
+                            if name.endswith("-result.json") else None)
 
     def test_publication_rechecks_deadline_after_temporary_file_is_synced(self):
         destination = self.root / "authorization.json"

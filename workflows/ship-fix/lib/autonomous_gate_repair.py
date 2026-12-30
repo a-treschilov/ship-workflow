@@ -452,11 +452,13 @@ def _advance(project, contract, value, repo, host, executable, verify_models, ki
             draft, matrix = handoff_paths(contract, evidence, handoff)
             checkpoint = author_dir / "checkpoint.json"
             runtime.guard(contract, [checkpoint])
-            implementation.publish_once(contract, checkpoint, response.gate_checkpoint(identifier, observation["agent"]["session_id"],
-                draft, task_path, matrix, hash_file=journal.file_sha256))
-            outcome = "passed"
-        except (ValueError, KeyError, TypeError):
+            checkpoint_value = response.gate_checkpoint(identifier, observation["agent"]["session_id"],
+                draft, task_path, matrix, hash_file=journal.file_sha256)
+        except (ValueError, KeyError, TypeError, FileNotFoundError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         recorded = phase.finish(project, contract, identifier, status=outcome,
                                 checkpoint_path=str(checkpoint) if outcome == "passed" else None)
         if recorded["status"] != "recorded":

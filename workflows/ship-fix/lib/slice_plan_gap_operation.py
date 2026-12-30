@@ -18,8 +18,10 @@ def verify(contract_path, value, repo, slice_id, checkpoint_path, checkpoint_sha
     """Verify operation identity and handoff; callers must separately audit source and evidence."""
     contract, root = Path(contract_path), Path(contract_path).parent
     identifier = start.get("phase_id") if isinstance(start, dict) else None
-    workflow.require(isinstance(identifier, str) and re.fullmatch(
-        r"auto-slice-plan-gap-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", identifier), "Invalid slice plan-gap phase")
+    failed_check = auth.get("kind") == "autonomous-slice-failed-check-v2"
+    pattern = (r"auto-slice-failed-check-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?" if failed_check else
+               r"auto-slice-plan-gap-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?")
+    workflow.require(isinstance(identifier, str) and re.fullmatch(pattern, identifier), "Invalid slice integration phase")
     start_path = root / "telemetry" / (identifier + "-start.json")
     task_path = Path(task_path)
     workflow.require(task_path == root / "tasks" / (identifier + ".json"), "Invalid slice plan-gap task path")
@@ -56,9 +58,14 @@ def verify(contract_path, value, repo, slice_id, checkpoint_path, checkpoint_sha
     workflow.require(history and isinstance(history[0][2].get("implementation_phase_id"), str),
                      "Slice plan-gap has no original author operation")
     original = agent.load_task(root / "operations", history[0][2]["implementation_phase_id"], check_live_role=False)
-    assessment = workflow.guarded_load(auth["assessment_path"], value)
-    prefix = load("slice_plan_gap_dispatch").bound_prompt(value, repo, slice_id, task_path, checkpoint_path,
-        checkpoint_sha, checkpoint, auth, assessment, workflow=workflow)
+    if failed_check:
+        attribution = workflow.guarded_load(auth["attribution_path"], value)
+        prefix = load("slice_failed_check_dispatch").bound_prompt(value, repo, slice_id, task_path, checkpoint_path,
+            checkpoint_sha, checkpoint, auth, attribution, workflow=workflow)
+    else:
+        assessment = workflow.guarded_load(auth["assessment_path"], value)
+        prefix = load("slice_plan_gap_dispatch").bound_prompt(value, repo, slice_id, task_path, checkpoint_path,
+            checkpoint_sha, checkpoint, auth, assessment, workflow=workflow)
     workflow.require(operation.get("role") == original.get("role") == "implementer"
                      and operation.get("host") == original.get("host")
                      and operation.get("role_sha256") == original.get("role_sha256")
@@ -118,12 +125,12 @@ def verify_scoped_sources(contract_path, value, repo, checkpoint, start, end, fi
 
 
 def verify_full_sources(contract_path, value, repo, slice_id, identifier, checkpoint_sha, start, end, final,
-                        touched, write_scope, *, workflow):
+                        touched, write_scope, *, workflow, end_inventory_field="slice_plan_gap_end_inventory"):
     """Reject every unregistered change observed across the whole permitted phase inventory."""
     contract = Path(contract_path)
     start_non_git = start.get("slice_integration_inventory")
     start_git = start.get("slice_git_integration_inventory")
-    ending = end.get("slice_plan_gap_end_inventory")
+    ending = end.get(end_inventory_field)
     workflow.require((start_non_git is None) != (start_git is None) and isinstance(ending, dict)
                      and set(ending) == {"kind", "observation"}, "Slice plan-gap full source observations are missing")
     scope = load("slice_repo_scope_reconciliation")

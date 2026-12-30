@@ -653,12 +653,28 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
                   "control_device": control.st_dev, "control_inode": control.st_ino}
         gates.journal.publish(operations / "supervisor-config.json", config)
         gates.journal.publish(operations / "supervisor-status.json", {**failed, "repo": "api", "stage": "preflight"})
+        protected = [operations / "supervisor-config.json", operations / "scheduler-start.json",
+                     operations / (failed["phase_id"] + "-worker-request.json"),
+                     self.run / "telemetry" / (failed["phase_id"] + "-end.json")]
+        original = {path: path.read_bytes() for path in protected}
         marker.touch()
         selected = workflow.sha(self.contract)
         configuration = workflow.sha(operations / "supervisor-config.json")
         result = supervisor.bound_preflight_recovery(self.project, self.contract, "api", "Fixed the environment",
             inherited_policy=(), expected_contract_sha256=selected, expected_config_sha256=configuration)
         self.assertEqual("recorded", result["status"], result)
+        selection = ["--contract", self.contract, "--contract-sha256", selected,
+                     "--controller-config-sha256", configuration,
+                     "--repositories", json.dumps([{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]),
+                     "--read-policy", json.dumps({"read_excludes": self.c.get("read_excludes", {}),
+                                                 "inherited_read_policy": self.c.get("inherited_read_policy")})]
+        recover = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "recover-preflight",
+                   "--repo", "api", "--reason", "Fixed the environment", *selection]
+        joined = subprocess.run(recover, cwd=self.project, capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, joined.returncode, joined.stderr)
+        joined_result = json.loads(joined.stdout)
+        self.assertEqual("recorded", joined_result["status"], joined_result)
+        self.assertEqual(result["recovery_path"], joined_result["recovery_path"])
         excluded = ((str(self.run), ("operations/" + failed["phase_id"] + "-stdout",)),)
         saved = json.loads((operations / "supervisor-status.json").read_text())
         with workflow.state.controller_binding.scope(self.contract, excluded, selected), \
@@ -669,12 +685,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("uncertain", refused["status"], refused)
         self.assertIn("read_excludes", refused["reason"])
         self.assertFalse(any(call.args[1] == failed["phase_id"] for call in inspect.call_args_list))
-        resume = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
-                  "--contract", self.contract, "--contract-sha256", selected,
-                  "--controller-config-sha256", configuration,
-                  "--repositories", json.dumps([{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]),
-                  "--read-policy", json.dumps({"read_excludes": self.c.get("read_excludes", {}),
-                                              "inherited_read_policy": self.c.get("inherited_read_policy")})]
+        resume = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume", *selection]
         resumed = subprocess.run(resume, cwd=self.project, capture_output=True, text=True, timeout=60)
         self.assertEqual(0, resumed.returncode, resumed.stderr)
         self.assertEqual("running", json.loads(resumed.stdout)["status"], resumed.stdout)
@@ -687,6 +698,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
             else:
                 self.fail("Historical controller did not recheck preflight")
             self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+            self.assertEqual(original, {path: path.read_bytes() for path in protected})
         finally:
             supervisor.stop(self.contract)
             until = time.monotonic() + 30
@@ -911,6 +923,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         outcome = self.finish_pre_review()
         self.assertEqual("blocked", outcome["status"])
         self.assertEqual("failed", outcome["phase_status"])
+        self.assertEqual((0, 0), (outcome["technical_retries_used"], outcome["technical_retries_limit"]))
         self.assertEqual("failed", json.loads(Path(outcome["evidence_paths"]["early.tests"]).read_text())["status"])
         self.assertEqual(["early.tests"], [failure["id"] for failure in outcome["repairable_failures"]])
         self.assertEqual(outcome["evidence_paths"]["early.tests"], outcome["repairable_failures"][0]["path"])
@@ -1079,6 +1092,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         result = self.finish()
         self.assertEqual("blocked", result["status"])
         self.assertEqual("failed", result["phase_status"])
+        self.assertEqual((0, 0), (result["technical_retries_used"], result["technical_retries_limit"]))
         failed_evidence = Path(result["evidence_paths"]["gate.tests"])
         self.assertEqual("failed", json.loads(failed_evidence.read_text())["status"])
         self.assertEqual("reviewed", workflow.history(self.run / "api")[-1][2]["status"])
@@ -2298,7 +2312,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         code = "import pathlib,sys; sys.exit(0 if pathlib.Path(" + repr(str(marker)) + ").exists() else 7)"
         self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
                               "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
-                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 0,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3, "technical_retries": 2,
                               "recovery_retries": 2, "deadline_seconds": 86400}
         self.c["required_gates"]["api"][0]["recovery_probe"] = {
             "argv": [sys.executable, "-I", "-B", "-c", code], "unavailable_exit_code": 7}
@@ -2310,6 +2324,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         deadline = gates.load("autonomous_schedule").binding(Path(self.contract), self.c, datetime.now(timezone.utc))
         failed = self.finish()
         self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        self.assertEqual((0, 2), (failed["technical_retries_used"], failed["technical_retries_limit"]))
         diagnosis = gates.load("status_diagnosis")
         diagnose = lambda: diagnosis.attach_budget({**failed, "repo": "api"}, self.contract, gates.workflow,
                                                     gates.journal, gates.runtime)["diagnosis"]
@@ -2341,6 +2356,7 @@ class AutonomousGateTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual({"used": 2, "limit": 2, "remaining": 0}, diagnose()["budgets"]["recovery_retries"])
         completed = self.finish()
         self.assertEqual("gates-passed", completed["status"], completed)
+        self.assertEqual((0, 2), (completed["technical_retries_used"], completed["technical_retries_limit"]))
         state = workflow.history(self.run / "api")[-1][2]
         self.assertEqual(recovery["recovery_path"], state["gate_retry"]["recovery_requests"][failed["phase_id"]])
         self.assertIn(recovery["result_path"], state["artifact_hashes"])

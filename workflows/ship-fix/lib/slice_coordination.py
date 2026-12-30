@@ -53,6 +53,9 @@ class SliceCoordinationAccess(NamedTuple):
     verify_autonomous_plan_gap_authorization: Any
     verify_slice_plan_gap_checkpoint: Any
     verify_slice_plan_gap_edits: Any
+    verify_failed_check_authorization: Any
+    verify_failed_check_checkpoint: Any
+    verify_failed_check_edits: Any
 
 
 def integration_resume(value, repo, run, authorization, start, events, slice_id, *, access):
@@ -175,8 +178,10 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
     mode = checkpoint.get("mode")
     require(mode in {"repair", "dependency-recheck"}, "Invalid integration mode")
     plan_gap = authorization.get("kind") == "autonomous-slice-plan-gap-v1"
+    failed_check = authorization.get("kind") == "autonomous-slice-failed-check-v2"
     plan_seals = []
-    allowed = authorization.get("edit_paths", {}).get(slice_id, [])
+    allowed = (authorization.get("write_scopes", {}).get(slice_id, []) if failed_check else
+               authorization.get("edit_paths", {}).get(slice_id, []))
     if plan_gap:
         verified = access.verify_autonomous_plan_gap_authorization(contract_path, repo, authorization_path,
                                                                     checkpoint["authorization_sha256"])
@@ -199,6 +204,27 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
                 gap_final = manifest(value, repo, gap_request["source_manifest"])
             allowed, plan_seals = access.verify_slice_plan_gap_edits(contract_path, value, repo, slice_id,
                 gap_previous_path, gap_previous, gap_request, gap_final)
+    if failed_check:
+        verified_auth = access.verify_failed_check_authorization(contract_path, repo, authorization_path,
+                                                                  checkpoint["authorization_sha256"])
+        verified_checkpoint = access.verify_failed_check_checkpoint(contract_path, repo, slice_id, path, sha(path))
+        require(verified_auth == authorization and verified_checkpoint == checkpoint
+                and checkpoint["user_authorization"] == authorization["user_authorization"],
+                "Failed-check integration authorization differs")
+        if mode == "repair":
+            entering_failed = previous.get("integration_path") != str(path) or previous.get("status") == "accepted"
+            if entering_failed:
+                origin_path, origin_event, repair, repair_source = events[-1][1], events[-1][2], request, final
+            else:
+                matches = [index for index, (_, _, event) in enumerate(events)
+                           if event.get("integration_path") == str(path) and event.get("status") == "edited-unverified"
+                           and event.get("action") == "integration-fix"]
+                require(len(matches) == 1 and matches[0] > 0, "Failed-check repair event is missing")
+                index = matches[0]
+                origin_path, origin_event, repair = events[index - 1][1], events[index - 1][2], events[index][2]
+                repair_source = manifest(value, repo, repair["source_manifest"])
+            allowed, plan_seals = access.verify_failed_check_edits(contract_path, value, repo, slice_id,
+                origin_path, origin_event, repair, repair_source)
     write_scope = items[slice_id]["write_scope"]
     require(isinstance(allowed, list) and all(in_scope(name, write_scope, names) for name in allowed),
             "Invalid authorized integration paths")
@@ -219,7 +245,7 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
         require(verified_auth == authorization and checkpoint["user_authorization"] == authorization["user_authorization"],
                 "Autonomous integration authorization differs")
         approved = timestamp(authorization.get("at"))
-    elif plan_gap:
+    elif plan_gap or failed_check:
         approved = timestamp(authorization.get("at"))
     else:
         approved = timestamp(authorization.get("approved_at"))
@@ -250,10 +276,15 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
                     ("previous_state_path", "previous_state_sha256", "author_agent_id", "slice_id", "mode")),
                 "Resume cannot replace the original integration anchor")
     entering = previous.get("integration_path") != str(path) or previous.get("status") == "accepted"
-    dependency_gate = (plan_gap and mode == "dependency-recheck" and
+    dependency_gate = ((plan_gap or failed_check) and mode == "dependency-recheck" and
         ((entering and request.get("status") == "edited-unverified" and request.get("action") == "gate-fix")
          or any(event.get("integration_path") == str(path) and event.get("status") == "edited-unverified"
                 and event.get("action") == "gate-fix" for _, _, event in events)))
+    dependency_review = (failed_check and mode == "dependency-recheck" and not entering and
+        ((previous.get("status") == "needs-fix" and request.get("status") == "edited-unverified"
+          and request.get("action") == "review-fix")
+         or any(event.get("integration_path") == str(path) and event.get("status") == "edited-unverified"
+                and event.get("action") == "review-fix" for _, _, event in events)))
     if entering:
         require((resumed is not None and resumed[0] == str(events[-1][1])) or str(anchor) == str(events[-1][1]),
                 "Integration checkpoint must bind the immediately preceding state")
@@ -281,9 +312,9 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
     supplemental_seals = list(plan_seals)
     desired = set(request.get("touched", previous["touched"]))
     if names.keys(desired) - names.keys(anchored["touched"]):
-        require((authorization.get("kind") == "autonomous-slice-repo-review-v1" or plan_gap) and mode == "repair",
+        require((authorization.get("kind") == "autonomous-slice-repo-review-v1" or plan_gap or failed_check) and mode == "repair",
                 "Only an autonomous repair may reconcile additional paths")
-        if plan_gap:
+        if plan_gap or failed_check:
             require(names.keys(desired) - names.keys(anchored["touched"]) <= names.keys(allowed),
                     "Plan-gap touched scope includes unverified paths")
         elif entering:
@@ -296,7 +327,7 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
             index = matches[0]
             origin_path, origin_event, repair = events[index - 1][1], events[index - 1][2], events[index][2]
             repair_source = manifest(value, repo, repair["source_manifest"])
-        if not plan_gap:
+        if not plan_gap and not failed_check:
             extra, supplemental_seals = access.verify_autonomous_reconciliation(
                 contract_path, value, repo, slice_id, path, checkpoint, origin_path, origin_event, repair, repair_source)
             require(names.keys(desired) - names.keys(anchored["touched"]) <= names.keys(extra),
@@ -305,7 +336,7 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
     require(names.keys(previous["touched"]) <= names.keys(desired) <= names.keys(previous["touched"]) | names.keys(allowed),
             "Integration checkpoint cannot expand the slice touched scope")
     require(own_changes <= names.keys(allowed) if mode == "repair" else
-            own_changes <= names.keys(anchored["touched"]) if dependency_gate else not own_changes,
+            own_changes <= names.keys(anchored["touched"]) if dependency_gate or dependency_review else not own_changes,
             "Source changed outside the authorized integration edits")
     foreign = set()
     sealed = [str(path), str(authorization_path), str(anchor), str(start_path), str(auth_start_path), *resume_seals,
@@ -363,7 +394,8 @@ def integration_checkpoint(value, repo, contract_path, plan, items, slice_id, pr
             foreign.add(key)
         sealed.append(authorization["start_manifest_path"])
     base = manifest(value, repo, anchored["base_manifest"])
-    if authorization.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+    if authorization.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1",
+                                     "autonomous-slice-failed-check-v2"}:
         reviewed = guarded_load(absolute_file(authorization["previous_state_path"], value), value)
         for key in names.keys(reviewed.get("source_scope", [])):
             if target_path(key) or key in foreign:

@@ -111,7 +111,8 @@ def validate(contract, value, repo, slice_id, identifier, checkpoint_path, check
                          workflow=workflow, journal=journal, agent=agent, live=live):
         raise ValueError("Slice plan-gap launch retry evidence changed")
     if live:
-        status = agent.inspect(Path(contract).parent / "operations", identifier).get("status")
+        status = agent.inspect(Path(contract).parent / "operations", identifier,
+                               read_policy=lambda _: workflow.read_policy(value)).get("status")
         if status == "running":
             raise BlockingIOError("Slice plan-gap worker lock is busy")
         if status != "absent":

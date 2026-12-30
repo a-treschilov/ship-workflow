@@ -20,6 +20,21 @@ from autonomous_schedule_fixtures import supervisor
 
 
 class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
+    def test_restricted_pending_failed_check_never_loads_unsupported_verifier(self):
+        value = {"slice_schedules": {"api": {}}, "_read_policy": (("/private", ("file",)),)}
+        reservation = {"path": "/run/auth.json", "sha256": "sha"}
+        rows = [(1, Path("/run/api/state-1.json"), {"status": "implemented", "slice_failed_check_reservation": reservation})]
+        with patch.object(workflow, "contract", return_value=value), patch.object(workflow, "history", return_value=rows), \
+             patch.object(workflow, "_load_internal", side_effect=AssertionError("restricted verifier was loaded")) as load:
+            with self.assertRaisesRegex(ValueError, "read exclusions"):
+                workflow.pending_slice_failed_check("/run/contract.json", "api")
+            rows[-1][2]["slice_failed_check_recovery_path"] = "/run/recovery.json"
+            with self.assertRaisesRegex(ValueError, "read exclusions"):
+                workflow.pending_slice_failed_check("/run/contract.json", "api")
+            rows[-1][2]["status"] = "blocked"
+            self.assertIsNone(workflow.pending_slice_failed_check("/run/contract.json", "api"))
+            load.assert_not_called()
+
     def test_check_runner_enforces_inherited_policy_and_selected_contract_in_child(self):
         path = Path(self.contract).resolve()
         runner = Path(__file__).resolve().parents[1] / "ship_run_checks.py"
@@ -321,6 +336,25 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Runtime contract changed"):
                 stage.runtime.guard(path, [])
         self.assertIsNone(workflow.state.controller_binding.current())
+
+    def test_temporary_read_restrictions_preserve_original_worker_selection(self):
+        path = Path(self.contract).resolve()
+        inherited = ((str(self.repo.resolve()), ("private",)),) * 2
+        extra = ((str(self.repo.resolve()), ("additional",)),)
+        binding = workflow.state.controller_binding
+        with binding.scope(path, inherited, "a" * 64):
+            selected = dict(binding.current())
+            with binding.read_scope(path, extra):
+                self.assertEqual(selected, binding.current())
+                self.assertEqual((*inherited, *extra), binding.merge(path)[0])
+                with binding.scope(path, (), None):
+                    self.assertEqual(selected, binding.current())
+                    self.assertEqual((*inherited, *extra), binding.merge(path)[0])
+            self.assertEqual(inherited, binding.merge(path)[0])
+        with binding.read_scope(path, extra):
+            self.assertIsNone(binding.current())
+            self.assertEqual(extra, binding.merge(path)[0])
+            self.assertEqual(extra, binding.merge(path.parent / "other.json")[0])
 
     def test_controller_binding_cannot_be_weakened_by_nested_scope(self):
         path = Path(self.contract).resolve()
@@ -643,7 +677,6 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
             status = runner.main(["status", "--contract", str(path)])
         self.assertEqual("resume", status["diagnosis"]["next_action"])
 
-    @unittest.expectedFailure
     def test_direct_resume_must_not_read_excluded_retargeted_contract(self):
         path = Path(self.contract).resolve()
         private = path.parent / "private.json"
@@ -659,7 +692,7 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
         original_open = builtins.open
 
         def capture_open(candidate, *args, **kwargs):
-            if isinstance(candidate, (str, Path)) and Path(candidate) == path:
+            if isinstance(candidate, (str, Path)) and Path(candidate).resolve() == private:
                 opened.append(str(candidate))
             return original_open(candidate, *args, **kwargs)
 
@@ -668,11 +701,10 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
                 runner.resume(supervisor, path, inherited_policy=policy)
             self.assertEqual([], opened)
             with patch.object(runner, "supervisor_module", return_value=supervisor):
-                with self.assertRaises((ValueError, OSError)):
+                with self.assertRaisesRegex(ValueError, "Symlinked contract requires reconciliation"):
                     runner.main(["resume", "--contract", str(path)])
             self.assertEqual([], opened, "Direct resume opened a path retargeted to excluded content")
 
-    @unittest.expectedFailure
     def test_direct_recoveries_must_not_read_excluded_retargeted_contract(self):
         path = Path(self.contract).resolve()
         private = path.parent / "private.json"
@@ -698,9 +730,23 @@ class ContractInheritedPolicyTests(LifecycleFixture, unittest.TestCase):
             self.assertEqual([], opened)
             for command in (["recover-preflight", "--repo", "api", "--reason", "fixed"],
                             ["recover", "--blocker", "recovery-probe-" + "0" * 64, "--reason", "fixed"]):
-                with self.assertRaises((ValueError, OSError, KeyError, TypeError)):
+                with self.assertRaisesRegex(ValueError, "Symlinked contract requires reconciliation"):
                     runner.main([*command, "--contract", str(path)])
             self.assertEqual([], opened, "Direct recovery opened excluded content")
+
+    def test_stop_preserves_existing_symlinked_contract_path(self):
+        path = Path(self.contract).resolve()
+        target = path.parent / "original-contract.json"
+        path.rename(target)
+        path.symlink_to(target)
+        runner_path = Path(__file__).resolve().parents[1] / "ship_run.py"
+        spec = importlib.util.spec_from_file_location("ship_stop_legacy_symlink_test", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        with patch.object(runner, "supervisor_module") as supervisor:
+            supervisor.return_value.stop.return_value = {"status": "stopping"}
+            self.assertEqual({"status": "stopping"}, runner.main(["stop", "--contract", str(path)]))
+            supervisor.return_value.stop.assert_called_once_with(path)
 
     def test_bound_recover_cli_refuses_retargeted_contract_before_read(self):
         path = Path(self.contract).resolve()

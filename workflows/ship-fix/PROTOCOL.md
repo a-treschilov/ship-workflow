@@ -330,10 +330,16 @@ Its `implemented` request supplies `implementation_phase_id`, `implementation_ta
 `implementation_capsule_path`. The transition binds the actual author response, ready-state source observation,
 matrix, artifact task, original run metadata, named capsule and operation evidence; the phase end seals an implementation checkpoint
 with the observed author and hashes of the matrix, capsule draft and artifact task. Historical audit rechecks those seals.
+If checkpoint publication fails, preserve the observed operation for reconciliation; do not record the publication
+failure as a blocked author handoff or start another author.
 For supported sequential slices, `agent_slice_implementation_required` additionally binds each slice author to the
 ready state, approved schedule, initial inventory, accepted predecessors, scoped task and recorded operation. The
 slice transition and historical audit verify its handoff, capsule and first-touch source. The controller runs each
 slice's pre-review checks and independent review, accepts clean slices and constructs a sealed integration gate.
+The same checkpoint publication rule applies to a slice author: reconcile its existing operation without closing
+its phase as a blocked handoff or starting another author.
+It also applies to repository and slice review-fix and gate-fix authors; an incomplete checkpoint
+publication cannot consume a new repair attempt or replace their observed operation.
 The derived whole-repository matrix marks criteria unverified until the independent checker verifies them.
 Technical failures, reported interruptions and a completed initial author's handoff with paths outside its
 assigned evidence location may be retried within `autonomy.technical_retries` after a locked
@@ -341,6 +347,10 @@ scope check and a source snapshot, including when the author left prepared parti
 the preceding recorded snapshot and binds that decision to its phase; audit checks the full attempt chain and
 seals it in the implemented state. Path classification uses the recorded response without opening its invalid
 paths; a prior scope-reconciliation decision retains its original category. An explicit author blocker is not silently retried.
+A completed handoff is classified as a scope-reconciliation failure only after a read-only observation confirms
+unregistered paths against the bound starting inventory. An invalid or unavailable scope observation remains a
+blocker rather than consuming or reporting exhaustion of that budget. Bound status rechecks the same evidence without
+creating or changing scope records and reports the confirmed paths and inventory.
 An initial author launch that failed before recording intent may consume a technical retry only after the operation
 is confirmed absent under its lock and the recorded source is rechecked under the repository locks. The retired
 launch, task, phase, role and diagnostic remain bound to the retry and sealed into the eventual implemented state;
@@ -379,7 +389,9 @@ For new non-Git inventory contracts, the controller can also record a full scope
 unregistered in-scope repair edits. It binds that report to the prior attempt, unchanged initial inventory and
 checkpoint, and rechecks the full source before the retry and after repository locks. The author inspects each
 change and uses `adopt-edit` only for recognized work; unfamiliar work remains untouched and is reported as a
-blocker. A successful handoff seals each required adoption and its original baseline. Completed handoffs requiring
+blocker. A failure while publishing the reconciliation observation preserves the existing operation and any
+already published report for reobservation; it is not evidence that the observation was invalid.
+A successful handoff seals each required adoption and its original baseline. Completed handoffs requiring
 scope reconciliation consume `scope_reconciliation_retries`; technical failures consume `technical_retries`,
 even when they also require reconciliation. Unknown check results, unresolved ownership, exhausted budgets and
 unavailable author sessions remain blockers; they do not justify inventing evidence or changing unrelated files.
@@ -508,6 +520,8 @@ distinguishes bootstrap and controller operations; a bootstrap ID is not inspect
 directory. These counters are observations, not
 an independent budget audit. A recorded or audited review budget includes its reservation, historical use and
 cumulative use when those counters are available; a valid remaining count already accounts for a reservation.
+Inconsistent used, reserved and remaining counters are omitted; an inconsistent audited budget requires evidence
+inspection before choosing a new action.
 An active direct or dependency observation is also shown in `active_operations`
 with its originating layer and scope. Active unresolved bootstrap attempts and their observed controllers retain
 the originating bootstrap operation. A stopped or interrupted controller still requires observation while an
@@ -566,6 +580,14 @@ started a controller; inspect the evidence to reconcile it. This uncertainty can
 An existing controller may resume while its saved host executable is unavailable so that it can reconcile an
 already-dispatched operation. A new agent dispatch checks that executable before publishing its phase; if it is
 unavailable, the controller reports a blocker without consuming an exception retry.
+That blocker reports the selected executable path and its observed unavailable condition; it does not by itself
+authorize recovery or establish that a previously dispatched operation has stopped.
+If there is no recorded pre-intent retirement for that author or reviewer, the supported host-recovery path cannot
+bind the correction to an exhausted launch. Keep the existing run and require evidence reconciliation; correcting
+the executable alone does not authorize a new dispatch.
+Before dispatching an initial whole-repository author or reviewer, the supervisor records the selected phase, repository and
+original deadline as an uncertain observation. An interrupted dispatch keeps that record for reconciliation;
+it does not authorize another worker or reset a retry budget.
 
 Make a concrete correction within the user's request and existing permissions when one is available: for example,
 repair a local environment or configuration problem, or use the recorded author's supported lifecycle repair path
@@ -581,6 +603,12 @@ apply. An orderly stopped integrated-slice attribution observation can be resume
 when the original policy has no read exclusions and the original deadline is valid. The controller re-observes the
 same operation without dispatching a replacement; an interrupted dispatch or ambiguous operation requires
 reconciliation.
+Bound `resume` can reobserve a stopped or interrupted initial whole-repository author or reviewer operation under the
+original selection and deadline. It observes the selected operation without dispatching a replacement, and
+revalidates a confirmed handoff before selecting another lifecycle step. Missing or unverified operation evidence
+remains uncertain and does not authorize another worker. A confirmed technical author or reviewer failure can advance
+to an authorized retry within the original technical budget; an author retry rechecks its source and original baseline.
+An exhausted budget is reported with the recorded evidence.
 A bound `recover` can also record a corrected initial-author or reviewer executable after an exhausted, verified
 pre-intent retirement; bound `resume` revalidates the original retirement and available correction before
 continuing the same implementation or review.
@@ -674,6 +702,12 @@ scenario then observes that dependency under all participant locks. A confirmed 
 scenario operation against the same bound states; the initial selection or final selection seals the failed
 observation, recovery chain and new operation. The initial scenario must still reproduce the original symptom,
 and the final scenario must still observe the declared success before independent assessment.
+Bound status reobserves a completed scenario failure and its declared unavailable dependency against the original
+task, source, retry history and participant locks. Bound `recover` records or rejoins a correction, and bound
+`resume` revalidates the available observation before continuing. Unconfirmed or busy operations remain uncertain
+and are observed instead of repeated.
+The recovery ledger requires a confirmed finished scenario operation, or an authenticated exited process whose
+sealed output is revalidated by scenario preflight, before it records or admits a dependency correction.
 
 After accepted slices are integrated, a failed whole-repository pre-review or gate can be inspected by an
 independent plan-checker against the captured failure logs and source. A new attribution requires a confirmed
@@ -686,18 +720,28 @@ worker binding cannot be verified, does not establish that the original worker h
 operation as possibly live and recommends observation. An internal observation path can revalidate one selected
 failed check and its original bound attribution without dispatching another operation. For a confirmed terminal
 worker it can restore a missing phase end from the original task, dispatch and phase start, then publish attribution.
+Slice and whole-repository pre-review and gate status reports technical retries used and remaining from validated
+attempt history. Successful dependency recoveries are counted separately; their attempt numbers do not consume technical
+retries. When attribution follows a failure, the failed check's budget remains labelled as its evidence rather than
+being assigned to the attribution worker.
 It rechecks repository lock identities, the original deadline, source and sealed evidence at publication under the
 repository, gate-selection, applicable recovery-history and run locks. Phase-end publication also takes the
 failed-check boundary lock; both publications serialize with supervisor stop. An unavailable serialization lock
 requires reconciliation. While an existing supervisor is active, it can observe this exact
 attribution until it is confirmed, stopped or the original deadline expires; it must not select another scheduler
-action while the outcome is unresolved. Before dispatch or observation, the supervisor records the selected
+action while the outcome is unresolved. The scheduler does not dispatch attribution when the effective read policy
+has exclusions, because the supervisor cannot yet reobserve that chain under exclusions. It reports uncertainty
+without importing the chain. Before dispatch or observation, the supervisor records the selected
 operation and requires reconciliation if interrupted. Before a guard restart it also checks for an attribution
 operation whose completion cannot be confirmed, even if its status record is unavailable. An excluded or unreadable
 operation remains possibly live. Direct start refuses an unreadable or invalid status, including an unknown status or
 invalid reconciliation fields, and a missing status when a saved controller configuration exists, unless the launch
 fence confirms that the first launch was cancelled or failed before dispatch. A saved running
 or uncertain attribution requires reconciliation even if its observation marker is missing.
+When status is missing, start and status check attribution names in operations and telemetry under the available
+read policy. Matching or inaccessible evidence remains possibly live; names alone cannot prove a worker has exited
+or recover a missing original policy. Direct status, resume and recovery reject an already-symlinked `contract.json`;
+stop retains its historical behavior.
 If the controller lock is missing while its status or configuration survives, direct start does not recreate the
 lock, and status retains any readable record for reconciliation. Start, status and stop likewise report uncertainty
 without recreating a missing guard lock for a saved run; stop does not recreate its missing controller lock. A replaced or
@@ -754,23 +798,29 @@ authorization with a missing intent also remains uncertain: absence cannot disti
 lost evidence. A version 2 intent must match the actual authorization bytes. An existing authorization must be
 revalidated and its containing directory synchronized before it is treated as durable.
 A reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
-the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event. While such a
-reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check
-or author operation; direct lifecycle transitions, new phases and edit preparation also reject competing work.
+the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event.
+While such a reservation is current, the scheduler dispatches the selected original author in the recorded scope,
+rechecks affected slices in dependency order and repeats their review and assessment as required. Direct lifecycle
+transitions, new phases and edit preparation reject competing work.
 Reservation and edit preparation share a boundary lock, and reservation requires prior author phases to have
 settled or to have the corresponding confirmed pre-intent retirement proof. A terminal state remains available to
 the normal terminal lifecycle. Direct check execution publishes a run-local start and completion boundary. A
 missing completion boundary prevents reservation unless a bound enclosing operation's guardian independently
 confirms that its process group exited; an unbound or uncertain operation remains blocked. Process-group exit does
-not establish that a descendant which changed its group or session has exited. The current internal reservation
-proof does not cover that case. New reservations are therefore refused until descendant containment or equivalent
-independent evidence is available; they do not consume a repair attempt.
-Direct commands that actually start a subprocess currently leave this boundary open: a returned leader alone does
-not establish that descendants have stopped. Consequently an unbound direct check can prevent this reservation
-even after the command returns; retain the run until completion can be independently established.
+not by itself validate its output: before sealing that output into the reservation, compare it with the guardian's
+recorded hashes under the original read policy. Missing or changed output cannot be used as settlement evidence.
+The recorded process boundary covers the guarded process group; it does not establish that a descendant which
+changed its group or session has exited. The reservation seals its settlement evidence, and historical audit checks
+the observations against the recorded reservation rather than treating a later operation as an earlier result.
+When read exclusions apply, a nonterminal run with failed-check reservation history requires reconciliation before
+the reservation can be queried, including when a recovery record exists; the verifier cannot yet audit that history
+under the effective policy. The query refuses before loading the unsupported verifier.
+An unbound direct check can prevent this reservation even after its command returns; retain the run until completion
+can be independently established. A check within the same bound author operation must have returned before a
+different command can start; the same command is not repeated while that operation remains live.
 For a prepared failed-check reservation, the artifact helper can initialize the selected original author's task
-with the attributed paths as its write scope and the original first-touch files. This is task preparation only;
-the helper rejects author execution until the corresponding operation and verification path is implemented.
+with the attributed paths as its write scope and the original first-touch files. The scheduler rejoins the same
+reservation and dispatches that author; retries remain subject to the original deadline and technical limits.
 
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,

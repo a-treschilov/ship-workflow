@@ -15,9 +15,9 @@ EVIDENCE_KEYS = ("state_path", "review_path", "assessment_path", "evidence_paths
                  "repairable_failures", "diagnostic", "failure", "digest", "precheck", "scenario_observation",
                  "observation", "previous_observation", "failed_check_observation", "dispatch_observation",
                  "dependency_observation", "check_id", "check_stage", "blocker",
-                 "failed_phase_id", "failed_phase_status", "attribution_path",
+                 "failed_phase_id", "failed_phase_status", "failed_check_budget", "attribution_path",
                  "attribution_sha256", "routing", "reservation_path", "authorization_path", "authorization_sha256",
-                 "handoff_observations", "handoff_path", "handoff_sha256", "diagnostic_path", "descriptor_path",
+                 "handoff_observations", "handoff_path", "handoff_sha256", "diagnostic_path", "descriptor_path", "unregistered_paths",
                  "controller_recovery_path", "gate_path", "publication_path", "unresolved_operations",
                  "controller_observations", "bootstrap_target_receipt", "bootstrap_response", "bootstrap_observation",
                  "controller_observation")
@@ -58,6 +58,12 @@ def unresolved_live(item):
     return item.get("error") == "Worker outcome is unconfirmed"
 
 
+def valid_budget(used, limit, remaining, *, reserved=0):
+    if not all(type(item) is int and item >= 0 for item in (used, limit, remaining, reserved)):
+        return False
+    return remaining == max(0, limit - used - reserved)
+
+
 def recorded_budgets(detail):
     budgets = {}
     for name in ("technical_retries", "scope_reconciliation_retries",
@@ -69,12 +75,18 @@ def recorded_budgets(detail):
             minimum = detail.get(name + "_used_at_least")
             if type(minimum) is int and 0 <= minimum <= limit:
                 budgets[name] = {"used": None, "used_at_least": minimum, "limit": limit, "remaining": None}
+    failed = detail.get("failed_check_budget")
+    if isinstance(failed, dict) and set(failed) == {"used", "limit", "remaining"}:
+        used, limit, remaining = failed["used"], failed["limit"], failed["remaining"]
+        if (all(type(item) is int for item in (used, limit, remaining)) and 0 <= used <= limit
+                and remaining == limit - used):
+            budgets["failed_check_technical_retries"] = {"used": used, "limit": limit, "remaining": remaining}
     precheck = detail.get("precheck")
     if isinstance(precheck, dict):
         if "used_passes" not in precheck and isinstance(precheck.get("budget"), dict):
             precheck = precheck["budget"]
         used, limit, remaining = precheck.get("used_passes"), precheck.get("limit"), precheck.get("remaining_passes")
-        if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+        if valid_budget(used, limit, remaining, reserved=precheck.get("reserved_passes", 0)):
             budgets["review_fix"] = {"used": used, "limit": limit, "remaining": remaining}
             for source, target in (("reserved_passes", "reserved"), ("historical_used_passes", "historical_used"),
                                    ("cumulative_used_passes", "cumulative_used")):
@@ -84,7 +96,7 @@ def recorded_budgets(detail):
         gate = precheck.get("gate_fix_budget")
         if isinstance(gate, dict):
             used, limit, remaining = gate.get("cumulative_used_attempts"), gate.get("limit"), gate.get("remaining_attempts")
-            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
+            if valid_budget(used, limit, remaining):
                 budgets["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
     return budgets
 
@@ -637,6 +649,127 @@ def acquire_status_repository_locks(contract, locks, *, journal, runtime):
         for fd in reversed(descriptors):
             os.close(fd)
         raise
+
+
+@contextmanager
+def observe_bound_failed_scenario(project, contract, value, saved, *, workflow, journal, runtime, ledger):
+    """Revalidate a completed scenario failure without dispatch or publication."""
+    contract = Path(contract)
+    binding = runtime.state.controller_binding.current()
+    stage, repo, phase = saved.get("stage"), saved.get("repo"), saved.get("phase_id")
+    boundary = {"scenario-before": "before", "scenario-after": "after"}.get(stage)
+    blocker, dependency = saved.get("blocker"), saved.get("dependency_observation")
+    unavailable = (isinstance(blocker, str) and isinstance(dependency, dict)
+                   and dependency.get("status") == "unavailable" and dependency.get("operation") == blocker
+                   and saved.get("check_id") == "scenario.probe"
+                   and saved.get("reason") == "Declared scenario dependency is unavailable")
+    standalone = (blocker is None and saved.get("reason") ==
+                  {"before": "The expected original symptom was not reproduced",
+                   "after": "The final scenario did not observe the declared success"}.get(boundary)
+                  and dependency is None)
+    if (not isinstance(binding, dict) or binding.get("contract_path") != str(contract)
+            or not binding.get("contract_sha256") or saved.get("status") != "blocked"
+            or boundary is None or repo not in value.get("repos", [])
+            or not isinstance(phase, str)
+            or re.fullmatch(r"auto-scenario-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", phase) is None
+            or not isinstance(saved.get("scenario_observation"), str)
+            or saved.get("observation") != saved.get("scenario_observation") or not (standalone or unavailable)
+            or saved.get("unresolved_operations") or saved.get("dispatch_observation")
+            or saved.get("previous_observation") or saved.get("failed_check_observation") or saved.get("last_result")
+            or saved.get("observation_only") is True or saved.get("reconciliation_required") is True):
+        raise ValueError("Saved status does not identify a confirmed scenario failure")
+    operations = contract.parent / "operations"
+    task_path = operations / (phase + "-scenario-task.json")
+    runtime.guard(contract, [project, contract.parent, operations, task_path, operations / (phase + ".lock")])
+    task, _ = journal.read(task_path)
+    participants = sorted(value.get("acceptance", {}).get("scenario_probes", {}))
+    if not participants or any(item not in value["repos"] for item in participants):
+        raise ValueError("Scenario participants cannot be verified")
+    locks = journal.repository_locks.paths([value["repo_paths"][item] for item in participants], write=True)
+    if not isinstance(task, dict) or task.get("locks") != locks or task.get("id") != phase:
+        raise ValueError("Scenario task differs from the original participants")
+    with ExitStack() as stack:
+        directory = stack.enter_context(workflow.state.open_directory(operations))
+        recovery = probe_worker = probe_task = None
+        if unavailable:
+            journal.validate_identifier(blocker)
+            recovery_path = operations / "same-run-recovery.lock"
+            runtime.guard(contract, [recovery_path, operations / "same-run-recovery.lock-anchor", operations / (blocker + ".lock")])
+            recovery = os.open(recovery_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, recovery)
+            fcntl.flock(recovery, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            ledger.verify_serialization_lock(directory, recovery, recovery_path.name)
+            probe_task, _, probe_path, probe_sha = ledger.observation(contract, value, blocker, "unavailable",
+                workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
+            if (probe_task.get("repo") != repo or probe_task.get("phase_id") != phase
+                    or probe_task.get("check_id") != "scenario.probe" or probe_task.get("boundary") != "before"
+                    or probe_task.get("locks") != locks or dependency.get("path") != str(probe_path)
+                    or dependency.get("sha256") != probe_sha):
+                raise ValueError("Scenario dependency differs from its sealed observation")
+        descriptors = acquire_status_repository_locks(contract, locks, journal=journal, runtime=runtime)
+        for descriptor in descriptors:
+            stack.callback(os.close, descriptor)
+        worker = os.open(phase + ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        stack.callback(os.close, worker)
+        fcntl.flock(worker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        if unavailable:
+            probe_worker = os.open(blocker + ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, probe_worker)
+            fcntl.flock(probe_worker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        root = stack.enter_context(workflow.state.open_directory(contract.parent))
+        fcntl.flock(root, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        scenario = ledger.probe.scenario_adapter(contract=contract, value=value, workflow=workflow, runtime=runtime)
+        module = scenario.scenario_module(contract=contract, value=value, workflow=workflow, journal=journal, runtime=runtime)
+        def verify():
+            runtime.guard(contract, [contract.parent, operations, task_path, *(Path(item["path"]) for item in locks)])
+            for name, descriptor in [(phase, worker)] + ([(blocker, probe_worker)] if unavailable else []):
+                info = os.fstat(descriptor)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077
+                        or not os.path.samestat(os.stat(name + ".lock", dir_fd=directory, follow_symlinks=False), info)):
+                    raise ValueError("Scenario worker lock cannot be verified")
+            if (not os.path.samestat(os.stat(contract.parent, follow_symlinks=False), os.fstat(root))
+                    or not os.path.samestat(os.stat(operations.name, dir_fd=root, follow_symlinks=False), os.fstat(directory))
+                    or not os.path.samestat(os.stat(phase + ".lock", dir_fd=directory, follow_symlinks=False), os.fstat(worker))):
+                raise ValueError("Scenario observation serialization changed")
+            journal.validate_lock_fds(locks, descriptors)
+            deadline = journal.autonomous_deadline(str(contract))
+            if deadline is None or deadline.isoformat() != saved.get("deadline_at") or datetime.now(timezone.utc) >= deadline:
+                raise ValueError("Scenario observation deadline cannot be verified")
+            current, _ = journal.read(task_path)
+            if current != task or task.get("repo") != repo or task.get("boundary") != boundary:
+                raise ValueError("Scenario task changed")
+            ledger.require_confirmed_check(contract, phase, journal=journal, runtime=runtime)
+            observed = journal.inspect_current(operations, phase)
+            record = module.validate_finished(Path(project), contract, value, task)
+            module.prior_retirements(Path(project), contract, value, task, deadline=deadline)
+            if record.get("status") != saved["scenario_observation"]:
+                raise ValueError("Scenario outcome differs from the saved status")
+            expected_success = "reproduced" if boundary == "before" else "observed-success"
+            if record.get("status") == expected_success:
+                raise ValueError("Scenario outcome is not a failure")
+            if unavailable:
+                ledger.verify_serialization_lock(directory, recovery, recovery_path.name)
+                if not os.path.samestat(os.stat(blocker + ".lock", dir_fd=directory, follow_symlinks=False), os.fstat(probe_worker)):
+                    raise ValueError("Scenario dependency worker lock changed")
+                ledger.history(contract, value, workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
+                current_probe, _, current_path, current_sha = ledger.observation(contract, value, blocker, "unavailable",
+                    workflow=workflow, journal=journal, runtime=runtime, verify_binding=True)
+                if current_probe != probe_task or current_path != probe_path or current_sha != probe_sha:
+                    raise ValueError("Scenario dependency observation changed")
+                ledger.probe.preflight(str(contract), blocker, probe_task["argv"], probe_task["cwd"], None,
+                                       probe_task["locks"], probe_task["deadline"], context=(workflow, journal, runtime, value))
+                ledger.verify_serialization_lock(directory, recovery, recovery_path.name)
+                if not os.path.samestat(os.stat(blocker + ".lock", dir_fd=directory, follow_symlinks=False), os.fstat(probe_worker)):
+                    raise ValueError("Scenario dependency worker lock changed")
+            ledger.require_confirmed_check(contract, phase, journal=journal, runtime=runtime)
+            journal.validate_lock_fds(locks, descriptors)
+            if (not os.path.samestat(os.stat(contract.parent, follow_symlinks=False), os.fstat(root))
+                    or not os.path.samestat(os.stat(operations.name, dir_fd=root, follow_symlinks=False), os.fstat(directory))
+                    or not os.path.samestat(os.stat(phase + ".lock", dir_fd=directory, follow_symlinks=False), os.fstat(worker))):
+                raise ValueError("Scenario observation serialization changed")
+            return {**saved, "observation": observed}
+        projection = verify()
+        yield projection, verify
 
 
 @contextmanager
@@ -1222,19 +1355,24 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
             return finalize(result)
         used, limit, remaining = (budget.get("used_passes"), budget.get("limit"),
                                   budget.get("remaining_passes"))
-        if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
-            diagnostic["budgets"]["review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
-                                                     "reserved": budget.get("reserved_passes", 0),
-                                                     "historical_used": budget.get("historical_used_passes", 0)}
-            cumulative = budget.get("cumulative_used_passes")
-            if type(cumulative) is int and cumulative >= 0:
-                diagnostic["budgets"]["review_fix"]["cumulative_used"] = cumulative
+        diagnostic["budgets"].pop("review_fix", None)
+        if not valid_budget(used, limit, remaining, reserved=budget.get("reserved_passes", 0)):
+            diagnostic["budgets"].pop("gate_fix", None)
+            raise ValueError("Repository repair budget counters are inconsistent")
+        diagnostic["budgets"]["review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
+                                                 "reserved": budget.get("reserved_passes", 0),
+                                                 "historical_used": budget.get("historical_used_passes", 0)}
+        cumulative = budget.get("cumulative_used_passes")
+        if type(cumulative) is int and cumulative >= 0:
+            diagnostic["budgets"]["review_fix"]["cumulative_used"] = cumulative
         gate = budget.get("gate_fix_budget")
         if isinstance(gate, dict):
             used, limit, remaining = (gate.get("cumulative_used_attempts"), gate.get("limit"),
                                       gate.get("remaining_attempts"))
-            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
-                diagnostic["budgets"]["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
+            diagnostic["budgets"].pop("gate_fix", None)
+            if not valid_budget(used, limit, remaining):
+                raise ValueError("Gate repair budget counters are inconsistent")
+            diagnostic["budgets"]["gate_fix"] = {"used": used, "limit": limit, "remaining": remaining}
         diagnostic["budget_state_path"] = budget.get("state_path")
         diagnostic["budget_source_matches_state"] = budget.get("source_matches_state")
         slice_id = diagnostic.get("slice_id")
@@ -1247,12 +1385,14 @@ def attach_budget(result, contract, workflow, journal=None, runtime=None):
                 return finalize(result)
             used, limit, remaining = (slice_budget.get("used_passes"), slice_budget.get("limit"),
                                       slice_budget.get("remaining_passes"))
-            if all(type(item) is int and item >= 0 for item in (used, limit, remaining)):
-                diagnostic["budgets"]["slice_review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
-                                                               "historical_used": slice_budget.get("historical_used_passes", 0)}
-                cumulative = slice_budget.get("cumulative_used_passes")
-                if type(cumulative) is int and cumulative >= 0:
-                    diagnostic["budgets"]["slice_review_fix"]["cumulative_used"] = cumulative
+            diagnostic["budgets"].pop("slice_review_fix", None)
+            if not valid_budget(used, limit, remaining, reserved=slice_budget.get("reserved_passes", 0)):
+                raise ValueError("Slice repair budget counters are inconsistent")
+            diagnostic["budgets"]["slice_review_fix"] = {"used": used, "limit": limit, "remaining": remaining,
+                                                           "historical_used": slice_budget.get("historical_used_passes", 0)}
+            cumulative = slice_budget.get("cumulative_used_passes")
+            if type(cumulative) is int and cumulative >= 0:
+                diagnostic["budgets"]["slice_review_fix"]["cumulative_used"] = cumulative
     except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError) as error:
         diagnostic["budget_error"] = str(error)
         if diagnostic["next_action"] not in {"observe", "none"}:

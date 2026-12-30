@@ -1,6 +1,6 @@
 """Exercise scheduler integration with real state, filesystem and process boundaries."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import errno
@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -2220,6 +2221,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         failed = "auto-pre-review-" + state_hash
         initial = {"status": "running", "stage": "slice-check-attribution", "repo": "api",
                    "check_stage": "pre-review", "phase_id": identifier, "failed_phase_id": failed,
+                   "failed_check_budget": {"used": 1, "limit": 2, "remaining": 1},
                    "deadline_at": (datetime.now().astimezone() + timedelta(hours=1)).isoformat()}
         detail = {"status": "running", "process": {"status": "running", "pid": 1234}}
         unresolved = [{"operation": "dependent-check", "observation": {"status": "unavailable"}}]
@@ -2236,6 +2238,7 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         step.assert_called_once()
         self.assertEqual(2, observer.advance.call_count)
         saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(initial["failed_check_budget"], saved["failed_check_budget"])
         self.assertEqual(detail, saved["previous_observation"])
         self.assertEqual(unresolved, saved["unresolved_operations"])
         self.assertTrue(saved["observation"]["possibly_live"])
@@ -2273,19 +2276,86 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         identifier, failed = "auto-slice-check-attribution-" + state_hash + "-" + suffix, "auto-gates-" + state_hash
         deadline = (datetime.now().astimezone() + timedelta(hours=1)).isoformat()
         failed_observation = {"status": "finished", "result": {"exit_code": 1}, "binding_status": "verified"}
+        failed_budget = {"used": 1, "limit": 2, "remaining": 1}
         def dispatch_then_interrupt(*args, **kwargs):
-            kwargs["attribution_dispatch"]("api", "gates", identifier, failed, deadline, failed_observation)
+            kwargs["attribution_dispatch"]("api", "gates", identifier, failed, deadline, failed_observation,
+                                           failed_check_budget=failed_budget)
             marker = json.loads((directory / "supervisor-status.json").read_text())
             self.assertEqual(("uncertain", identifier, failed),
                              (marker["status"], marker["phase_id"], marker["failed_phase_id"]))
             self.assertTrue(marker["reconciliation_required"])
             self.assertEqual(failed_observation, marker["failed_check_observation"])
+            self.assertEqual(failed_budget, marker["failed_check_budget"])
             raise KeyboardInterrupt
         with patch.object(supervisor.schedule, "step", side_effect=dispatch_then_interrupt) as step:
             with self.assertRaises(KeyboardInterrupt):
                 supervisor.worker(config, lock)
             supervisor.worker(config, lock)
         step.assert_called_once()
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_author_dispatch_is_recorded_before_an_interruption(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        identifier = "auto-implement-" + "a" * 64
+        deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+        def dispatch_then_interrupt(*args, **kwargs):
+            kwargs["author_dispatch"]("api", identifier, deadline.isoformat())
+            marker = json.loads((directory / "supervisor-status.json").read_text())
+            self.assertEqual(("uncertain", "implementation", "api", identifier),
+                             (marker["status"], marker["stage"], marker["repo"], marker["phase_id"]))
+            self.assertTrue(marker["reconciliation_required"])
+            raise KeyboardInterrupt
+        with patch.object(supervisor.journal, "autonomous_deadline", return_value=deadline), \
+             patch.object(supervisor.schedule, "step", side_effect=dispatch_then_interrupt) as step:
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor.worker(config, lock)
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(identifier, saved["phase_id"])
+        self.assertEqual("observe", saved["next_action"])
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_interrupted_author_dispatch_is_reobserved_before_scheduling(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        identifier = "auto-implement-" + "a" * 64
+        deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+        marker = {"status": "uncertain", "stage": "implementation", "repo": "api", "phase_id": identifier,
+                  "deadline_at": deadline.isoformat(), "observation_only": True,
+                  "observation": {"status": "unavailable", "possibly_live": True},
+                  "reconciliation_required": True, "next_action": "observe",
+                  "reason": "Author dispatch was interrupted; evidence requires reconciliation"}
+        supervisor.journal.publish(directory / "supervisor-status.json", marker)
+        outcome = {"status": "blocked", "phase_id": identifier, "reason": "Author reported a blocker"}
+        with patch.object(supervisor.journal, "autonomous_deadline", return_value=deadline), \
+             patch.object(supervisor.schedule.implementation, "advance", return_value=outcome) as observe, \
+             patch.object(supervisor.schedule, "step", side_effect=AssertionError("unexpected dispatch")):
+            supervisor.worker(config, lock)
+        self.assertEqual(identifier, observe.call_args.kwargs["observe_phase_id"])
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(("blocked", identifier), (saved["status"], saved["phase_id"]))
+        self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_reviewer_dispatch_is_recorded_before_an_interruption(self):
+        directory, config, lock = self.controller_recovery_fixture(2)
+        identifier = "auto-review-" + "a" * 64
+        deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+        def dispatch_then_interrupt(*args, **kwargs):
+            kwargs["reviewer_dispatch"]("api", identifier, deadline.isoformat())
+            marker = json.loads((directory / "supervisor-status.json").read_text())
+            self.assertEqual(("uncertain", "review", "api", identifier),
+                             (marker["status"], marker["stage"], marker["repo"], marker["phase_id"]))
+            self.assertTrue(marker["reconciliation_required"])
+            raise KeyboardInterrupt
+        with patch.object(supervisor.journal, "autonomous_deadline", return_value=deadline), \
+             patch.object(supervisor.schedule, "step", side_effect=dispatch_then_interrupt) as step:
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor.worker(config, lock)
+            supervisor.worker(config, lock)
+        step.assert_called_once()
+        saved = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual(identifier, saved["phase_id"])
+        self.assertEqual("observe", saved["next_action"])
         self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
 
     def test_dispatch_exception_does_not_consume_controller_retry(self):
@@ -2410,7 +2480,6 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         self.assertTrue(refused["reconciliation_required"])
         self.assertIn("original controller policy", refused["reason"])
 
-    @unittest.expectedFailure
     def test_public_start_detects_live_attribution_without_a_status_marker(self):
         directory, config, lock = self.controller_recovery_fixture(2)
         identifier = "auto-slice-check-attribution-" + "a" * 64 + "-" + "b" * 64
@@ -2427,6 +2496,65 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         self.assertTrue(refused["reconciliation_required"])
         self.assertEqual(identifier, refused["unresolved_operations"][0]["operation"])
         self.assertFalse(list((directory / "controller-recovery").rglob("attempt-*.json")))
+
+    def test_orphaned_attribution_scan_respects_inherited_exclusions(self):
+        directory, _, _ = self.controller_recovery_fixture(2)
+        value = supervisor.workflow.contract(self.contract)
+        value = supervisor.workflow.with_read_policy(value, ((str(directory), ("private",)),))
+        with supervisor.workflow.state.open_directory(directory) as parent, \
+             patch.object(supervisor.os, "listdir", side_effect=AssertionError("Excluded directory was listed")):
+            result = supervisor.orphaned_attribution_status(parent, directory, value)
+        self.assertEqual("uncertain", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+
+    def test_orphaned_attribution_scan_deduplicates_names(self):
+        directory, _, _ = self.controller_recovery_fixture(2)
+        value = supervisor.workflow.contract(self.contract)
+        identifier = "auto-slice-check-attribution-" + "a" * 64 + "-" + "b" * 64
+        for suffix in ("-task.json", "-intent.json", "-result.json"):
+            (directory / (identifier + suffix)).touch()
+        (directory / "unrelated-task.json").touch()
+        with supervisor.workflow.state.open_directory(directory) as parent:
+            result = supervisor.orphaned_attribution_status(parent, directory, value)
+        self.assertEqual([identifier], [entry["operation"] for entry in result["unresolved_operations"]])
+
+    def test_orphaned_attribution_telemetry_remains_visible_to_status(self):
+        directory, _, _ = self.controller_recovery_fixture(2)
+        identifier = "auto-slice-check-attribution-" + "a" * 64 + "-" + "b" * 64
+        telemetry = directory.parent / "telemetry"
+        telemetry.mkdir(exist_ok=True)
+        (telemetry / (identifier + "-start.json")).touch()
+        (directory / "supervisor-config.json").unlink()
+        (directory / "supervisor.lock").unlink()
+        result = supervisor.status(self.contract)
+        self.assertEqual(("uncertain", "observe"), (result["status"], result["next_action"]))
+        self.assertEqual(identifier, result["unresolved_operations"][0]["operation"])
+        diagnostic = supervisor.load("status_diagnosis").describe(result)
+        self.assertEqual(("slice-check-attribution", identifier, "observe"),
+                         (diagnostic["stage"], diagnostic["operation"], diagnostic["next_action"]))
+
+    def test_status_observes_attribution_telemetry_when_operations_directory_is_missing(self):
+        directory, _, _ = self.controller_recovery_fixture(2)
+        identifier = "auto-slice-check-attribution-" + "a" * 64 + "-" + "b" * 64
+        telemetry = directory.parent / "telemetry"
+        telemetry.mkdir(exist_ok=True)
+        (telemetry / (identifier + "-start.json")).touch()
+        shutil.rmtree(directory)
+        result = supervisor.status(self.contract)
+        self.assertEqual(("uncertain", "observe"), (result["status"], result["next_action"]))
+        self.assertEqual(identifier, result["unresolved_operations"][0]["operation"])
+        with patch.object(supervisor.subprocess, "Popen", side_effect=AssertionError("Unexpected controller restart")) as launch:
+            refused = supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        launch.assert_not_called()
+        self.assertEqual(identifier, refused["unresolved_operations"][0]["operation"])
+
+    def test_start_and_status_report_symlinked_status_as_uncertain(self):
+        directory, _, _ = self.controller_recovery_fixture(2)
+        (directory / "supervisor-status.json").symlink_to(directory / "missing")
+        for result in (supervisor.status(self.contract),
+                       supervisor.start(self.project, self.contract, "codex", str(self.executable))):
+            self.assertEqual("uncertain", result["status"])
+            self.assertTrue(result["reconciliation_required"])
 
     def test_public_start_refuses_missing_status_for_saved_controller(self):
         directory, config, lock = self.controller_recovery_fixture(2)

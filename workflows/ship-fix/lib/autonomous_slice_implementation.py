@@ -300,11 +300,13 @@ def advance(project_root, contract_path, repo, slice_id, host, executable, *, ve
                 raise ValueError("Slice author did not finish")
             matrix, draft = implementation.handoff_paths(contract, evidence, handoff)
             checkpoint = evidence.parent / "checkpoint.json"
-            implementation.publish_once(contract, checkpoint, implementation.response.checkpoint(
-                identifier, observed["agent"]["session_id"], matrix, draft, task, hash_file=journal.file_sha256))
-            outcome = "passed"
+            checkpoint_value = implementation.response.checkpoint(
+                identifier, observed["agent"]["session_id"], matrix, draft, task, hash_file=journal.file_sha256)
         except (ValueError, KeyError, TypeError, OSError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         recorded = phase.finish(project, contract, identifier, status=outcome,
                                 checkpoint_path=str(checkpoint) if outcome == "passed" else None)
         if recorded["status"] != "recorded":

@@ -136,11 +136,20 @@ def validate(contract_path, value, repo, slice_id, previous_path, previous, requ
         integration_checkpoint = workflow.guarded_load(integration_ref["checkpoint"]["path"], value)
         authority = workflow.guarded_load(integration_checkpoint["authorization_path"], value)
         plan_gap = authority.get("kind") == "autonomous-slice-plan-gap-v1"
-        reserved = (workflow.verify_slice_plan_gap_reservation_historical(contract, repo, reference["path"], reference["sha256"],
-                         observation["ready_state"]["path"]) if plan_gap else
-                    workflow.verify_slice_repo_reservation_historical(contract, repo, reference["path"], reference["sha256"],
-                                                                       observation["ready_state"]["path"]))
-        if not plan_gap and any(slice_id in owners for owners in reserved["authorization"]["finding_slices"].values()):
+        failed_check = authority.get("kind") == "autonomous-slice-failed-check-v2"
+        if failed_check:
+            reserved = workflow.verify_failed_check_reservation_historical(contract, repo, reference["path"], reference["sha256"])
+            workflow.require(integration_checkpoint.get("reservation_path") == reserved["path"]
+                             and integration_checkpoint.get("reservation_sha256") == reserved["sha256"]
+                             and reserved["reference"] == {"path": integration_checkpoint["authorization_path"],
+                                                            "sha256": integration_checkpoint["authorization_sha256"]},
+                             "Slice repair failed-check reservation differs")
+        else:
+            reserved = (workflow.verify_slice_plan_gap_reservation_historical(contract, repo, reference["path"], reference["sha256"],
+                             observation["ready_state"]["path"]) if plan_gap else
+                        workflow.verify_slice_repo_reservation_historical(contract, repo, reference["path"], reference["sha256"],
+                                                                           observation["ready_state"]["path"]))
+        if not plan_gap and not failed_check and any(slice_id in owners for owners in reserved["authorization"]["finding_slices"].values()):
             recorded_task = contract.parent / "tasks" / (identifier + "-repo-refresh.json")
             workflow.guard_path(recorded_task, value)
             refresh_all = workflow.guarded_load(recorded_task, value).get("repo_refresh_followup_all") is True

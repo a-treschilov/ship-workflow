@@ -11,7 +11,7 @@ import sys
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lifecycle_fixtures import LifecycleFixture
 from lifecycle_context import SCRIPT, state, workflow
@@ -25,6 +25,23 @@ spec.loader.exec_module(operation)
 
 
 class ScenarioProbeRunnerTests(LifecycleFixture, unittest.TestCase):
+    def test_scenario_recovery_requires_confirmed_original_operation(self):
+        ledger = operation.load("recovery_ledger")
+        journal = Mock()
+        runtime = Mock()
+        identifier = "auto-scenario-" + "a" * 64
+        for observed in ({"status": "running"}, {"status": "uncertain"},
+                         {"status": "uncertain", "process": {"status": "exited", "deadline_expired": True}},
+                         {"status": "finished", "binding_status": "unverified"}):
+            with self.subTest(observed=observed):
+                journal.inspect_current.return_value = observed
+                with self.assertRaises(ledger.UnconfirmedFailedCheck):
+                    ledger.require_confirmed_check(self.contract, identifier, journal=journal, runtime=runtime)
+        journal.inspect_current.return_value = {"status": "finished"}
+        ledger.require_confirmed_check(self.contract, identifier, journal=journal, runtime=runtime)
+        journal.inspect_current.return_value = {"status": "uncertain", "process": {"status": "exited"}}
+        ledger.require_confirmed_check(self.contract, identifier, journal=journal, runtime=runtime)
+
     def setUp(self):
         super().setUp()
         self.root = self.root.resolve()

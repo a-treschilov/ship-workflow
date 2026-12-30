@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 
 
@@ -1123,6 +1124,21 @@ def evidence(value, final, read_excludes=(), *, historical=False, guard=Path, lo
     return artifact_validation.evidence(value, final, read_excludes, historical=historical, guard=guard, loader=loader, file_check=file_check, require=require, text=text, checked_manifest=checked_manifest, match=match, match_source=match_source)
 
 
+def autonomous_publication_guard(workflow, contract):
+    binding = controller_binding.current()
+    if (not isinstance(binding, dict) or binding.get("contract_path") != contract
+            or not binding.get("contract_sha256")):
+        raise ValueError("Autonomous publication requires the selected controller binding")
+    journal = workflow.agent_implementation_proof_module.agent.operation_journal
+    deadline = journal.autonomous_deadline(contract)
+    if deadline is None:
+        raise ValueError("Original autonomous deadline is unavailable")
+    def before_link():
+        if journal.autonomous_deadline(contract) != deadline or datetime.now(timezone.utc) >= deadline:
+            raise TimeoutError("Original autonomous deadline reached or changed")
+    return before_link, deadline
+
+
 def main():
     import importlib.util
     spec = importlib.util.spec_from_file_location("ship_state_cli", Path(__file__).resolve().parent.parent / "lib" / "state_cli.py")
@@ -1146,6 +1162,8 @@ def main():
 
 def main_dispatch(args):
     if args.command != "replace-setup" and getattr(args, "contract", None):
+        publication_guard, lock_deadline = (autonomous_publication_guard(load_workflow(), args.contract)
+                                            if getattr(args, "autonomous_deadline", False) else (None, None))
         policies = contract_read_policy(args.contract)
         source = guard_excluded_paths(Path(args.contract).absolute(), policies, pinned=bool(policies))
         if not policies:
@@ -1154,8 +1172,19 @@ def main_dispatch(args):
         guard_excluded_paths(root, policies, pinned=bool(policies))
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if lock_deadline is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    publication_guard()
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(.05)
             try:
+                if publication_guard is not None:
+                    publication_guard()
                 result = dispatch(args)
                 if _helper_access_binding is not None:
                     contract_read_policy(args.contract)
@@ -1461,12 +1490,20 @@ def dispatch(args):
                 sys.exit(1)
             return
         elif args.command == "transition":
-            workflow.transition(args.contract, args.repo, args.file, args.out)
+            before_link, lock_deadline = None, None
+            if args.autonomous_deadline:
+                before_link, lock_deadline = autonomous_publication_guard(workflow, args.contract)
+            workflow.transition(args.contract, args.repo, args.file, args.out, before_link=before_link,
+                                lock_deadline=lock_deadline)
         elif args.command == "complete":
             workflow.complete(args.contract, args.out)
         elif args.command == "packet":
             workflow.packet(args.contract, args.repo, args.scope, args.baseline, args.out)
         elif args.command == "record-evidence":
+            if args.autonomous_deadline and args.batch:
+                raise ValueError("Autonomous evidence publication does not support batch mode")
+            before_link = (autonomous_publication_guard(workflow, args.contract)[0]
+                           if args.autonomous_deadline else None)
             if args.batch:
                 if args.batch == "-":
                     raw = sys.stdin.read()
@@ -1489,7 +1526,7 @@ def dispatch(args):
             elif args.from_file:
                 if not args.repo or not args.out:
                     raise ValueError("record-evidence needs --repo and --out (or --batch)")
-                workflow.record_evidence(args.contract, args.repo, args.from_file, args.out)
+                workflow.record_evidence(args.contract, args.repo, args.from_file, args.out, before_link=before_link)
             else:
                 if not args.repo or not args.out:
                     raise ValueError("record-evidence needs --repo and --out (or --batch)")
@@ -1504,13 +1541,16 @@ def dispatch(args):
                 record.update({key: value for key, value in values.items() if value is not None})
                 if args.artifact:
                     record["artifact_paths"] = args.artifact
-                workflow.record_evidence_record(args.contract, args.repo, record, args.out)
+                workflow.record_evidence_record(args.contract, args.repo, record, args.out, before_link=before_link)
         elif args.command == "phase":
+            before_link, lock_deadline = (autonomous_publication_guard(workflow, args.contract)
+                                          if args.autonomous_deadline else (None, None))
             if args.file:
                 value = workflow.contract(args.contract)
                 request = workflow.guarded_load(workflow.absolute_file(args.file, value), value)
                 require(request.get("phase") != "requirement-check", "Requirement checks must run through the runner")
-                workflow.phase_from_record(args.contract, request, args.out)
+                workflow.phase_from_record(args.contract, request, args.out, before_link=before_link,
+                                           lock_deadline=lock_deadline)
             else:
                 if not args.phase_id:
                     raise ValueError("phase needs --file or --phase-id")
@@ -1532,7 +1572,7 @@ def dispatch(args):
                     checker_evidence_paths=args.checker_evidence_paths,
                     repair_recovery_path=args.repair_recovery_path,
                     recovery_phase_id=args.recovery_phase_id, finding_id=args.finding_id,
-                    tool_use_id=args.tool_use_id)
+                    tool_use_id=args.tool_use_id, before_link=before_link, lock_deadline=lock_deadline)
         elif args.command == "digest":
             result = (workflow.digest_all_repos(args.contract, args.verbose) if args.all_repos
                       else workflow.digest(args.contract, args.repo, args.verbose))

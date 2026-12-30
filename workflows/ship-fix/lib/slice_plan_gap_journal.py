@@ -12,6 +12,24 @@ def load(name):
     return module
 
 
+def journal_scope(contract, value, repo, slice_id, task, *, workflow):
+    """Use the original author's scope for its preserved first-touch journal."""
+    if task.get("slice_failed_check") is not True:
+        return task["write_scope"]
+    rows = workflow.history(contract.parent / repo / "slices" / slice_id, value)
+    workflow.require(bool(rows), "Original slice task is missing")
+    first = rows[0][2]
+    path = first.get("implementation_task_path")
+    workflow.require(isinstance(path, str) and first.get("artifact_hashes", {}).get(path)
+                     == workflow.guarded_sha(path, value), "Original slice task changed")
+    original = workflow.guarded_load(path, value)
+    workflow.require(isinstance(original, dict) and original.get("contract") == str(contract)
+                     and original.get("repo") == repo and original.get("slice_id") == slice_id
+                     and all(original.get(key) == task.get(key) for key in ("repo_path", "touched", "baseline_dir"))
+                     and isinstance(original.get("write_scope"), list), "Original slice journal differs")
+    return original["write_scope"]
+
+
 def snapshot(contract_path, value, repo, slice_id, identifier, task_path, *, workflow):
     """Observe immutable first-touch records without claiming that the phase succeeded."""
     contract, task_path = Path(contract_path), Path(task_path)
@@ -19,7 +37,8 @@ def snapshot(contract_path, value, repo, slice_id, identifier, task_path, *, wor
     task = workflow.guarded_load(task_path, value)
     workflow.require(isinstance(task, dict) and task.get("contract") == str(contract) and task.get("repo") == repo
                      and task.get("slice_id") == slice_id and task.get("slice_author_phase_id") == identifier
-                     and task.get("slice_plan_gap") is True, "Plan-gap journal belongs to another task")
+                     and ((task.get("slice_plan_gap") is True) != (task.get("slice_failed_check") is True)),
+                     "Integration journal belongs to another task")
     policies = workflow.read_policy(value)
     root = workflow.guarded_resolve(Path(task["repo_path"]).absolute(), value)
     scope = workflow.guarded_resolve(Path(task["touched"]).absolute(), value)
@@ -56,6 +75,7 @@ def snapshot(contract_path, value, repo, slice_id, identifier, task_path, *, wor
         binding = {"kind": "git", "path": git["path"], "sha256": git["sha256"], "baselines": git["baselines"]}
     workflow.require(initial["repo_path"] == str(root), "Plan-gap initial inventory belongs to another repository")
     initial_files = names.files(initial["files"])
+    scope_paths = journal_scope(contract, value, repo, slice_id, task, workflow=workflow)
     guard = lambda item: workflow.state.guard_excluded_paths(Path(item).absolute(), policies, pinned=bool(policies))
     entries = {}
     for path, prepared in sorted(journal["prepared"].items()) if journal else ():
@@ -64,7 +84,7 @@ def snapshot(contract_path, value, repo, slice_id, identifier, task_path, *, wor
         workflow.require(record is not None and record == prepared.get("baseline")
                          and record["state"] == initial_files.get(names.key(path), workflow.state.MISSING)
                          and workflow.state.file_state(target, pinned=True) == record["state"]
-                         and workflow.in_scope(path, task["write_scope"], names),
+                         and workflow.in_scope(path, scope_paths, names),
                          "Plan-gap first-touch baseline differs from run start")
         prepared_path = journal["directory"] / "prepared" / (workflow.state.digest(path) + ".json")
         marker_path = workflow.state.baseline_marker_directory(baseline) / (workflow.state.digest(record["path"]) + ".json")
@@ -94,7 +114,8 @@ def verify(contract_path, value, repo, slice_id, identifier, task_path, saved, *
                      and saved.get("task_path") == str(task_path) and saved.get("task_sha256") == workflow.guarded_sha(task_path, value),
                      "Invalid historical plan-gap journal snapshot")
     task = workflow.guarded_load(task_path, value)
-    workflow.require(isinstance(task, dict) and task.get("slice_plan_gap") is True
+    workflow.require(isinstance(task, dict)
+                     and ((task.get("slice_plan_gap") is True) != (task.get("slice_failed_check") is True))
                      and task.get("slice_author_phase_id") == identifier and task.get("repo") == repo
                      and task.get("slice_id") == slice_id and task.get("contract") == str(contract),
                      "Historical plan-gap journal task differs")
@@ -135,6 +156,7 @@ def verify(contract_path, value, repo, slice_id, identifier, task_path, saved, *
                      "Invalid historical plan-gap touched paths")
     names = workflow.source_names(value, repo)
     initial_files = names.files(initial["files"])
+    scope_paths = journal_scope(contract, value, repo, slice_id, task, workflow=workflow)
     guard = lambda item: workflow.state.guard_excluded_paths(Path(item).absolute(), policies, pinned=bool(policies))
     confirmed = set()
     for path, entry in saved["prepared"].items():
@@ -147,7 +169,7 @@ def verify(contract_path, value, repo, slice_id, identifier, task_path, saved, *
         workflow.require(isinstance(record, dict) and record == entry["baseline"] == prepared.get("baseline")
                          and record["state"] == initial_files.get(names.key(path), workflow.state.MISSING)
                          and workflow.state.file_state(target, pinned=True) == record["state"]
-                         and workflow.in_scope(path, task["write_scope"], names), "Historical plan-gap baseline changed")
+                         and workflow.in_scope(path, scope_paths, names), "Historical plan-gap baseline changed")
         refs = {str(journal["directory"] / "prepared" / (workflow.state.digest(path) + ".json")),
                 str(workflow.state.baseline_marker_directory(baseline) / (workflow.state.digest(record["path"]) + ".json"))}
         if entry["confirmed"]:

@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 _current = ContextVar("ship_controller_access_binding", default=None)
+_read_overlays = ContextVar("ship_controller_read_overlays", default=())
 _runtime_access = None
 
 
@@ -25,8 +26,7 @@ def runtime_access():
     return _runtime_access
 
 
-def merge(path, inherited_policy=(), expected_sha256=None):
-    """Add, never replace, restrictions imposed by the supervising controller."""
+def _merge_selected(path, inherited_policy=(), expected_sha256=None):
     binding = current()
     policies = tuple(inherited_policy)
     if binding is None:
@@ -44,6 +44,27 @@ def merge(path, inherited_policy=(), expected_sha256=None):
     return policies, expected_sha256
 
 
+def merge(path, inherited_policy=(), expected_sha256=None):
+    """Add controller and temporary read restrictions without changing the selection."""
+    policies, expected = _merge_selected(path, inherited_policy, expected_sha256)
+    for overlay in _read_overlays.get():
+        policies = (*policies, *(item for item in overlay if item not in policies))
+    return policies, expected
+
+
+@contextmanager
+def read_scope(contract, policies):
+    """Add read restrictions without manufacturing a worker-selection binding."""
+    path = Path(contract)
+    if not path.is_absolute():
+        raise ValueError("Controller contract path must be absolute")
+    token = _read_overlays.set((*_read_overlays.get(), tuple(policies)))
+    try:
+        yield
+    finally:
+        _read_overlays.reset(token)
+
+
 @contextmanager
 def scope(contract, inherited_policy, expected_sha256):
     path = Path(contract)
@@ -52,7 +73,7 @@ def scope(contract, inherited_policy, expected_sha256):
     prior = current()
     if prior is not None and Path(prior["contract_path"]) != path:
         raise ValueError("Nested controller contract differs from selected target")
-    policies, expected = merge(path, inherited_policy, expected_sha256)
+    policies, expected = _merge_selected(path, inherited_policy, expected_sha256)
     token = _current.set({"contract_path": str(path), "contract_sha256": expected,
                           "inherited_policy": policies})
     try:

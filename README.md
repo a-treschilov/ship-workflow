@@ -168,11 +168,15 @@ unavailable observation can be followed by `ship_run.py recover` after the activ
 the available observation permits one author retry in the same run and retains the original budgets and evidence.
 An exhausted repository reviewer can use the same observed host correction within the shared recovery allowance;
 its new independent review must still complete and seal the recovery evidence.
+If the selected executable is missing before a new author or reviewer dispatch has a recorded pre-intent retirement,
+status identifies the executable and asks for evidence inspection. Correcting it alone does not currently authorize
+same-run continuation; the controller requires reconciliation.
 The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
 demonstrate the expected symptom or success.
 For a failed check after slice integration, an independent observer can identify a uniquely owned source path
-and affected dependent slices after confirming the failed operation's result. The current controller reports that attribution and blocks until the scoped
-slice repair path is available and the exit of descendants of earlier writers and checks can be verified.
+and affected dependent slices after confirming the failed operation's result. The controller reserves the existing
+gate-fix budget, routes the scoped repair to the original author and repeats affected checks and reviews. It waits
+for confirmed completion of earlier operations; an unbound or uncertain operation requires reconciliation.
 Unexpected controller exceptions are recorded and retried up to `autonomy.technical_retries` for the same
 observed lifecycle state, including across controller restarts. A new durable state gets its own bounded allowance;
 source drift alone does not reset it. A reported blocker remains a blocker, and only the normal evidence checks
@@ -249,13 +253,15 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
 on resume when the original binding can be verified. The direct resume command cannot authenticate the original
-inherited policy of a stopped integrated-slice attribution. These commands operate on an
+inherited policy of a saved worker observation. These commands operate on an
 existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
 If controller status is unreadable or invalid, or is missing while its configuration exists, direct start requires
 reconciliation unless the launch fence confirms the first launch was cancelled or failed before dispatch. When
-both status and configuration are missing, direct start cannot safely inspect operations
-without the original policy and may miss a live worker; retain the run and reconcile its evidence before starting it.
+status is missing, start and status check for integrated-slice attribution names in operations and telemetry under the
+available read policy; matching or inaccessible evidence requires reconciliation without opening the operation.
+Without the original policy they cannot verify every kind of worker; retain the run and reconcile its evidence before starting it.
+Direct status, resume and recovery reject a `contract.json` that is already a symlink; stop retains its previous behavior.
 Missing controller or guard locks alongside surviving controller evidence require reconciliation; the control
 commands do not recreate those missing locks. Start and status also require reconciliation for a missing saved
 control lock. `stop_request_may_exist` indicates that a stop request may already exist, including one published by
@@ -274,11 +280,16 @@ preflight correction, a confirmed unavailable pre-review/gates dependency correc
 host launch; it revalidates the original operation and correction before restarting the same controller. It can also
 resume observation of an orderly stopped integrated-slice attribution without starting a replacement worker when the
 original policy has no read exclusions. Uncertain or interrupted dispatches remain subject to reconciliation.
+Bound resume can reobserve an initial whole-repository author or reviewer after a stop or interrupted dispatch and
+reconcile a confirmed handoff under the original selection and deadline. Missing or unverified operation evidence
+remains uncertain; it does not authorize a replacement worker.
 Unbound controller commands cannot accept an inherited read policy before opening the contract.
 The host must guard the `ship_run.py` entry point before Python opens it; see the
 [protocol](workflows/ship-fix/PROTOCOL.md) for the helper-loading and trusted-namespace limits.
 `status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
 budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
+Slice and whole-repository pre-review and gate diagnostics count validated technical retries separately from dependency
+recoveries. During attribution, the failed check's budget is labelled separately in the diagnosis and evidence.
 If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require
 observation. Both status paths report a recorded completion as uncertain when its required budget or deadline
 audit fails, retaining the recorded status and evidence. A live or unconfirmed operation also prevents a settled

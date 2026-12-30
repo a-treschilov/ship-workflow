@@ -1,6 +1,7 @@
 """Mechanical artifact steps for implementer: CLI behaviour on a temporary git checkout."""
 
 import importlib.util
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -317,6 +319,75 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(self.cli("scope-check").returncode, 0)
         self.assertEqual(json.loads(self.touched.read_text()), ["src/a.txt", "src/new.txt"])
 
+    def test_failed_check_scope_preserves_unchanged_original_author_paths(self):
+        other = self.repo / "src/b.txt"
+        other.write_text("b0\n")
+        initial = artifacts.state.capture(self.repo, ["src/a.txt", "src/b.txt"])
+        self.assertEqual(self.cli("begin-edit", "src/a.txt", "src/b.txt").returncode, 0)
+        (self.repo / "src/a.txt").write_text("a1\n")
+        other.write_text("b1\n")
+        result = self.cli("scope-check")
+        self.assertEqual(0, result.returncode, result.stderr)
+        start_source = artifacts.state.capture(self.repo, ["src/a.txt", "src/b.txt"])
+        (self.repo / "src/a.txt").write_text("a2\n")
+        task = artifacts.task_file(self.task)
+        task.update(slice_failed_check=True, slice_id="a", slice_author_phase_id="phase",
+                    integration_checkpoint_path="/run/checkpoint", write_scope=["src/a.txt"])
+        value = json.loads(self.contract.read_text())
+        value["telemetry_policy"]["agent_slice_implementation_required"] = True
+        start = {"event": "phase-start", "phase": "review-fix", "phase_id": "phase", "run_id": "run-1",
+                 "repo": "repo", "slice_id": "a", "slice_integration_source": {"start_manifest": "/run/source"}}
+        events = [(1, self.run_dir / "repo/state-1.json", {"initial_manifest": "/run/initial"})]
+        with patch.object(artifacts.workflow, "history", return_value=events), \
+             patch.object(artifacts.workflow, "contract", return_value=value), \
+             patch.object(artifacts.workflow, "capture_policy", return_value=([], [])), \
+             patch.object(artifacts.workflow, "guarded_load", return_value=start), \
+             patch.object(artifacts.workflow, "manifest", return_value=start_source), \
+             patch.object(artifacts.state, "checked_manifest", return_value=initial), \
+             patch.object(artifacts, "integration_context"):
+            artifacts.scope_check(task)
+            other.write_text("unauthorized\n")
+            with self.assertRaisesRegex(ValueError, "Outside write_scope"):
+                artifacts.scope_check(task)
+
+    def test_failed_check_scope_preserves_original_author_deletion(self):
+        other = self.repo / "src/b.txt"
+        other.write_text("b0\n")
+        initial = artifacts.state.capture(self.repo, ["src/a.txt", "src/b.txt"])
+        self.assertEqual(self.cli("begin-edit", "src/a.txt", "src/b.txt").returncode, 0)
+        (self.repo / "src/a.txt").write_text("a1\n")
+        other.unlink()
+        result = self.cli("scope-check")
+        self.assertEqual(0, result.returncode, result.stderr)
+        start_source = artifacts.state.capture(self.repo, ["src/a.txt", "src/b.txt"])
+        (self.repo / "src/a.txt").write_text("a2\n")
+        task = artifacts.task_file(self.task)
+        task.update(slice_failed_check=True, slice_id="a", slice_author_phase_id="phase",
+                    integration_checkpoint_path="/run/checkpoint", write_scope=["src/a.txt"])
+        value = json.loads(self.contract.read_text())
+        value["telemetry_policy"]["agent_slice_implementation_required"] = True
+        start = {"event": "phase-start", "phase": "review-fix", "phase_id": "phase", "run_id": "run-1",
+                 "repo": "repo", "slice_id": "a", "slice_integration_source": {"start_manifest": "/run/source"}}
+        events = [(1, self.run_dir / "repo/state-1.json", {"initial_manifest": "/run/initial"})]
+        with patch.object(artifacts.workflow, "history", return_value=events), \
+             patch.object(artifacts.workflow, "contract", return_value=value), \
+             patch.object(artifacts.workflow, "capture_policy", return_value=([], [])), \
+             patch.object(artifacts.workflow, "guarded_load", return_value=start), \
+             patch.object(artifacts.workflow, "manifest", return_value=start_source), \
+             patch.object(artifacts.state, "checked_manifest", return_value=initial), \
+             patch.object(artifacts, "integration_context"):
+            artifacts.scope_check(task)
+            other.write_text("unauthorized\n")
+            with self.assertRaisesRegex(ValueError, "Outside write_scope"):
+                artifacts.scope_check(task)
+
+    def test_expired_deadline_does_not_start_artifact_work(self):
+        marker = self.run_dir / "activity-started.json"
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            artifacts.workflow.mark_work_started(str(self.contract), "repo",
+                deadline=datetime.now(timezone.utc) - timedelta(seconds=1))
+        self.assertFalse(marker.exists())
+
     def test_scope_check_refuses_modified_first_touch_backup(self):
         self.assertEqual(self.cli("begin-edit", "src/a.txt").returncode, 0)
         (self.repo / "src/a.txt").write_text("changed\n")
@@ -556,6 +627,17 @@ class ArtifactTests(unittest.TestCase):
                          shlex.join(["python3", "-c", "print('check')"]))
         self.assertEqual(self.cli("run", "r3", "--check", "missing").returncode, 2)
 
+    def test_run_refuses_changed_declared_command_before_execution(self):
+        task = {"evidence_dir": str(self.evidence), "contract": str(self.contract), "repo": "repo"}
+        contract = {"pre_review_checks": {"repo": [{"id": "check", "argv": ["new-command"]}]}}
+        boundary = SimpleNamespace(command_sha256=artifacts.command_identity(["original-command"]))
+        with patch.object(artifacts, "task_load", return_value=contract), \
+             patch.object(artifacts.workflow, "staged_deliverables", return_value=[]), \
+             patch.object(artifacts, "bounded_run") as spawn:
+            with self.assertRaisesRegex(ValueError, "command changed before execution"):
+                artifacts.run(task, "check", [], "check", boundary=boundary)
+            spawn.assert_not_called()
+
     def test_applied_takes_verification_kind_from_review(self):
         findings = self.run_dir / "round-1-findings.json"
         findings.write_text(json.dumps({"schema_version": 2, "run_id": "run-1", "repo": "repo", "round": 1,
@@ -623,6 +705,53 @@ class ArtifactTests(unittest.TestCase):
         outside = self.cli("capsule", str(draft), "--agent-id", "agent-x", "--out", str(self.run_dir / "outside.json"))
         self.assertEqual(2, outside.returncode)
         self.assertFalse((self.run_dir / "outside.json").exists())
+
+    def test_capsule_publication_guard_preserves_partial_evidence(self):
+        self.assertEqual(0, self.cli("begin-edit", "src/a.txt").returncode)
+        draft = self.run_dir / "draft.json"
+        fields = {field: [] for field in artifacts.CAPSULE_FIELDS}
+        fields["task"] = "fix alpha"
+        draft.write_text(json.dumps(fields))
+        target = self.evidence / "capsules/implement-1.json"
+        task = artifacts.task_file(self.task)
+        calls = []
+        def expire():
+            calls.append(True)
+            if len(calls) == 2:
+                raise TimeoutError("Original deadline reached")
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            artifacts.capsule(task, str(draft), "agent-x", out=str(target), before_link=expire)
+        intent = target.with_name("implement-1.intent.json")
+        original = intent.read_bytes()
+        self.assertFalse(target.with_name("implement-1.manifest.json").exists())
+        self.assertFalse(target.exists())
+        artifacts.capsule(task, str(draft), "agent-x", out=str(target))
+        self.assertEqual(original, intent.read_bytes())
+        self.assertTrue(target.exists())
+
+    def test_scope_publication_guard_preserves_prior_scope_and_journal(self):
+        scope = self.run_dir / "guarded-scope.json"
+        scope.write_text('["original"]\n')
+        journal = {"directory": self.run_dir / "guarded-journal"}
+        def expire():
+            raise TimeoutError("Original deadline reached")
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            artifacts.state.touched_scope.write_record(artifacts.state, journal, "confirmed", "src/a.txt",
+                                                       {"path": "src/a.txt"}, (), before_link=expire)
+        target = journal["directory"] / "confirmed" / (artifacts.state.digest("src/a.txt") + ".json")
+        self.assertFalse(target.exists())
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            artifacts.state.touched_scope.publish(artifacts.state, scope, ["new"], before_replace=expire)
+        self.assertEqual(["original"], json.loads(scope.read_text()))
+
+    def test_deadline_guarded_artifact_rejects_unbound_task_before_read(self):
+        commands = (["scope-check", "--autonomous-deadline"],
+                    ["capsule", "/draft", "--agent-id", "author", "--autonomous-deadline"])
+        with patch.object(artifacts, "task_file", side_effect=AssertionError("task read")), \
+             patch.object(artifacts, "load_task_input", side_effect=AssertionError("task read")):
+            for command in commands:
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, "selected controller binding"):
+                    artifacts.main(["--task", "/excluded/task.json", *command])
 
     def test_capsule_needs_agent_id_and_refuses_bad_drafts(self):
         self.cli("begin-edit", "src/a.txt")

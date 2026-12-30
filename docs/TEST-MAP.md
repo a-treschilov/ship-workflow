@@ -272,6 +272,9 @@ Model configuration text validation now runs in `test_agent_models_unit.py`, whi
 files, generating roles, and checking symlink protections remain in `test_agent_models.py`; both stay in the fast
 selection. The consumer-preflight decision with mocked history and producer observations is isolated in
 `test_autonomous_gates_unit.py`; the gate suite still exercises actual probe execution and repository locks.
+Reserved failed-check phase routing is covered in `test_reserved_slice_phase_unit.py`. The slice attribution
+integration suite exercises the original author's scoped repair, dependent rechecks, review and assessment,
+including a dependent check that requires its own author's repair.
 
 The exclusive archive rename case is isolated in `test_archive_rename_integration.py`. It uses real directory
 descriptors and files, retaining both no-overwrite and successful-rename assertions, without staging an entire

@@ -62,6 +62,16 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.assertFalse((operations / "supervisor-control.lock").exists())
         self.assertFalse((operations / "supervisor-request.lock").exists())
 
+    def test_unbound_dependency_recovery_reports_its_actual_context(self):
+        operations = self.run / "operations"
+        operations.mkdir(exist_ok=True)
+        (operations / "supervisor-status.json").write_text("{}")
+        result = supervisor.legacy_dependency_recovery(
+            self.project, self.contract, "recovery-probe-" + "0" * 64, "Service restored")
+        self.assertEqual("uncertain", result["status"])
+        self.assertEqual("Original controller selection is required before recovery", result["reason"])
+        self.assertEqual("inspect-evidence", result["next_action"])
+
     def test_controller_start_does_not_replace_reconciliation_stop(self):
         directory = self.run / "operations"
         directory.mkdir(exist_ok=True)
@@ -128,15 +138,17 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         first = self.step(inherited_policy=policy, expected_contract_sha256=selected)
         self.assertEqual("running", first["status"], first)
         deadline = time.monotonic() + 60
-        results = []
+        failures = []
         while time.monotonic() < deadline:
-            results = list((self.run / "operations").glob("auto-preflight-*-result.json"))
-            if results:
+            failures = [path for path in (self.run / "operations").glob("auto-preflight-*-worker-stderr")
+                        if "Runtime contract changed" in path.read_text(errors="replace")]
+            if failures:
                 break
             time.sleep(.05)
-        self.assertEqual(1, len(results))
-        result = json.loads(results[0].read_text())
-        self.assertNotEqual(0, result["exit_code"])
+        self.assertEqual(1, len(failures), failures)
+        self.assertNotEqual(selected, workflow.sha(self.contract))
+        self.assertFalse(list((self.run / "operations").glob("auto-preflight-*-result.json")))
+        self.assertEqual(1, len(list((self.run / "operations").glob("auto-preflight-*-process-end.json"))))
         self.assertFalse(list((self.run / "preflight").rglob("*-after.json")))
         self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
 
@@ -567,6 +579,17 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.scenario_interruption = True
         self.test_auto_completes_with_legacy_shell_gate()
 
+    def test_installed_auto_recovers_scenario_dependency_on_same_run(self):
+        self.scenario_probe = True
+        self.scenario_dependency_recovery = True
+        self.test_auto_completes_with_legacy_shell_gate()
+
+    def test_installed_auto_recovers_final_scenario_dependency_on_same_run(self):
+        self.scenario_probe = True
+        self.scenario_dependency_recovery = True
+        self.scenario_dependency_final = True
+        self.test_auto_completes_with_legacy_shell_gate()
+
     def test_controller_repairs_failed_pre_review_with_static_check_and_deliverable(self):
         self.exercise_static_gate_repair(static=True)
 
@@ -644,6 +667,17 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                 "argv": [sys.executable, "-c", probe], "failure": {"exit_code": 2, "stream": "stdout",
                 "contains": "original symptom"}, "success": {"stream": "stdout", "contains": "corrected behavior"},
                 "input_paths": [str(shared_input)]}})
+            if getattr(self, "scenario_dependency_recovery", False):
+                scenario_marker = self.project / "scenario-dependency-restored"
+                scenario = proposal["contract"]["acceptance"]["scenario_probes"]["api"]
+                scenario["argv"] = [sys.executable, "-c", "from pathlib import Path; import sys; "
+                    "ready=Path(%r).exists(); before=Path('source.txt').read_text().startswith('before'); "
+                    "ok=ready or (before and %r); "
+                    "print(('original symptom' if before else 'corrected behavior') if ok else 'unavailable'); "
+                    "sys.exit((2 if before else 0) if ok else 3)" %
+                    (str(scenario_marker), bool(getattr(self, "scenario_dependency_final", False)))]
+                scenario["recovery_probe"] = {"argv": [sys.executable, "-c", "from pathlib import Path; import sys; "
+                    "sys.exit(0 if Path(%r).exists() else 7)" % str(scenario_marker)], "unavailable_exit_code": 7}
             if getattr(self, "scenario_unavailable", None) == "launch":
                 proposal["contract"]["acceptance"]["scenario_probes"]["api"]["argv"] = [str(self.project / "missing-probe")]
             elif getattr(self, "scenario_unavailable", None) == "environment":
@@ -850,6 +884,68 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                     (outcome["status"] == "uncertain" and outcome.get("recorded_status") == "blocked")):
                 break
             time.sleep(.5 if getattr(self, "scenario_probe", False) else .05)
+        if getattr(self, "scenario_dependency_recovery", False):
+            recorded = outcome["last_result"] if outcome.get("recorded_status") == "blocked" else outcome
+            self.assertEqual("Declared scenario dependency is unavailable", recorded.get("reason"), outcome)
+            bootstrap_directory = Path(json.loads(started.stdout)["bootstrap_dir"])
+            stdout = (bootstrap_directory / "bootstrap-1-stdout").read_bytes()
+            process_end = json.loads((bootstrap_directory / "bootstrap-1-process-end.json").read_text())
+            self.assertEqual(process_end["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
+            config_sha = json.loads(stdout.splitlines()[-1])["controller_config_sha256"]
+            binding = ["--contract", contract, "--contract-sha256", workflow.sha(contract),
+                       "--controller-config-sha256", config_sha,
+                       "--repositories", args[args.index("--repositories") + 1],
+                       "--read-policy", args[args.index("--read-policy") + 1]]
+            runner = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py"]
+            def control(command, *extra):
+                result = subprocess.run([*runner, command, *binding, *extra], cwd=self.project,
+                                        capture_output=True, text=True, timeout=90)
+                self.assertEqual(0, result.returncode, result.stderr)
+                return json.loads(result.stdout)
+            status = control("status")
+            expected_stage = "scenario-after" if getattr(self, "scenario_dependency_final", False) else "scenario-before"
+            self.assertEqual(("blocked", expected_stage, "recover"),
+                             (status["status"], status["diagnosis"]["stage"], status["diagnosis"]["next_action"]), status)
+            original_config = (run / "operations/supervisor-config.json").read_bytes()
+            original_scheduler = (run / "operations/scheduler-start.json").read_bytes()
+            original_history = {str(path): path.read_bytes() for _, path, _ in workflow.history(run / "api")}
+            original_task = run / "operations" / (recorded["phase_id"] + "-scenario-task.json")
+            original_task_bytes = original_task.read_bytes()
+            wrong_binding = list(binding)
+            wrong_binding[wrong_binding.index(config_sha)] = "0" * 64
+            rejected = subprocess.run([*runner, "recover", *wrong_binding, "--blocker", recorded["blocker"],
+                                       "--reason", "Restored scenario dependency"], cwd=self.project,
+                                      capture_output=True, text=True, timeout=90)
+            if rejected.returncode == 0:
+                self.assertNotEqual("recorded", json.loads(rejected.stdout).get("status"), rejected.stdout)
+            self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
+            scenario_marker.touch()
+            blocker = recorded["blocker"]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                recoveries = list(pool.map(lambda _: control("recover", "--blocker", blocker,
+                                                            "--reason", "Restored scenario dependency"), range(2)))
+            for recovery in recoveries:
+                self.assertEqual(1, recovery.get("recovery"), recovery)
+            limit = time.monotonic() + 180
+            while time.monotonic() < limit:
+                status = control("status")
+                if status["diagnosis"]["next_action"] == "resume":
+                    break
+                control("recover", "--blocker", blocker, "--reason", "Restored scenario dependency")
+                time.sleep(.1)
+            self.assertEqual("resume", status["diagnosis"]["next_action"], {"status": status, "recoveries": recoveries})
+            self.assertEqual(1, len(list((run / "operations").glob("same-run-recovery-*-request.json"))))
+            resumed = control("resume")
+            self.assertEqual("running", resumed["status"], resumed)
+            while time.monotonic() < deadline:
+                outcome = supervisor.status(contract)
+                if outcome["status"] in {"blocked", "completed"}:
+                    break
+                time.sleep(.2)
+            self.assertEqual(original_config, (run / "operations/supervisor-config.json").read_bytes())
+            self.assertEqual(original_scheduler, (run / "operations/scheduler-start.json").read_bytes())
+            self.assertEqual(original_task_bytes, original_task.read_bytes())
+            self.assertTrue(all(Path(path).read_bytes() == data for path, data in original_history.items()))
         if getattr(self, "gate_dependency_recovery", False):
             if outcome.get("status") == "uncertain" and outcome.get("recorded_status") == "blocked":
                 outcome = outcome["last_result"]
@@ -972,6 +1068,11 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual("blocked", outcome["status"], outcome)
             return
         if getattr(self, "scenario_unavailable", None):
+            if outcome.get("status") == "uncertain":
+                self.assertEqual("blocked", outcome.get("recorded_status"), outcome)
+                self.assertTrue(outcome.get("reconciliation_required"), outcome)
+                self.assertEqual("observe", outcome.get("next_action"), outcome)
+                outcome = outcome["last_result"]
             self.assertEqual(("blocked", "scenario-before"), (outcome.get("status"), outcome.get("stage")), outcome)
             expected = "unavailable" if self.scenario_unavailable == "launch" else "unexpected-failure"
             self.assertEqual(expected, outcome.get("scenario_observation"))
@@ -995,9 +1096,41 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                     cwd=self.project, capture_output=True, text=True, timeout=60)
                 self.assertEqual(0, observed.returncode, observed.stderr)
                 status = json.loads(observed.stdout)
-                self.assertEqual(("blocked", expected), (status["status"], status.get("scenario_observation")))
+                self.assertEqual("uncertain", status["status"], status)
+                self.assertTrue(status["reconciliation_required"])
+                self.assertEqual(("blocked", expected),
+                                 (status["recorded_status"], status["last_result"].get("scenario_observation")))
                 self.assertEqual("scenario-before", status["diagnosis"]["stage"])
-                self.assertEqual("inspect-evidence", status["diagnosis"]["next_action"])
+                self.assertEqual("observe", status["diagnosis"]["next_action"])
+            bootstrap_directory = Path(json.loads(started.stdout)["bootstrap_dir"])
+            stdout = (bootstrap_directory / "bootstrap-1-stdout").read_bytes()
+            process_end = json.loads((bootstrap_directory / "bootstrap-1-process-end.json").read_text())
+            self.assertEqual(process_end["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
+            response = json.loads(stdout.splitlines()[-1])
+            bound = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
+                "status", "--contract", contract, "--contract-sha256", workflow.sha(contract),
+                "--controller-config-sha256", response["controller_config_sha256"],
+                "--repositories", args[args.index("--repositories") + 1],
+                "--read-policy", args[args.index("--read-policy") + 1]],
+                cwd=self.project, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, bound.returncode, bound.stderr)
+            bound_status = json.loads(bound.stdout)
+            self.assertEqual("blocked", bound_status["status"], bound_status)
+            self.assertEqual(expected, bound_status["scenario_observation"])
+            self.assertEqual("inspect-evidence", bound_status["diagnosis"]["next_action"])
+            scenario_tasks = list((run / "operations").glob("auto-scenario-*-scenario-task.json"))
+            self.assertEqual(1, len(scenario_tasks))
+            original_task = scenario_tasks[0].read_bytes()
+            altered = json.loads(original_task)
+            altered["repo"] = "foreign"
+            scenario_tasks[0].write_text(json.dumps(altered))
+            try:
+                rejected = subprocess.run(bound.args, cwd=self.project, capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, rejected.returncode, rejected.stderr)
+                self.assertEqual("uncertain", json.loads(rejected.stdout)["status"], rejected.stdout)
+                self.assertEqual(1, len(list((run / "operations").glob("auto-scenario-*-intent.json"))))
+            finally:
+                scenario_tasks[0].write_bytes(original_task)
             return
         self.assertEqual("completed", outcome["status"], outcome)
         self.assertEqual("after\n", self.source.read_text())
@@ -1244,8 +1377,17 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.assertEqual(1, len(injected))
         self.assertEqual(1, len(list(directory.glob("auto-review-*-intent.json"))))
         result = json.loads((directory / "supervisor-status.json").read_text())
+        self.assertEqual("uncertain", result["status"], result)
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual("observe", result["next_action"])
+        original_intent = next(directory.glob("auto-review-*-intent.json"))
+        original_bytes = original_intent.read_bytes()
+        supervisor.worker(config, lock)
+        result = json.loads((directory / "supervisor-status.json").read_text())
         self.assertEqual("blocked", result["status"], result)
         self.assertEqual("gates-passed", result["stage"])
+        self.assertEqual(original_bytes, original_intent.read_bytes())
+        self.assertEqual(1, len(list(directory.glob("auto-review-*-intent.json"))))
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_ship_archive_coverage_uses_real_completion_evidence(self):
@@ -1773,7 +1915,13 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             stdout, stderr = process.communicate(timeout=120)
             self.assertEqual(0, process.returncode, stderr)
             launched.append(json.loads(stdout))
-        self.assertTrue(all(item["status"] == "running" for item in launched), launched)
+        self.assertTrue(any(item["status"] == "running" for item in launched), launched)
+        for item in launched:
+            if item["status"] == "uncertain":
+                self.assertEqual("Supervisor control operation is in progress", item["reason"])
+                self.assertEqual("existing-run", item["preparation_status"])
+            else:
+                self.assertEqual("running", item["status"], item)
         self.assertEqual(1, len({item["contract_path"] for item in launched}))
         contract = launched[0]["contract_path"]
         self.addCleanup(supervisor.stop, contract)
@@ -2212,12 +2360,66 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_controller_stop_and_resume_preserves_active_author_edits(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=False)
+
+    def test_controller_stop_after_author_handoff_resumes_without_repeating_author(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=True)
+
+    def test_controller_reobserves_interrupted_author_dispatch_without_duplicate(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=False,
+                                                                               interrupted_dispatch=True)
+
+    def test_controller_resumes_confirmed_author_failure_within_original_budget(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=True,
+                                                                               technical_failure=True)
+
+    def test_controller_does_not_retry_author_after_budget_exhaustion(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=False,
+                                                                               technical_failure=True, technical_limit=0)
+
+    def test_controller_resumes_author_scope_reconciliation_with_original_baselines(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=True,
+                                                                               scope_failure=True)
+
+    def test_controller_reports_exhausted_author_scope_reconciliation_budget(self):
+        self.exercise_controller_stop_and_resume_preserves_active_author_edits(stop_after_handoff=False,
+                                                                               scope_failure=True, scope_limit=0)
+
+    def exercise_controller_stop_and_resume_preserves_active_author_edits(self, *, stop_after_handoff,
+                                                                          interrupted_dispatch=False,
+                                                                          technical_failure=False, technical_limit=1,
+                                                                          scope_failure=False, scope_limit=1):
+        exhausted = (technical_failure and technical_limit == 0) or (scope_failure and scope_limit == 0)
         self.c["telemetry_policy"]["agent_implementation_required"] = True
+        if technical_failure:
+            self.c["autonomy"]["technical_retries"] = technical_limit
+        if scope_failure:
+            self.c["telemetry_policy"].update(non_git_inventory_required=True, agent_repair_required=True,
+                agent_gate_repair_required=True, agent_checker_required=True, agent_plan_gap_required=True)
+            self.c["autonomy"].update(technical_retries=0, scope_reconciliation_retries=scope_limit)
         self.c["pre_review_checks"]["api"][0].pop("command")
         self.c["pre_review_checks"]["api"][0]["argv"] = [sys.executable, "-I", "-B", "-c", "print('early passed')"]
         self.save("contract.json", self.c)
-        self.ready()
+        if scope_failure:
+            descriptor = schedule.setup.descriptor_path(Path(self.contract), "api")
+            descriptor.parent.mkdir(parents=True, exist_ok=True)
+            descriptor.write_text(json.dumps({"schema_version": 1, "run_id": self.run.name, "repo": "api",
+                "contract_sha256": workflow.sha(self.contract), "scope": ["source.txt"],
+                "source_scope": ["source.txt"], "excludes": []}))
+            initialized = schedule.setup.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                                 verify_models=False)
+            self.assertEqual("initialized", initialized["status"], initialized)
+            event = workflow.history(self.run / "api")[-1][2]
+            self.base, self.scope = Path(event["baseline_dir"]), event["scope_path"]
+            proof = self.evidence("env.runtime", "static")
+            preflight = self.save("preflight.json", self.artifact(status="passed", evidence_paths=[proof]))
+            self.move("ready", preflight_path=preflight)
+        else:
+            self.ready()
+        baselines = {str(path.relative_to(self.base)): path.read_bytes() for path in self.base.rglob("*") if path.is_file()}
         body = json.loads(Path(self.review()).read_text())
+        if scope_failure:
+            body["coverage"]["read"].append("new-file.txt")
         self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
         marker, release = self.project / "author-edited", self.project / "release-author"
         reviewer = ('\nif not prompt.startswith("Bound implementation inputs"):\n'
@@ -2227,12 +2429,25 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
                     '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n'
                     '    sys.exit(0)\n')
         pause = ('import time\nmarker=pathlib.Path(' + repr(str(marker)) + ')\n'
-                 'release=pathlib.Path(' + repr(str(release)) + ')\nmarker.touch()\n'
+                 'release=pathlib.Path(' + repr(str(release)) + ')\nfirst=not marker.exists()\nmarker.touch()\n'
                  'while not release.exists(): time.sleep(.02)\n')
+        if technical_failure:
+            pause += ('if first:\n'
+                      '    for e in [{"type":"thread.started","thread_id":"writer-id"},'
+                      '{"type":"item.completed","item":{"type":"agent_message","text":"invalid"}},'
+                      '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n'
+                      '    sys.exit(0)\n')
+        if scope_failure:
+            pause += ('if first:\n'
+                      '    (pathlib.Path(task["repo_path"]) / "new-file.txt").write_text("new content\\n")\n'
+                      'else:\n'
+                      '    call("adopt-edit", "new-file.txt")\n')
         code = author_script().replace("prompt = sys.stdin.read()\n", "prompt = sys.stdin.read()\n" + reviewer)
+        if scope_failure:
+            code = code.replace('call("scope-check")\n', 'if not first: call("scope-check")\n')
         self.executable.write_text(code.replace('rows = evidence / "rows.json"', pause + 'rows = evidence / "rows.json"'))
         args = (self.project, self.contract, "codex", str(self.executable))
-        supervisor.start(*args)
+        started = supervisor.start(*args)
         self.addCleanup(supervisor.stop, self.contract)
         self.addCleanup(release.touch)
         deadline = time.monotonic() + 40
@@ -2245,21 +2460,103 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         outcome = {}
         while time.monotonic() < deadline:
             outcome = supervisor.status(self.contract)
-            if outcome["status"] == "stopped":
+            if outcome["status"] == "stopped" or outcome.get("recorded_status") == "stopped":
                 break
             time.sleep(.05)
-        self.assertEqual("stopped", outcome["status"])
+        self.assertEqual("stopped", outcome.get("recorded_status", outcome["status"]), outcome)
         self.assertEqual("ready", workflow.history(self.run / "api")[-1][2]["status"])
+        if interrupted_dispatch:
+            status_path = self.run / "operations" / "supervisor-status.json"
+            saved = json.loads(status_path.read_text())
+            previous = saved["last_result"]
+            marker = {"status": "uncertain", "stage": "implementation", "repo": previous["repo"],
+                      "phase_id": previous["phase_id"], "deadline_at": previous["deadline_at"],
+                      "observation_only": True, "observation": {"status": "unavailable", "possibly_live": True},
+                      "reconciliation_required": True, "next_action": "observe",
+                      "reason": "Author dispatch was interrupted; evidence requires reconciliation"}
+            status_path.write_text(json.dumps(marker))
+        repositories = [{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]
+        policy = {"read_excludes": self.c.get("read_excludes", {}),
+                  "inherited_read_policy": self.c.get("inherited_read_policy")}
+        command = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
+                   "--contract", self.contract, "--contract-sha256", workflow.sha(self.contract),
+                   "--controller-config-sha256", started["controller_config_sha256"],
+                   "--repositories", json.dumps(repositories), "--read-policy", json.dumps(policy)]
+        status_command = list(command)
+        status_command[4] = "status"
+        status = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, status.returncode, status.stderr)
+        diagnosis = json.loads(status.stdout)["diagnosis"]
+        self.assertEqual("resume", diagnosis["next_action"], diagnosis)
+        def resume_call():
+            return subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=90)
+        if interrupted_dispatch:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                completions = list(pool.map(lambda _: resume_call(), range(2)))
+        else:
+            completions = [resume_call()]
+        for completed in completions:
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            resumed = json.loads(completed.stdout)
+            self.assertEqual("running", resumed["status"], resumed)
         release.touch()
-        self.assertEqual("running", supervisor.start(*args)["status"])
+        if stop_after_handoff:
+            status_path = self.run / "operations" / "supervisor-status.json"
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                saved = json.loads(status_path.read_text())
+                if saved.get("stage") == "implementation-handoff":
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("Controller did not publish the confirmed author handoff")
+            self.assertEqual("stopping", supervisor.stop(self.contract)["status"])
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                stopped = supervisor.status(self.contract)
+                if stopped.get("status") == "stopped" or stopped.get("recorded_status") == "stopped":
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("Controller did not stop after the author handoff")
+            completed = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=90)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            resumed = json.loads(completed.stdout)
+            self.assertEqual("running", resumed["status"], resumed)
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
-            outcome = supervisor.status(self.contract)
+            if exhausted:
+                checked = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
+                self.assertEqual(0, checked.returncode, checked.stderr)
+                outcome = json.loads(checked.stdout)
+                if outcome.get("recorded_status") == "blocked" and outcome["status"] == "uncertain":
+                    self.fail(f"Bound author failure could not be reobserved: {outcome}")
+            else:
+                outcome = supervisor.status(self.contract)
             if outcome["status"] == "blocked":
                 break
             time.sleep(.05)
-        self.assertEqual("gates-passed", outcome.get("stage"), outcome)
-        self.assertEqual(1, len(list((self.run / "operations").glob("auto-implement-*-task.json"))))
+        if exhausted:
+            self.assertEqual("implementation", outcome.get("stage"), outcome)
+            self.assertEqual("Implementation scope reconciliation retries exhausted" if scope_failure else
+                             "Implementation technical retries exhausted", outcome.get("reason"), outcome)
+            self.assertEqual({"used": 0, "limit": 0, "remaining": 0},
+                             outcome["diagnosis"]["budgets"]["scope_reconciliation_retries" if scope_failure else
+                                                             "technical_retries"])
+            self.assertEqual("inspect-evidence", outcome["diagnosis"]["next_action"])
+            if scope_failure:
+                self.assertEqual(["new-file.txt"], outcome["diagnosis"]["evidence"]["unregistered_paths"])
+                self.assertTrue(outcome["diagnosis"]["evidence"]["diagnostic"]["inventory"]["sha256"])
+        elif scope_failure:
+            self.assertEqual("assessment", outcome.get("stage"), outcome)
+            self.assertEqual("gates-passed", outcome.get("lifecycle_status"), outcome)
+        else:
+            self.assertEqual("gates-passed", outcome.get("stage"), outcome)
+        self.assertEqual(2 if (scope_failure and scope_limit) or (technical_failure and technical_limit) else 1,
+                         len(list((self.run / "operations").glob("auto-implement-*-task.json"))))
+        after_baselines = {str(path.relative_to(self.base)): path.read_bytes()
+                           for path in self.base.rglob("*") if path.is_file()}
+        self.assertTrue(all(after_baselines.get(name) == content for name, content in baselines.items()))
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_verified_fix_is_certified_and_reconciled_after_resume(self):
@@ -2308,7 +2605,8 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             return json.loads(result.stdout)
         self.assertEqual("not-started", cli("status")["status"])
-        self.assertEqual("running", cli("start", "--host", "codex", "--executable", str(self.executable))["status"])
+        started_controller = cli("start", "--host", "codex", "--executable", str(self.executable))
+        self.assertEqual("running", started_controller["status"])
         self.addCleanup(supervisor.stop, self.contract)
         deadline = time.monotonic() + 120
         while not started.exists() and time.monotonic() < deadline:
@@ -2320,12 +2618,20 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         result = {}
         while time.monotonic() < deadline:
             result = cli("status")
-            if result["status"] == "stopped":
+            if result.get("recorded_status", result["status"]) == "stopped":
                 break
             time.sleep(.05)
-        self.assertEqual("stopped", result["status"], result)
+        self.assertEqual("stopped", result.get("recorded_status", result["status"]), result)
         release.touch()
-        self.assertEqual("running", cli("resume")["status"])
+        unbound = cli("resume")
+        self.assertEqual("uncertain", unbound["status"], unbound)
+        repositories = [{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]
+        policy = {"read_excludes": self.c.get("read_excludes", {}),
+                  "inherited_read_policy": self.c.get("inherited_read_policy")}
+        resumed = cli("resume", "--contract-sha256", workflow.sha(self.contract),
+                      "--controller-config-sha256", started_controller["controller_config_sha256"],
+                      "--repositories", json.dumps(repositories), "--read-policy", json.dumps(policy))
+        self.assertEqual("running", resumed["status"], resumed)
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             result = cli("status")
@@ -2350,12 +2656,19 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.executable.write_text(code)
         args = (self.project, self.contract, "codex", str(self.executable))
         self.assertEqual("not-started", supervisor.status(self.contract)["status"])
-        self.assertEqual("running", supervisor.start(*args)["status"])
+        started_controller = supervisor.start(*args)
+        self.assertEqual("running", started_controller["status"])
         self.addCleanup(supervisor.stop, self.contract)
         deadline = time.monotonic() + 120
         while not started.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertTrue(started.exists())
+        operations = self.run / "operations"
+        original_operation = {}
+        for suffix in ("-intent.json", "-process.json", "-worker-request.json"):
+            matches = list(operations.glob("auto-review-*" + suffix))
+            self.assertEqual(1, len(matches), matches)
+            original_operation[matches[0]] = matches[0].read_bytes()
         with self.assertRaisesRegex(ValueError, "already running"):
             supervisor.start(*args)
         lock_path = self.run / "operations/supervisor.lock"
@@ -2381,18 +2694,24 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         observed = {}
         while time.monotonic() < deadline:
             observed = supervisor.status(self.contract)
-            if observed["status"] == "stopped":
+            if observed.get("recorded_status", observed["status"]) == "stopped":
                 break
             time.sleep(.05)
-        self.assertEqual("stopped", observed["status"])
-        self.assertEqual("review", observed["last_result"]["stage"])
-        self.assertTrue(observed["last_result"]["phase_id"].startswith("auto-review-"))
+        self.assertEqual("stopped", observed.get("recorded_status", observed["status"]), observed)
+        stopped = observed["last_result"] if observed["status"] == "uncertain" else observed
+        self.assertEqual("review", stopped["last_result"]["stage"])
+        self.assertTrue(stopped["last_result"]["phase_id"].startswith("auto-review-"))
         self.assertEqual("pre-review-passed", workflow.history(self.run / "api")[-1][2]["status"])
         backup = self.executable.with_name("saved-host")
         self.executable.rename(backup)
         self.addCleanup(lambda: backup.rename(self.executable) if backup.exists() else None)
         release.touch()
-        self.assertEqual("running", supervisor.start(*args)["status"])
+        unbound = supervisor.start(*args)
+        self.assertEqual("uncertain", unbound["status"], unbound)
+        self.assertEqual("observe", unbound["next_action"])
+        self.assertTrue(all(path.read_bytes() == data for path, data in original_operation.items()))
+        self.assertEqual("running", supervisor.start(*args, expected_contract_sha256=workflow.sha(self.contract),
+            expected_config_sha256=started_controller["controller_config_sha256"])["status"])
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             observed = supervisor.status(self.contract)
@@ -2402,6 +2721,129 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         self.assertEqual("blocked", observed["status"])
         self.assertEqual("gates-passed", observed["stage"])
         self.assertEqual(1, len(list((self.run / "operations").glob("auto-review-*-task.json"))))
+        self.assertTrue(all(path.read_bytes() == data for path, data in original_operation.items()))
+        for suffix in ("-intent.json", "-process.json", "-worker-request.json"):
+            self.assertEqual(1, len(list(operations.glob("auto-review-*" + suffix))))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_bound_resume_rejoins_stopped_reviewer_without_duplicate(self):
+        self.exercise_bound_resume_reviewer(stop_after_handoff=False)
+
+    def test_bound_resume_after_reviewer_handoff_without_duplicate(self):
+        self.exercise_bound_resume_reviewer(stop_after_handoff=True)
+
+    def test_bound_resume_retries_confirmed_reviewer_failure_within_original_budget(self):
+        self.exercise_bound_resume_reviewer(stop_after_handoff=True, technical_failure=True)
+
+    def test_bound_resume_does_not_retry_reviewer_when_technical_budget_is_exhausted(self):
+        self.exercise_bound_resume_reviewer(stop_after_handoff=False, technical_failure=True, technical_limit=0)
+
+    def test_bound_status_verifies_exhausted_reviewer_retry_history(self):
+        self.exercise_bound_resume_reviewer(stop_after_handoff=False, technical_failure="all", technical_limit=1)
+
+    def exercise_bound_resume_reviewer(self, *, stop_after_handoff, technical_failure=False, technical_limit=1):
+        exhausted = technical_failure == "all" or (technical_failure and technical_limit == 0)
+        if technical_failure:
+            self.c["autonomy"]["technical_retries"] = technical_limit
+            self.save("contract.json", self.c)
+        self.ready()
+        self.implement()
+        body = json.loads(Path(self.review()).read_text())
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        marker, release = self.project / "review-started", self.project / "review-release"
+        self.addCleanup(release.touch)
+        code = self.executable.read_text().replace("sys.stdin.read()", "sys.stdin.read()\n"
+            "import time\nmarker=pathlib.Path(" + repr(str(marker)) + ")\n"
+            "release=pathlib.Path(" + repr(str(release)) + ")\nfirst=not marker.exists()\nmarker.touch()\n"
+            "while not release.exists(): time.sleep(.02)")
+        if technical_failure:
+            code = code.replace("for e in [", ("answer='invalid response'\n" if technical_failure == "all" else
+                                               "if first: answer='invalid response'\n") + "for e in [")
+        self.executable.write_text(code)
+        started = supervisor.start(self.project, self.contract, "codex", str(self.executable))
+        self.addCleanup(supervisor.stop, self.contract)
+        limit = time.monotonic() + 120
+        while not marker.exists() and time.monotonic() < limit:
+            time.sleep(.05)
+        self.assertTrue(marker.exists())
+        self.assertEqual("stopping", supervisor.stop(self.contract)["status"])
+        while time.monotonic() < limit:
+            outcome = supervisor.status(self.contract)
+            if outcome.get("recorded_status", outcome["status"]) == "stopped":
+                break
+            time.sleep(.05)
+        self.assertEqual("stopped", outcome.get("recorded_status", outcome["status"]), outcome)
+        repositories = [{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]
+        policy = {"read_excludes": self.c.get("read_excludes", {}),
+                  "inherited_read_policy": self.c.get("inherited_read_policy")}
+        command = [sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py", "resume",
+                   "--contract", self.contract, "--contract-sha256", workflow.sha(self.contract),
+                   "--controller-config-sha256", started["controller_config_sha256"],
+                   "--repositories", json.dumps(repositories), "--read-policy", json.dumps(policy)]
+        status_command = list(command)
+        status_command[4] = "status"
+        status = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, status.returncode, status.stderr)
+        diagnosis = json.loads(status.stdout)["diagnosis"]
+        self.assertEqual("resume", diagnosis["next_action"], diagnosis)
+        def resume_call():
+            return subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=90)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            completions = list(pool.map(lambda _: resume_call(), range(2)))
+        for completed in completions:
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            resumed = json.loads(completed.stdout)
+            self.assertEqual("running", resumed["status"], resumed)
+        release.touch()
+        if stop_after_handoff:
+            status_path = self.run / "operations" / "supervisor-status.json"
+            limit = time.monotonic() + 120
+            while time.monotonic() < limit:
+                saved = json.loads(status_path.read_text())
+                if saved.get("stage") == "review-handoff":
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("Controller did not publish the confirmed reviewer handoff")
+            self.assertEqual("stopping", supervisor.stop(self.contract)["status"])
+            while time.monotonic() < limit:
+                outcome = supervisor.status(self.contract)
+                if outcome.get("recorded_status", outcome["status"]) == "stopped":
+                    break
+                time.sleep(.05)
+            self.assertEqual("stopped", outcome.get("recorded_status", outcome["status"]), outcome)
+            status = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
+            self.assertEqual(0, status.returncode, status.stderr)
+            diagnosis = json.loads(status.stdout)["diagnosis"]
+            self.assertEqual("resume", diagnosis["next_action"], diagnosis)
+            completed = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=90)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            self.assertEqual("running", json.loads(completed.stdout)["status"], completed.stdout)
+        limit = time.monotonic() + 180
+        while time.monotonic() < limit:
+            if exhausted:
+                checked = subprocess.run(status_command, cwd=self.project, capture_output=True, text=True, timeout=90)
+                self.assertEqual(0, checked.returncode, checked.stderr)
+                outcome = json.loads(checked.stdout)
+                if outcome.get("recorded_status") == "blocked" and outcome["status"] == "uncertain":
+                    self.fail(f"Bound reviewer failure could not be reobserved: {outcome}")
+            else:
+                outcome = supervisor.status(self.contract)
+            if outcome["status"] == "blocked":
+                break
+            time.sleep(.05)
+        if exhausted:
+            self.assertEqual("review", outcome.get("stage"), outcome)
+            self.assertEqual("Review technical retries exhausted", outcome.get("reason"), outcome)
+            self.assertEqual((technical_limit, technical_limit),
+                             (outcome.get("technical_retries_used"), outcome.get("technical_retries_limit")))
+            self.assertEqual({"used": technical_limit, "limit": technical_limit, "remaining": 0},
+                             outcome["diagnosis"]["budgets"]["technical_retries"])
+            self.assertEqual("inspect-evidence", outcome["diagnosis"]["next_action"])
+        else:
+            self.assertEqual("gates-passed", outcome.get("stage"), outcome)
+        self.assertEqual(2 if technical_failure and technical_limit else 1,
+                         len(list((self.run / "operations").glob("auto-review-*-task.json"))))
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_controller_crash_is_detected_and_resume_reuses_active_review(self):
@@ -2478,14 +2920,23 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         status = {}
         while time.monotonic() < deadline:
             status = supervisor.status(self.contract)
-            if status.get("status") == "stopped":
+            if status.get("recorded_status", status.get("status")) == "stopped":
                 break
             time.sleep(.05)
-        self.assertEqual("stopped", status.get("status"), status)
+        self.assertEqual("stopped", status.get("recorded_status", status.get("status")), status)
+        if status.get("status") == "uncertain":
+            self.assertTrue(status.get("reconciliation_required"), status)
+            self.assertEqual("observe", status.get("next_action"), status)
         attempts = list((operations / "controller-recovery").glob("*/attempt-*.json"))
         self.assertEqual(1, len(attempts))
-        resumed = supervisor.start(*args)
+        first_attempt = attempts[0]
+        first_bytes = first_attempt.read_bytes()
+        first_record = json.loads(first_bytes)
+        resumed = supervisor.start(*args, expected_contract_sha256=workflow.sha(self.contract),
+                                   expected_config_sha256=process["controller_config_sha256"])
         self.assertEqual("running", resumed["status"])
+        self.assertEqual(process["deadline_at"], resumed["deadline_at"])
+        self.assertEqual(process["controller_config_sha256"], resumed["controller_config_sha256"])
         guard_started = False
         while time.monotonic() < deadline:
             state = supervisor.status(self.contract)
@@ -2497,12 +2948,22 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         os.kill(resumed["pid"], signal.SIGKILL)
         while time.monotonic() < deadline:
             status = supervisor.status(self.contract)
-            if status.get("status") == "blocked":
+            if status.get("recorded_status", status.get("status")) == "blocked":
                 break
             time.sleep(.05)
-        self.assertEqual("blocked", status.get("status"), status)
-        self.assertEqual("Detached controller exited unexpectedly", status.get("reason"))
-        self.assertEqual(2, len(list((operations / "controller-recovery").glob("*/attempt-*.json"))))
+        self.assertEqual("blocked", status.get("recorded_status", status.get("status")), status)
+        if status.get("status") == "uncertain":
+            self.assertTrue(status.get("reconciliation_required"), status)
+            self.assertEqual("observe", status.get("next_action"), status)
+        terminal = status["last_result"] if status.get("status") == "uncertain" else status
+        self.assertEqual("Detached controller exited unexpectedly", terminal.get("reason"))
+        attempts = sorted((operations / "controller-recovery").glob("*/attempt-*.json"))
+        self.assertEqual([first_attempt, first_attempt.with_name("attempt-2.json")], attempts)
+        self.assertEqual(first_bytes, first_attempt.read_bytes())
+        second_record = json.loads(attempts[1].read_bytes())
+        self.assertEqual(hashlib.sha256(first_bytes).hexdigest(), second_record["previous_sha256"])
+        for field in ("anchor", "anchor_sha256", "contract_sha256"):
+            self.assertEqual(first_record[field], second_record[field])
 
 
 if __name__ == "__main__":

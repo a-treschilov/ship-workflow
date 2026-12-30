@@ -598,10 +598,16 @@ class AutonomousSlicerTests(unittest.TestCase):
                 self.approved_at, self.context["repositories"], self.context["read_policy"], "codex", str(self.executable))
         result = advance()
         deadline = time.monotonic() + 2400
-        while result["status"] not in {"completed", "blocked"} and time.monotonic() < deadline:
+        while (result["status"] not in {"completed", "blocked"}
+               and not (result["status"] == "uncertain" and result.get("recorded_status") == "blocked")
+               and time.monotonic() < deadline):
             time.sleep(.2)
             result = advance()
         if reconcile == "unfamiliar" or gate_reconcile == "unfamiliar":
+            if result["status"] == "uncertain":
+                self.assertTrue(result.get("reconciliation_required"), result)
+                self.assertEqual("observe", result.get("next_action"), result)
+                result = result["last_result"]
             self.assertEqual("blocked", result["status"], result)
             if reconcile == "unfamiliar":
                 self.assertEqual("unfamiliar user work", result["reason"])
@@ -611,6 +617,7 @@ class AutonomousSlicerTests(unittest.TestCase):
                 self.assertEqual("unfamiliar user work", result["reason"])
                 self.assertEqual("partial\n", (self.repo / "a-new.txt").read_text())
                 self.assertEqual("implemented", json.loads((run / "api/slices/a/state-1.json").read_text())["status"])
+            self.assertFalse((run / "completion.json").exists())
             return
         self.assertEqual("completed", result["status"], result)
         self.assertTrue(Path(result["certificate_path"]).is_file())

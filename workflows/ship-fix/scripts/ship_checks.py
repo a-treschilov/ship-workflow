@@ -68,7 +68,10 @@ def sanitize(raw, truncated=False):
     # Discard an incomplete retained line rather than exposing a cut credential.
     if truncated:
         text = text.rsplit("\n", 1)[0] if "\n" in text else ""
-    text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+:[^\s/@]*@", r"\1[REDACTED]@", text)
+    # Consume a whole scheme-like prefix once, including any leading digits
+    # or punctuation that the original scheme match would leave untouched.
+    text = re.sub(r"(?i)(?<![a-z0-9+.-])([0-9+.-]*)([a-z][a-z0-9+.-]*://)[^\s/@]+:[^\s/@]*@",
+                  r"\1\2[REDACTED]@", text)
     text = re.sub(r"(?i)\b(bearer\s+)\S+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret)(\s*[=:]\s*)([^\s,;]+)",
                   r"\1\2[REDACTED]", text)

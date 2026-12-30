@@ -202,7 +202,9 @@ def validate_transition_input(
     sliced = repo in value.get("slice_schedules", {})
     recovery_path = request.get("slice_repair_recovery_path")
     plan_gap_recovery = request.get("slice_plan_gap_recovery_path")
-    require(not (recovery_path and plan_gap_recovery), "Competing slice recovery paths")
+    failed_check_recovery = request.get("slice_failed_check_recovery_path")
+    require(sum(bool(path) for path in (recovery_path, plan_gap_recovery, failed_check_recovery)) <= 1,
+            "Competing slice recovery paths")
     if "slice_repair_recovery_path" in request:
         require(
             recovery_path
@@ -229,6 +231,15 @@ def validate_transition_input(
                 "Slice plan-gap recovery cannot override lifecycle fields")
         validate_history(contract_path, repo)
         recovery_path = plan_gap_recovery
+    if "slice_failed_check_recovery_path" in request:
+        require(failed_check_recovery and sliced and before in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                and status == "edited-unverified" and request.get("action") == "gate-fix" and not value.get("from_review")
+                and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
+                "Failed-check recovery requires a bound sliced check failure")
+        require(set(request) <= {"status", "action", "source_manifest", "scope_path", "slice_failed_check_recovery_path"},
+                "Failed-check recovery cannot override lifecycle fields")
+        validate_history(contract_path, repo)
+        recovery_path = failed_check_recovery
     return TransitionInput(status, before, binding_recheck, sliced, recovery_path, policy)
 
 

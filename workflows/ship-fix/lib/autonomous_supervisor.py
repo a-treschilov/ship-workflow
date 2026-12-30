@@ -74,6 +74,211 @@ def stopped_attribution_observation(record):
     return previous
 
 
+def author_observation_request(record):
+    """Select one stopped or interrupted initial-author observation."""
+    if not isinstance(record, dict):
+        return None
+    previous = record.get("last_result") if record.get("status") == "stopped" else record
+    if not isinstance(previous, dict):
+        return None
+    marker = (previous.get("status") == "uncertain" and previous.get("observation_only") is True
+              and previous.get("reconciliation_required") is True)
+    if (previous.get("stage") != "implementation" or not (previous.get("status") == "running" or marker)
+            or not isinstance(previous.get("repo"), str) or not previous["repo"]
+            or not isinstance(previous.get("phase_id"), str)
+            or re.fullmatch(r"auto-implement-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", previous["phase_id"]) is None
+            or previous.get("unresolved_operations") or previous.get("dependency_observation")
+            or previous.get("dispatch_observation") or previous.get("last_result") is not None
+            or previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])):
+        return None
+    observation = previous.get("observation")
+    if observation is not None and (not marker or observation != {"status": "unavailable", "possibly_live": True}):
+        return None
+    return previous
+
+
+def reviewer_observation_request(record):
+    """Select one stopped or interrupted whole-repository reviewer observation."""
+    if not isinstance(record, dict):
+        return None
+    previous = record.get("last_result") if record.get("status") == "stopped" else record
+    if not isinstance(previous, dict):
+        return None
+    marker = (previous.get("status") == "uncertain" and previous.get("observation_only") is True
+              and previous.get("reconciliation_required") is True)
+    if (previous.get("stage") != "review" or not (previous.get("status") == "running" or marker)
+            or not isinstance(previous.get("repo"), str) or not previous["repo"]
+            or not isinstance(previous.get("phase_id"), str)
+            or re.fullmatch(r"auto-review-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", previous["phase_id"]) is None
+            or previous.get("unresolved_operations") or previous.get("dependency_observation")
+            or previous.get("dispatch_observation") or previous.get("last_result") is not None
+            or previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])):
+        return None
+    observation = previous.get("observation")
+    if observation is not None and (not marker or observation != {"status": "unavailable", "possibly_live": True}):
+        return None
+    return previous
+
+
+def reviewer_handoff_request(record):
+    if not isinstance(record, dict):
+        return None
+    previous = record.get("last_result") if record.get("status") in {"stopped", "interrupted"} else record
+    if (not isinstance(previous, dict) or previous.get("status") != "running"
+            or previous.get("stage") != "review-handoff" or previous.get("observation_only") is not False
+            or previous.get("reconciliation_required") is True or previous.get("phase_id") is not None
+            or not isinstance(previous.get("repo"), str) or not previous["repo"]
+            or not isinstance(previous.get("review_phase_id"), str)
+            or re.fullmatch(r"auto-review-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", previous["review_phase_id"]) is None
+            or not isinstance(previous.get("state_path"), str)
+            or previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])):
+        return None
+    return previous
+
+
+def verify_reviewer_handoff(contract, value, previous, *, allow_exhausted=False):
+    repo, identifier = previous["repo"], previous["review_phase_id"]
+    if repo not in value["repos"]:
+        raise ValueError("Reviewer handoff names an unknown repository")
+    events = workflow.history(Path(contract).parent / repo, value)
+    expected_review = str(Path(contract).parent / "reviews" / repo / identifier / "review.json")
+    if not events or str(events[-1][1]) != previous["state_path"]:
+        raise ValueError("Reviewer handoff differs from the current lifecycle state")
+    if workflow.validate_history(str(contract), repo).get("status") != "valid":
+        raise ValueError("Reviewer handoff history cannot be verified")
+    if events[-1][2].get("status") == "pre-review-passed":
+        state_hash = workflow.guarded_sha(events[-1][1], value)
+        base = "auto-review-" + state_hash
+        match = re.fullmatch(re.escape(base) + r"(?:-retry-([1-9][0-9]*))?", identifier)
+        limit = (value.get("autonomy") or {}).get("technical_retries", 0)
+        if match is None or type(limit) is not int:
+            raise ValueError("Reviewer retry is outside the original technical budget")
+        number = int(match.group(1) or 0)
+        if (number < limit if allow_exhausted else number >= limit):
+            raise ValueError("Reviewer retry is outside the original technical budget")
+        config_path = Path(contract).parent / "operations" / "supervisor-config.json"
+        runtime.guard(contract, [config_path])
+        config, _ = journal.read(config_path)
+        end_path = Path(contract).parent / "telemetry" / (identifier + "-end.json")
+        runtime.guard(contract, [end_path])
+        end, end_hash = journal.read(end_path)
+        if not isinstance(config, dict) or config.get("contract_path") != str(contract) or not isinstance(end, dict):
+            raise ValueError("Reviewer retry evidence is invalid")
+        selected, selected_number, stopped = schedule.review.select_attempt(
+            config["project_root"], contract, value, repo, state_hash, events[-1][2], observe_phase_id=identifier,
+            require_existing=True)
+        if selected != identifier or selected_number != number or stopped is not None:
+            raise ValueError("Reviewer retry history does not authorize this attempt")
+        recorded = schedule.review.phase.finish(config["project_root"], contract, identifier,
+                                                status=end.get("status"), autonomous_deadline=True,
+                                                require_existing=True)
+        if journal.read(end_path)[1] != end_hash:
+            raise ValueError("Reviewer failure phase changed during observation")
+        if recorded.get("status") != "recorded":
+            raise ValueError("Reviewer retry has no confirmed technical failure")
+        failure = schedule.review.technical_failure(recorded["observation"], recorded["phase"], contract=contract)
+        if failure is None:
+            raise ValueError("Reviewer retry has no confirmed technical failure")
+        return {"failure": failure, "technical_retries_used": min(number, limit), "technical_retries_limit": limit,
+                "observation": recorded["observation"]}
+    if allow_exhausted:
+        raise ValueError("Reviewer failure does not match the current lifecycle state")
+    if (events[-1][2].get("status") not in {"reviewed", "needs-fix"}
+            or events[-1][2].get("review_path") != expected_review):
+        raise ValueError("Reviewer handoff differs from the current lifecycle state")
+
+
+def author_handoff_request(record):
+    if not isinstance(record, dict):
+        return None
+    previous = record.get("last_result") if record.get("status") in {"stopped", "interrupted"} else record
+    if (not isinstance(previous, dict) or previous.get("status") != "running"
+            or previous.get("stage") != "implementation-handoff" or previous.get("observation_only") is not False
+            or previous.get("reconciliation_required") is True or previous.get("phase_id") is not None
+            or not isinstance(previous.get("repo"), str) or not previous["repo"]
+            or not isinstance(previous.get("author_phase_id"), str)
+            or re.fullmatch(r"auto-implement-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", previous["author_phase_id"]) is None
+            or not isinstance(previous.get("state_path"), str)
+            or previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])):
+        return None
+    return previous
+
+
+def verify_author_handoff(contract, value, previous, *, allow_exhausted=False):
+    repo, identifier = previous["repo"], previous["author_phase_id"]
+    if repo not in value["repos"]:
+        raise ValueError("Author handoff names an unknown repository")
+    events = workflow.history(Path(contract).parent / repo, value)
+    if not events or str(events[-1][1]) != previous["state_path"]:
+        raise ValueError("Author handoff differs from the current lifecycle state")
+    if workflow.validate_history(str(contract), repo).get("status") != "valid":
+        raise ValueError("Author handoff history cannot be verified")
+    if events[-1][2].get("status") == "ready":
+        state_hash = workflow.guarded_sha(events[-1][1], value)
+        base = "auto-implement-" + state_hash
+        match = re.fullmatch(re.escape(base) + r"(?:-retry-([1-9][0-9]*))?", identifier)
+        if match is None:
+            raise ValueError("Author retry does not bind the current ready state")
+        number = int(match.group(1) or 0)
+        config_path = Path(contract).parent / "operations" / "supervisor-config.json"
+        end_path = Path(contract).parent / "telemetry" / (identifier + "-end.json")
+        runtime.guard(contract, [config_path, end_path])
+        config, _ = journal.read(config_path)
+        end, end_hash = journal.read(end_path)
+        if not isinstance(config, dict) or config.get("contract_path") != str(contract) or not isinstance(end, dict):
+            raise ValueError("Author retry evidence is invalid")
+        selected, selected_number, stopped = schedule.implementation.select_attempt(
+            config["project_root"], contract, value, repo, events[-1][1], events[-1][2],
+            observe_phase_id=identifier, require_existing=True)
+        if selected != identifier or selected_number != number or stopped is not None:
+            raise ValueError("Author retry history does not authorize this attempt")
+        counts = schedule.implementation.previous_retry_counts(contract, value, repo, events[-1][1], number)
+        limit = (value.get("autonomy") or {}).get("technical_retries", 0)
+        scope_limit = (value.get("autonomy") or {}).get("scope_reconciliation_retries", 0)
+        if (type(limit) is not int or type(scope_limit) is not int
+                or not 0 <= counts["technical_retries_used"] <= limit
+                or not 0 <= counts["scope_reconciliation_retries_used"] <= scope_limit):
+            raise ValueError("Author retry exceeds an original budget")
+        recorded = schedule.implementation.phase.finish(config["project_root"], contract, identifier,
+            status=end.get("status"), checkpoint_path=end.get("checkpoint_path"), autonomous_deadline=True,
+            require_existing=True)
+        if journal.read(end_path)[1] != end_hash or recorded.get("status") != "recorded":
+            raise ValueError("Author failure phase changed during observation")
+        evidence = Path(contract).parent / repo / "author" / identifier / "evidence"
+        failure = schedule.implementation.retry.technical_failure(recorded["observation"], evidence=evidence)
+        if (failure is None and end.get("status") == "blocked"
+                and value.get("telemetry_policy", {}).get("non_git_inventory_required")
+                and schedule.implementation.retry.completed_handoff(recorded["observation"])):
+            task_path, _ = schedule.implementation.prepare_task(Path(config["project_root"]), Path(contract), value, repo,
+                                                               events[-1][2], identifier, allow_create=False)
+            metadata = Path(contract).parent / "run.json"
+            runtime.guard(contract, [metadata])
+            _, metadata_hash = journal.read(metadata)
+            agent = schedule.implementation.phase.agent_operation.load_task(
+                Path(contract).parent / "operations", identifier, check_live_role=False)
+            prefix = schedule.implementation.response.bound_prompt(value, repo, events[-1][1], events[-1][2],
+                                                                    task_path, metadata_hash)
+            if not isinstance(agent.get("prompt"), str) or not agent["prompt"].startswith(prefix):
+                raise ValueError("Author task does not bind the original scope")
+            scope_observation = schedule.implementation.observe_scope_reconciliation(config["project_root"], task_path)
+            failure = "scope-reconciliation"
+        else:
+            scope_observation = None
+        if failure is None:
+            raise ValueError("Author retry has no confirmed recoverable failure")
+        scope_failure = failure == "scope-reconciliation"
+        used = counts["scope_reconciliation_retries_used" if scope_failure else "technical_retries_used"]
+        allowed = scope_limit if scope_failure else limit
+        if (used < allowed if allow_exhausted else used >= allowed):
+            raise ValueError("Author retry is outside the applicable original budget")
+        return {"failure": failure, "technical_retries_limit": limit,
+                "scope_reconciliation_retries_limit": scope_limit, "observation": recorded["observation"],
+                **({"scope_observation": scope_observation} if scope_observation is not None else {}), **counts}
+    if (allow_exhausted or events[-1][2].get("status") != "implemented"
+            or events[-1][2].get("implementation_phase_id") != identifier):
+        raise ValueError("Author handoff differs from the current lifecycle state")
+
+
 def verify_recorded_recovery_budget(value, saved, entries):
     autonomy = value.get("autonomy") or {}
     limit = autonomy.get("recovery_retries", 0)
@@ -132,6 +337,18 @@ def verify_bound_host_recovery(contract, value, saved, *, require_correction):
     return verified, entries
 
 
+def missing_host_blocker(error):
+    result = {"status": "blocked", "stage": "agent-dispatch", "reason": error.strerror,
+              "diagnostic": {"executable": error.filename, "condition": "missing-or-not-executable"}}
+    for attribute in ("phase_id", "repo", "slice_id"):
+        value = getattr(error, attribute, None)
+        if value is not None:
+            result[attribute] = value
+    if getattr(error, "phase", None) is not None:
+        result["diagnostic"]["phase"] = error.phase
+    return result
+
+
 def deadline_elapsed(value):
     if value is None:
         return False
@@ -160,6 +377,35 @@ def missing_controller_lock_status(directory, reason):
     except (OSError, ValueError, TypeError):
         recorded = None
     return unavailable_controller_status(reason, recorded=recorded)
+
+
+def orphaned_attribution_status(parent, directory, value):
+    """Refuse a new controller when attribution evidence has no status marker."""
+    pattern = re.compile(r"(auto-slice-check-attribution-[0-9a-f]{64}-[0-9a-f]{64})(?:[.-].+)")
+    telemetry = directory.parent / "telemetry"
+    try:
+        workflow.guard_path(directory, value, scope=True)
+        workflow.guard_path(telemetry, value, scope=True)
+        names = os.listdir(parent) if parent is not None else []
+        try:
+            with workflow.state.open_directory(telemetry) as telemetry_fd:
+                names.extend(os.listdir(telemetry_fd))
+        except FileNotFoundError:
+            pass
+        identifiers = sorted({match.group(1) for name in names if (match := pattern.fullmatch(name))})
+    except (OSError, ValueError, TypeError):
+        return unavailable_controller_status("Attribution evidence cannot be safely inspected; reconciliation is required")
+    if not identifiers:
+        return None
+    result = unavailable_controller_status("Attribution evidence exists without a controller status; observe it first")
+    result["stage"] = "slice-check-attribution"
+    if len(identifiers) == 1:
+        result["phase_id"] = identifiers[0]
+    result["unresolved_operations"] = [
+        {"operation": identifier, "observation": {"status": "unavailable", "possibly_live": True}}
+        for identifier in identifiers
+    ]
+    return result
 
 
 def valid_controller_status(record):
@@ -397,7 +643,10 @@ def record_first_start_cancellation(parent, directory, contract, value, request,
 
 
 def verify_guard_lock(directory, fd):
-    named = os.stat("supervisor-guard.lock", dir_fd=directory, follow_symlinks=False)
+    try:
+        named = os.stat("supervisor-guard.lock", dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise ValueError("Supervisor guard lock changed: lock is missing") from error
     if not stat.S_ISREG(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
         raise ValueError("Supervisor guard lock was replaced")
     if journal.exists_at(directory, "supervisor-guard-binding.json"):
@@ -589,6 +838,14 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
             except (OSError, ValueError, TypeError):
                 return missing_controller_lock_status(parent, "Supervisor control lock changed; start requires reconciliation")
             try:
+                try:
+                    status_exists_for_scan = journal.exists_at(parent, "supervisor-status.json")
+                except (OSError, ValueError, TypeError):
+                    return unavailable_controller_status("Saved supervisor status cannot be inspected; reconciliation is required")
+                if not status_exists_for_scan:
+                    unresolved = orphaned_attribution_status(parent, directory, value)
+                    if unresolved is not None:
+                        return unresolved
                 controller_exists = journal.exists_at(parent, "supervisor.lock")
                 prevalidated_first_start = False
                 if not controller_exists:
@@ -643,6 +900,9 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                            ("supervisor.lock", "supervisor-status.json", "supervisor-config.json",
                             "supervisor-guard-binding.json", "supervisor-guard.lock", "supervisor-stop.json")):
                         return missing_controller_lock_status(parent, "Controller evidence changed before first start; reconciliation is required")
+                    unresolved = orphaned_attribution_status(parent, directory, value)
+                    if unresolved is not None:
+                        return unresolved
                     prevalidated_first_start = True
                 try:
                     lock = (lock_file(parent, "supervisor.lock", create=False) if controller_exists
@@ -693,6 +953,10 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     preflight_resume = False
                     dependency_resume = False
                     attribution_resume = False
+                    author_resume = False
+                    handoff_resume = False
+                    reviewer_resume = False
+                    review_handoff_resume = False
                     host_resume = False
                     if status_exists:
                         try:
@@ -706,6 +970,14 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                                                  recorded=saved)
                         attribution_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
                                               and stopped_attribution_observation(saved) is not None)
+                        author_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                                         and author_observation_request(saved) is not None)
+                        handoff_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                                          and author_handoff_request(saved) is not None)
+                        reviewer_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                                           and reviewer_observation_request(saved) is not None)
+                        review_handoff_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                                                 and reviewer_handoff_request(saved) is not None)
                         if has_unresolved_attribution(saved) and not attribution_resume:
                             os.close(lock)
                             return {**saved, "status": "uncertain", "recorded_status": saved["status"],
@@ -717,19 +989,21 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             and saved.get("stage") == "preflight" and saved.get("phase_status") == "failed"
                             and isinstance(saved.get("phase_id"), str) and isinstance(saved.get("repo"), str))
                         dependency_resume = (expected_config_sha256 is not None and saved.get("status") == "blocked"
-                            and saved.get("stage") in {"pre-review", "gates"}
-                            and saved.get("reason") == "Declared check dependency is unavailable")
+                            and ((saved.get("stage") in {"pre-review", "gates"}
+                                  and saved.get("reason") == "Declared check dependency is unavailable")
+                                 or (saved.get("stage") in {"scenario-before", "scenario-after"}
+                                     and saved.get("reason") == "Declared scenario dependency is unavailable")))
                         host_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
                             and saved.get("status") == "blocked"
                             and saved.get("stage") in {"review", "implementation"} and saved.get("failure") == "pre-intent"
                             and isinstance(saved.get("blocker"), str))
-                        if expected_config_sha256 is not None and saved.get("stage") in {"review", "implementation"} and not host_resume:
+                        if expected_config_sha256 is not None and saved.get("stage") in {"review", "implementation"} and not (host_resume or author_resume or reviewer_resume):
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
-                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume or host_resume):
+                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume):
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
-                        if isinstance(saved, dict) and saved.get("reconciliation_required") is True:
+                        if isinstance(saved, dict) and saved.get("reconciliation_required") is True and not (author_resume or reviewer_resume):
                             os.close(lock)
                             return saved
                         if (not attribution_resume and isinstance(saved, dict) and saved.get("status") == "stopped"
@@ -827,7 +1101,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     finally:
                         os.close(guard_lock)
                     def verify_preflight_resume(*, allow_stop=False):
-                        if not (preflight_resume or dependency_resume or attribution_resume or host_resume):
+                        if not (preflight_resume or dependency_resume or attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume):
                             return
                         verify_request_lock(parent, request)
                         verify_control_lock(parent, control)
@@ -841,6 +1115,38 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                 or (not allow_stop and journal.exists_at(parent, "supervisor-stop.json"))):
                             raise ValueError("Original controller selection or stop request changed")
                         with runtime.state.controller_binding.scope(contract, inherited_policy, expected_contract_sha256):
+                            if review_handoff_resume:
+                                previous = reviewer_handoff_request(current_status)
+                                original_deadline = journal.autonomous_deadline(str(contract))
+                                if (previous is None or original_deadline is None
+                                        or journal.parse_deadline(previous["deadline_at"]) != original_deadline):
+                                    raise ValueError("Original reviewer handoff cannot be safely resumed")
+                                verify_reviewer_handoff(contract, value, previous)
+                                return
+                            if reviewer_resume:
+                                previous = reviewer_observation_request(current_status)
+                                original_deadline = journal.autonomous_deadline(str(contract))
+                                if (previous is None or original_deadline is None
+                                        or journal.parse_deadline(previous["deadline_at"]) != original_deadline
+                                        or previous["repo"] not in value["repos"]):
+                                    raise ValueError("Original reviewer observation cannot be safely resumed")
+                                return
+                            if handoff_resume:
+                                previous = author_handoff_request(current_status)
+                                original_deadline = journal.autonomous_deadline(str(contract))
+                                if (previous is None or original_deadline is None
+                                        or journal.parse_deadline(previous["deadline_at"]) != original_deadline):
+                                    raise ValueError("Original author handoff cannot be safely resumed")
+                                verify_author_handoff(contract, value, previous)
+                                return
+                            if author_resume:
+                                previous = author_observation_request(current_status)
+                                original_deadline = journal.autonomous_deadline(str(contract))
+                                if (previous is None or original_deadline is None
+                                        or journal.parse_deadline(previous["deadline_at"]) != original_deadline
+                                        or previous["repo"] not in value["repos"]):
+                                    raise ValueError("Original author observation cannot be safely resumed")
+                                return
                             if attribution_resume:
                                 previous = stopped_attribution_observation(current_status)
                                 original_deadline = journal.autonomous_deadline(str(contract))
@@ -855,8 +1161,14 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             if dependency_resume:
                                 diagnosis = load("status_diagnosis")
                                 ledger = load("recovery_ledger")
-                                with diagnosis.observe_bound_unavailable_check(project, contract, value, saved, ledger,
-                                        workflow=workflow, journal=journal, runtime=runtime) as (_, verify):
+                                observer = (diagnosis.observe_bound_failed_scenario
+                                            if saved.get("stage") in {"scenario-before", "scenario-after"}
+                                            else diagnosis.observe_bound_unavailable_check)
+                                kwargs = {"workflow": workflow, "journal": journal, "runtime": runtime}
+                                context = (observer(project, contract, value, saved, ledger=ledger, **kwargs)
+                                           if saved.get("stage") in {"scenario-before", "scenario-after"}
+                                           else observer(project, contract, value, saved, ledger, **kwargs))
+                                with context as (_, verify):
                                     verify()
                                     entries = ledger.history(contract, value, workflow=workflow, journal=journal,
                                                              runtime=runtime, verify_binding=True)
@@ -891,7 +1203,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             if not isinstance(marker, dict) or marker.get("prior_phase") != saved["phase_id"]:
                                 raise ValueError("Preflight recovery names a different failed operation")
                     try:
-                        verify_preflight_resume(allow_stop=attribution_resume)
+                        verify_preflight_resume(allow_stop=attribution_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume)
                     except (OSError, ValueError, TypeError, KeyError) as error:
                         if guard_anchor is not None:
                             os.close(guard_anchor)
@@ -1424,6 +1736,15 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
             request = acquire_request_lock(parent)
             try:
                 try:
+                    status_exists_for_scan = journal.exists_at(parent, "supervisor-status.json")
+                except (OSError, ValueError, TypeError):
+                    return unavailable_controller_status("Saved supervisor status cannot be inspected; reconciliation is required")
+                if not status_exists_for_scan:
+                    value = workflow.contract(str(contract), inherited_policy=inherited_policy)
+                    unresolved = orphaned_attribution_status(parent, directory, value)
+                    if unresolved is not None:
+                        return unresolved
+                try:
                     lock = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
                 except FileNotFoundError:
                     try:
@@ -1482,8 +1803,8 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                 _, final_config_hash = journal.read_at(parent, "supervisor-config.json")
                                 if final_config_hash != expected_config_sha256:
                                     raise ValueError("Supervisor configuration changed during observation")
-                        except (OSError, ValueError, TypeError, KeyError):
-                            return unavailable_controller_status("Supervisor lock or configuration changed during observation; operation requires reconciliation",
+                        except (OSError, ValueError, TypeError, KeyError) as error:
+                            return unavailable_controller_status("Supervisor lock or configuration changed during observation; operation requires reconciliation: " + str(error),
                                                                  recorded=record)
                         return result
                     try:
@@ -1598,9 +1919,14 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                 and isinstance(expected_config_sha256, str)
                                 and re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is not None
                                 and record.get("status") == "blocked"
-                                and (record.get("stage") in {"preflight", "pre-review", "gates"}
+                                and (record.get("stage") in {"preflight", "pre-review", "gates", "scenario-before", "scenario-after"}
                                      or (record.get("stage") in {"review", "implementation"} and record.get("failure") == "pre-intent"
-                                         and isinstance(record.get("blocker"), str)))):
+                                         and isinstance(record.get("blocker"), str))
+                                     or (record.get("stage") == "review" and isinstance(record.get("phase_id"), str)
+                                         and record.get("reason") == "Review technical retries exhausted")
+                                     or (record.get("stage") == "implementation" and isinstance(record.get("phase_id"), str)
+                                         and record.get("reason") in {"Implementation technical retries exhausted",
+                                                                      "Implementation scope reconciliation retries exhausted"}))):
                             control = None
                             try:
                                 control = lock_file(parent, "supervisor-control.lock", create=False)
@@ -1626,6 +1952,47 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                             projection = ({**record, "preflight_recovery_path": marker,
                                                 "preflight_recovery_retries_used": record["preflight_recovery_retries_used"] + 1}
                                                 if marker else record)
+                                        elif (not (record.get("failure") == "pre-intent" and isinstance(record.get("blocker"), str))
+                                              and ((record["stage"] == "review" and record.get("reason") == "Review technical retries exhausted")
+                                              or (record["stage"] == "implementation" and record.get("reason") in
+                                                  {"Implementation technical retries exhausted", "Implementation scope reconciliation retries exhausted"}))):
+                                            repo = record.get("repo")
+                                            if repo not in value["repos"]:
+                                                raise ValueError("Agent failure names an unknown repository")
+                                            events = workflow.history(contract.parent / repo, value)
+                                            if not events:
+                                                raise ValueError("Agent failure has no lifecycle state")
+                                            review_failure = record["stage"] == "review"
+                                            handoff = {"repo": repo,
+                                                       ("review_phase_id" if review_failure else "author_phase_id"): record["phase_id"],
+                                                       "state_path": str(events[-1][1])}
+                                            verifier = verify_reviewer_handoff if review_failure else verify_author_handoff
+                                            original = verifier(contract, value, handoff, allow_exhausted=True)
+                                            if any(record.get(key) != original[key] for key in
+                                                   ("failure", "technical_retries_used", "technical_retries_limit")):
+                                                raise ValueError("Agent failure differs from recorded evidence")
+                                            if not review_failure and any(record.get(key) is not None and record[key] != original[key] for key in
+                                                    ("scope_reconciliation_retries_used", "scope_reconciliation_retries_limit")):
+                                                raise ValueError("Author scope budget differs from recorded evidence")
+                                            projection = {**record, "observation": original["observation"],
+                                                          "observation_only": False}
+                                            if not review_failure:
+                                                projection.update({key: original[key] for key in
+                                                    ("scope_reconciliation_retries_used", "scope_reconciliation_retries_limit")})
+                                                scope_observation = original.get("scope_observation")
+                                                if scope_observation is not None:
+                                                    unregistered = scope_observation["unowned_paths"]
+                                                    if record.get("unregistered_paths") not in (None, unregistered):
+                                                        raise ValueError("Author unregistered paths changed during observation")
+                                                    projection["unregistered_paths"] = unregistered
+                                                    diagnostic = record.get("diagnostic")
+                                                    projection["diagnostic"] = {**(diagnostic if isinstance(diagnostic, dict) else {}),
+                                                                                "inventory": scope_observation["inventory"]}
+                                            def verify():
+                                                current = verifier(contract, value, handoff, allow_exhausted=True)
+                                                if current != original:
+                                                    raise ValueError("Agent failure evidence changed during observation")
+                                                return projection
                                         elif record["stage"] in {"review", "implementation"}:
                                             original = verify_bound_host_recovery(contract, value, record,
                                                                                      require_correction=False)
@@ -1636,6 +2003,12 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                                 if current != original:
                                                     raise ValueError("Host recovery evidence changed during observation")
                                                 return projection
+                                        elif record["stage"] in {"scenario-before", "scenario-after"}:
+                                            diagnosis = load("status_diagnosis")
+                                            ledger = load("recovery_ledger")
+                                            projection, verify = observations.enter_context(
+                                                diagnosis.observe_bound_failed_scenario(Path(config["project_root"]), contract,
+                                                    value, record, workflow=workflow, journal=journal, runtime=runtime, ledger=ledger))
                                         else:
                                             diagnosis = load("status_diagnosis")
                                             ledger = load("recovery_ledger")
@@ -1660,7 +2033,7 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
                                                     or journal.exists_at(parent, "supervisor-stop.json")):
                                                 raise ValueError("Supervisor evidence changed during observation")
                                         return report(projection, verify_result=verify_report)
-                            except (OSError, ValueError, TypeError, KeyError) as error:
+                            except (OSError, ValueError, TypeError, KeyError, ImportError, SyntaxError, AttributeError) as error:
                                 return report({**observed_operation_requires_reconciliation(record),
                                                "reason": "Saved operation could not be reobserved: " + str(error)})
                             finally:
@@ -1689,6 +2062,14 @@ def status(contract_path, *, inherited_policy=(), expected_config_sha256=None):
     except FileNotFoundError:
         if opened:
             raise
+        try:
+            value = workflow.contract(str(contract), inherited_policy=inherited_policy)
+            unresolved = orphaned_attribution_status(None, directory, value)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return {"status": "uncertain", "reason": "Controller contract or attribution evidence cannot be inspected: " + str(error),
+                    "reconciliation_required": True, "next_action": "inspect-evidence"}
+        if unresolved is not None:
+            return unresolved
         return {"status": "not-started"}
 
 
@@ -1711,13 +2092,13 @@ def _legacy_recovery(project_root, contract_path, repo, blocker, reason):
              "supervisor-guard.lock", "supervisor-guard-binding.json", "supervisor-stop.json")
     with workflow.state.open_directory(directory, create=True) as parent:
         if any(journal.exists_at(parent, name) for name in names):
-            return {"status": "uncertain", "reason": "Original controller selection is required before preflight recovery",
+            return {"status": "uncertain", "reason": "Original controller selection is required before recovery",
                     "reconciliation_required": True, "next_action": "inspect-evidence"}
         request = acquire_request_lock(parent)
         control = None
         try:
             if any(journal.exists_at(parent, name) for name in names):
-                return {"status": "uncertain", "reason": "Original controller selection is required before preflight recovery",
+                return {"status": "uncertain", "reason": "Original controller selection is required before recovery",
                         "reconciliation_required": True, "next_action": "inspect-evidence"}
             control = lock_file(parent, "supervisor-control.lock")
             try:
@@ -1731,7 +2112,7 @@ def _legacy_recovery(project_root, contract_path, repo, blocker, reason):
                 verify_control_lock(parent, control)
                 if (not os.path.samestat(os.stat(directory, follow_symlinks=False), os.fstat(parent))
                         or any(journal.exists_at(parent, name) for name in names)):
-                    raise ValueError("Original controller selection is required before preflight recovery")
+                    raise ValueError("Original controller selection is required before recovery")
 
             try:
                 verify_host()
@@ -1933,8 +2314,20 @@ def worker(config, lock, *, inherited_policy=()):
         if saved != config or journal.file_sha256(contract) != config["contract_sha256"]:
             raise ValueError("Supervisor configuration or contract changed")
         previous = None
+        author_pending = None
+        handoff_pending = None
+        reviewer_pending = None
+        review_handoff_pending = None
         if journal.exists_at(parent, "supervisor-status.json"):
             previous, _ = journal.read_at(parent, "supervisor-status.json")
+            author_pending = author_observation_request(previous)
+            handoff_pending = author_handoff_request(previous)
+            reviewer_pending = reviewer_observation_request(previous)
+            review_handoff_pending = reviewer_handoff_request(previous)
+            if (isinstance(previous, dict) and previous.get("stage") in {"implementation", "review"}
+                    and previous.get("observation_only") is True and previous.get("reconciliation_required") is True
+                    and author_pending is None and reviewer_pending is None):
+                return
             unresolved = journal.unresolved_attribution_status(previous)
             if unresolved is not None:
                 previous = unresolved
@@ -1945,6 +2338,36 @@ def worker(config, lock, *, inherited_policy=()):
                 if interrupted is not None:
                     previous = {**interrupted, "status": "uncertain", "reconciliation_required": True,
                                 "next_action": "observe", "reason": "Interrupted attribution requires reconciliation"}
+        if review_handoff_pending is not None:
+            try:
+                with runtime.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+                    value = workflow.contract(str(contract))
+                    deadline = journal.autonomous_deadline(str(contract))
+                    if (deadline is None or journal.parse_deadline(review_handoff_pending["deadline_at"]) != deadline
+                            or deadline_elapsed(review_handoff_pending["deadline_at"])):
+                        raise ValueError("Original autonomous deadline reached or changed")
+                    verify_reviewer_handoff(contract, value, review_handoff_pending)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                atomic_status(parent, directory, contract, {"status": "uncertain", "last_result": previous,
+                    "reason": "Reviewer handoff requires reconciliation: " + str(error),
+                    "reconciliation_required": True, "next_action": "inspect-evidence"},
+                    inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
+                return
+        if handoff_pending is not None:
+            try:
+                with runtime.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+                    value = workflow.contract(str(contract))
+                    deadline = journal.autonomous_deadline(str(contract))
+                    if (deadline is None or journal.parse_deadline(handoff_pending["deadline_at"]) != deadline
+                            or deadline_elapsed(handoff_pending["deadline_at"])):
+                        raise ValueError("Original autonomous deadline reached or changed")
+                    verify_author_handoff(contract, value, handoff_pending)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                atomic_status(parent, directory, contract, {"status": "uncertain", "last_result": previous,
+                    "reason": "Author handoff requires reconciliation: " + str(error),
+                    "reconciliation_required": True, "next_action": "inspect-evidence"},
+                    inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
+                return
         pending = None
         if (isinstance(previous, dict) and previous.get("stage") == "slice-check-attribution"
                 and (previous.get("status") in {"running", "uncertain"} or previous.get("observation_only") is True)):
@@ -1992,8 +2415,32 @@ def worker(config, lock, *, inherited_policy=()):
                     return
                 try:
                     dispatch_marker = [None]
-                    if pending is None:
-                        def before_attribution(repo, kind, identifier, failed, deadline_at, failed_observation=None):
+                    if pending is None and author_pending is None and reviewer_pending is None:
+                        def before_agent(repo, identifier, deadline_at, *, stage, prefix, label):
+                            deadline = journal.autonomous_deadline(str(contract))
+                            if (dispatch_marker[0] is not None or not isinstance(repo, str) or not repo
+                                    or not isinstance(identifier, str)
+                                    or re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", identifier) is None
+                                    or deadline is None or journal.parse_deadline(deadline_at) != deadline
+                                    or datetime.now(timezone.utc) >= deadline):
+                                raise ValueError("Invalid " + label + " dispatch or original deadline")
+                            marker = {"status": "uncertain", "stage": stage, "repo": repo,
+                                      "phase_id": identifier, "deadline_at": deadline_at, "observation_only": True,
+                                      "observation": {"status": "unavailable", "possibly_live": True},
+                                      "reconciliation_required": True, "next_action": "observe",
+                                      "reason": label.capitalize() + " dispatch was interrupted; evidence requires reconciliation",
+                                      "at": datetime.now(timezone.utc).isoformat()}
+                            dispatch_marker[0] = marker
+                            atomic_status(parent, directory, contract, marker, inherited_policy=inherited_policy,
+                                          expected_sha256=config["contract_sha256"])
+                            if datetime.now(timezone.utc) >= deadline:
+                                raise TimeoutError("Original autonomous deadline reached before " + label + " dispatch")
+                        def before_author(repo, identifier, deadline_at):
+                            before_agent(repo, identifier, deadline_at, stage="implementation", prefix="auto-implement-", label="author")
+                        def before_reviewer(repo, identifier, deadline_at):
+                            before_agent(repo, identifier, deadline_at, stage="review", prefix="auto-review-", label="reviewer")
+                        def before_attribution(repo, kind, identifier, failed, deadline_at, failed_observation=None,
+                                               *, failed_check_budget=None):
                             marker = {"status": "uncertain", "stage": "slice-check-attribution", "repo": repo,
                                       "check_stage": kind, "phase_id": identifier, "failed_phase_id": failed,
                                       "deadline_at": deadline_at, "observation_only": True,
@@ -2003,6 +2450,14 @@ def worker(config, lock, *, inherited_policy=()):
                                       "at": datetime.now(timezone.utc).isoformat()}
                             if isinstance(failed_observation, dict):
                                 marker["failed_check_observation"] = failed_observation
+                            if failed_check_budget is not None:
+                                if (not isinstance(failed_check_budget, dict)
+                                        or set(failed_check_budget) != {"used", "limit", "remaining"}
+                                        or any(type(failed_check_budget[key]) is not int for key in failed_check_budget)
+                                        or not 0 <= failed_check_budget["used"] <= failed_check_budget["limit"]
+                                        or failed_check_budget["remaining"] != failed_check_budget["limit"] - failed_check_budget["used"]):
+                                    raise ValueError("Invalid failed-check retry budget")
+                                marker["failed_check_budget"] = failed_check_budget
                             if attribution_observation_request(marker) is None or dispatch_marker[0] is not None:
                                 raise ValueError("Invalid or repeated attribution dispatch binding")
                             dispatch_marker[0] = marker
@@ -2011,13 +2466,15 @@ def worker(config, lock, *, inherited_policy=()):
                         result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"],
                                                inherited_policy=inherited_policy,
                                                expected_contract_sha256=config["contract_sha256"],
-                                               attribution_dispatch=before_attribution)
+                                               attribution_dispatch=before_attribution, author_dispatch=before_author,
+                                               reviewer_dispatch=before_reviewer)
                         if dispatch_marker[0] is not None and (
-                                not isinstance(result, dict) or result.get("stage") != "slice-check-attribution"
+                                not isinstance(result, dict) or result.get("stage") != dispatch_marker[0]["stage"]
                                 or result.get("phase_id") != dispatch_marker[0]["phase_id"]
-                                or result.get("failed_phase_id") != dispatch_marker[0]["failed_phase_id"]):
+                                or (dispatch_marker[0]["stage"] == "slice-check-attribution"
+                                    and result.get("failed_phase_id") != dispatch_marker[0]["failed_phase_id"])):
                             returned = result if isinstance(result, dict) else {"status": "unavailable"}
-                            result = {**dispatch_marker[0], "reason": "Attribution dispatch result requires reconciliation",
+                            result = {**dispatch_marker[0], "reason": "Dispatch result requires reconciliation",
                                       "dispatch_observation": returned}
                             observation = returned.get("observation")
                             if isinstance(observation, dict):
@@ -2026,6 +2483,90 @@ def worker(config, lock, *, inherited_policy=()):
                                 result["dependency_observation"] = dependency
                                 result["unresolved_operations"] = [{"operation": operation,
                                                                      "observation": dependency}]
+                    elif reviewer_pending is not None:
+                        marker = {**reviewer_pending, "status": "uncertain", "observation_only": True,
+                                  "observation": {"status": "unavailable", "possibly_live": True},
+                                  "reconciliation_required": True, "next_action": "observe",
+                                  "reason": "Reviewer observation was interrupted; evidence requires reconciliation"}
+                        atomic_status(parent, directory, contract, marker, inherited_policy=inherited_policy,
+                                      expected_sha256=config["contract_sha256"])
+                        try:
+                            with runtime.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+                                deadline = journal.autonomous_deadline(str(contract))
+                                if (deadline is None or journal.parse_deadline(reviewer_pending["deadline_at"]) != deadline
+                                        or deadline_elapsed(reviewer_pending["deadline_at"])):
+                                    raise ValueError("Original autonomous deadline reached or changed")
+                                value = workflow.contract(str(contract))
+                                events = workflow.history(contract.parent / reviewer_pending["repo"], value)
+                                expected = str(contract.parent / "reviews" / reviewer_pending["repo"] /
+                                               reviewer_pending["phase_id"] / "review.json")
+                                if (events and events[-1][2].get("status") in {"reviewed", "needs-fix"}
+                                        and events[-1][2].get("review_path") == expected):
+                                    handoff = {"repo": reviewer_pending["repo"],
+                                               "review_phase_id": reviewer_pending["phase_id"],
+                                               "state_path": str(events[-1][1])}
+                                    verify_reviewer_handoff(contract, value, handoff)
+                                    observed = {"status": events[-1][2]["status"],
+                                                "phase_id": reviewer_pending["phase_id"],
+                                                "state_path": handoff["state_path"]}
+                                else:
+                                    observed = schedule.review.advance(config["project_root"], str(contract),
+                                        reviewer_pending["repo"], config["host"], config["executable"], verify_models=False,
+                                        observe_phase_id=reviewer_pending["phase_id"])
+                            if not isinstance(observed, dict) or observed.get("phase_id") != reviewer_pending["phase_id"]:
+                                raise ValueError("Reviewer observation names a different operation")
+                            result = {"stage": "review", "repo": reviewer_pending["repo"],
+                                      "deadline_at": reviewer_pending["deadline_at"], "observation_only": True, **observed}
+                            if observed.get("status") in {"reviewed", "needs-fix", "retry-ready"}:
+                                result = {**result, "status": "running", "stage": "review-handoff",
+                                          "review_phase_id": reviewer_pending["phase_id"], "observation_only": False,
+                                          "reason": "Reviewer handoff confirmed; revalidating lifecycle"}
+                                result.pop("phase_id", None)
+                                reviewer_pending = None
+                            elif observed.get("status") == "uncertain":
+                                result = {**result, "reconciliation_required": True, "next_action": "observe"}
+                        except Exception as error:
+                            result = {**marker, "reason": "Reviewer observation requires reconciliation: " + str(error)}
+                    elif author_pending is not None:
+                        marker = {**author_pending, "status": "uncertain", "observation_only": True,
+                                  "observation": {"status": "unavailable", "possibly_live": True},
+                                  "reconciliation_required": True, "next_action": "observe",
+                                  "reason": "Author observation was interrupted; evidence requires reconciliation"}
+                        atomic_status(parent, directory, contract, marker, inherited_policy=inherited_policy,
+                                      expected_sha256=config["contract_sha256"])
+                        try:
+                            with runtime.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+                                deadline = journal.autonomous_deadline(str(contract))
+                                if (deadline is None or journal.parse_deadline(author_pending["deadline_at"]) != deadline
+                                        or deadline_elapsed(author_pending["deadline_at"])):
+                                    raise ValueError("Original autonomous deadline reached or changed")
+                                value = workflow.contract(str(contract))
+                                events = workflow.history(contract.parent / author_pending["repo"], value)
+                                if (events and events[-1][2].get("status") == "implemented"
+                                        and events[-1][2].get("implementation_phase_id") == author_pending["phase_id"]):
+                                    handoff = {"repo": author_pending["repo"], "author_phase_id": author_pending["phase_id"],
+                                               "state_path": str(events[-1][1])}
+                                    verify_author_handoff(contract, value, handoff)
+                                    observed = {"status": "implemented", "phase_id": author_pending["phase_id"],
+                                                "state_path": handoff["state_path"]}
+                                else:
+                                    observed = schedule.implementation.advance(config["project_root"], str(contract),
+                                        author_pending["repo"], config["host"], config["executable"], verify_models=False,
+                                        observe_phase_id=author_pending["phase_id"])
+                            if not isinstance(observed, dict) or observed.get("phase_id") != author_pending["phase_id"]:
+                                raise ValueError("Author observation names a different operation")
+                            result = {"stage": "implementation", "repo": author_pending["repo"],
+                                      "deadline_at": author_pending["deadline_at"], "observation_only": True, **observed}
+                            if observed.get("status") in {"implemented", "retry-ready"}:
+                                result = {**result, "status": "running", "stage": "implementation-handoff",
+                                          "author_phase_id": author_pending["phase_id"], "observation_only": False,
+                                          "reason": "Author handoff confirmed; revalidating lifecycle"}
+                                result.pop("phase_id", None)
+                                author_pending = None
+                            elif observed.get("status") == "uncertain":
+                                result = {**result, "reconciliation_required": True, "next_action": "observe"}
+                        except Exception as error:
+                            result = {**marker, "reason": "Author observation requires reconciliation: " + str(error)}
                     else:
                         request = attribution_observation_request(pending)
                         try:
@@ -2100,19 +2641,16 @@ def worker(config, lock, *, inherited_policy=()):
                             pending = {**result, "observation_only": True}
                             result = pending
                 except BlockingIOError as error:
-                    result = ({**dispatch_marker[0], "reason": "Attribution dispatch requires reconciliation: " + str(error)}
+                    result = ({**dispatch_marker[0], "reason": "Dispatch requires reconciliation: " + str(error)}
                               if dispatch_marker[0] is not None else
                               {"status": "uncertain", "reason": str(error), "next_action": "observe"})
                 except Exception as error:
                     traceback.print_exc()
                     if dispatch_marker[0] is not None:
-                        result = {**dispatch_marker[0], "reason": "Attribution dispatch requires reconciliation: " + str(error)}
+                        result = {**dispatch_marker[0], "reason": "Dispatch requires reconciliation: " + str(error)}
                     elif (isinstance(error, FileNotFoundError) and error.filename == config["executable"]
                             and error.strerror == "Selected host executable is missing or not executable"):
-                        result = {"status": "blocked", "stage": "agent-dispatch", "reason": error.strerror}
-                        for attribute in ("phase_id", "repo", "phase"):
-                            if getattr(error, attribute, None) is not None:
-                                result["stage" if attribute == "phase" else attribute] = getattr(error, attribute)
+                        result = missing_host_blocker(error)
                     else:
                         try:
                             recovery = load("controller_recovery")
@@ -2149,14 +2687,14 @@ def worker(config, lock, *, inherited_policy=()):
                                                     "controller_recovery_path", "controller_retries_used", "controller_retries_limit", "recovery_error",
                                                     "unregistered_paths", "criterion_ids", "pending_requirements",
                                                     "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",
-                                                    "check_id", "check_stage", "blocker", "dependency_observation", "failed_phase_status",
+                                                    "check_id", "check_stage", "blocker", "dependency_observation", "failed_phase_status", "failed_check_budget",
                                                     "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
                                                     "reservation_path", "authorization_path", "authorization_sha256",
                                                     "preparation_path", "preview_path", "destination_path",
                                                     "indexes_path", "index_candidates", "unresolved_indexes",
                                                     "selection_path", "index_update_paths", "archive_status", "archive_path",
                                                     "publication_path", "reconciliation_required", "next_action",
-                                                    "unresolved_operations", "observation_only", "failed_check_observation",
+                                                    "unresolved_operations", "observation_only", "failed_check_observation", "author_phase_id", "review_phase_id",
                                                     "previous_observation", "dispatch_observation")
                       if key in result}
             record["at"] = datetime.now(timezone.utc).isoformat()
@@ -2165,7 +2703,7 @@ def worker(config, lock, *, inherited_policy=()):
             if result["status"] in {"blocked", "completed"} or expired or result.get("reconciliation_required") is True:
                 return
             if result["status"] in {"running", "uncertain"}:
-                time.sleep(2 if pending is not None else .5)
+                time.sleep(2 if pending is not None or author_pending is not None or reviewer_pending is not None else .5)
 
 
 def start_anchor(config, *, inherited_policy=()):

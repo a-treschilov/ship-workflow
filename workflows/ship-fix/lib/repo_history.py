@@ -36,6 +36,7 @@ class RecoveryAuditAccess(NamedTuple):
     require: Callable[..., Any]
     slice_repair_recovery: Callable[..., Any]
     slice_plan_gap_recovery: Callable[..., Any]
+    slice_failed_check_recovery: Callable[..., Any]
     validate_repo_finding_freshness: Callable[..., Any]
     validate_repo_partial_retry: Callable[..., Any]
 
@@ -71,7 +72,9 @@ def audit_transition_counters(
                     "Autonomy authorization postdates lifecycle work")
         status = event.get("status")
         if index and status not in terminal and events[index - 1][2].get("slice_failed_check_reservation") is not None:
-            require(event.get("slice_failed_check_reservation") == events[index - 1][2]["slice_failed_check_reservation"],
+            require(event.get("slice_failed_check_reservation") == events[index - 1][2]["slice_failed_check_reservation"]
+                    or any(prior.get("slice_failed_check_reservation") == events[index - 1][2]["slice_failed_check_reservation"]
+                           and prior.get("slice_failed_check_recovery_path") for _, _, prior in events[:index]),
                     "Pending failed-check reservation cannot be removed or replaced")
         fix_registration = str(event_path) in registration_states
         require(
@@ -94,7 +97,10 @@ def audit_transition_counters(
         )
         binding_recheck = index and recorded_binding_recheck(value, repo, event, events[index - 1][2],
                                                              contract_path=contract_file, events=events[:index])
-        slice_gate_reservation = (index and status == prior_status and status in {"ready", "gates-passed"}
+        slice_gate_reservation = (index and status == prior_status
+                                  and (status in {"ready", "gates-passed"} or
+                                       (status in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                                        and events[index - 1][2].get("slice_failed_check_reservation") is not None))
                                   and event.get("slice_gate_reservation") is not None
                                   and event.get("slice_gate_reservation") != events[index - 1][2].get("slice_gate_reservation"))
         failed_check_reservation = (index and status == prior_status
@@ -126,6 +132,8 @@ def audit_transition_counters(
             require(
                 status in transitions.get(prior_status, set())
                 or (prior_status in {"implemented", "edited-unverified"} and status == "edited-unverified"
+                    and event.get("action") == "gate-fix" and event.get("slice_failed_check_recovery_path"))
+                or (prior_status in {"implemented", "edited-unverified"} and status == "edited-unverified"
                     and event.get("action") == "gate-fix" and event.get("gate_repair_task_path") is not None
                     and not value.get("slice_schedules", {}).get(repo) and not value.get("from_review")
                     and value.get("telemetry_policy", {}).get("agent_gate_repair_required") is True)
@@ -152,6 +160,7 @@ def audit_transition_counters(
             and not deferral
             and not fix_registration
             and not failed_check_reservation
+            and not slice_gate_reservation
         ):
             path = accept_review_findings(
                 contract_file,
@@ -165,7 +174,8 @@ def audit_transition_counters(
                 event.get("artifact_hashes", {}).get(path) == sha(path),
                 "Historical review acceptance is not sealed",
             )
-        if status == "edited-unverified" and not binding_recheck and not fix_registration and not failed_check_reservation:
+        if (status == "edited-unverified" and not binding_recheck and not fix_registration
+                and not failed_check_reservation and not slice_gate_reservation and not event.get("slice_failed_check_recovery_path")):
             action = event.get("action")
             require(action in {"review-fix", "plan-gap", "gate-fix"}, "Invalid historical repair action")
             if action in {"review-fix", "plan-gap"}:
@@ -180,6 +190,7 @@ def audit_transition_counters(
             and not deferral
             and not fix_registration
             and not failed_check_reservation
+            and not slice_gate_reservation
         ):
             expected_round += 1
         require(
@@ -226,9 +237,14 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access, registra
                                     and event.get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
                                     and event.get("slice_failed_check_reservation") is not None
                                     and event.get("slice_failed_check_reservation") != events[index - 1][2].get("slice_failed_check_reservation"))
+        slice_gate_reservation = (index and event.get("status") == events[index - 1][2].get("status")
+                                  and event.get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                                  and events[index - 1][2].get("slice_failed_check_reservation") is not None
+                                  and event.get("slice_gate_reservation") is not None
+                                  and event.get("slice_gate_reservation") != events[index - 1][2].get("slice_gate_reservation"))
         # Budget audit verifies this same-state event and its sealed authorization;
         # its inherited reviewer or repair is not a second operation.
-        if str(event_path) in registration_states or failed_check_reservation:
+        if str(event_path) in registration_states or failed_check_reservation or slice_gate_reservation:
             inherited = event.get("artifact_hashes", {})
             continue
         access.audit_agent_implementation(contract_file, value, repo, events, index)
@@ -367,6 +383,26 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access, registra
                         "Historical plan-gap recovery changed scope")
             require(event.get("slice_gate_path") == references["slice_gate"] and set(seals) <= inherited.keys(),
                     "Historical slice plan-gap recovery proof is not sealed")
+        failed_path = event.get("slice_failed_check_recovery_path")
+        if failed_path:
+            require(index and event.get("status") == "edited-unverified" and event.get("action") == "gate-fix",
+                    "Invalid historical failed-check recovery transition")
+            previous = events[index - 1][2]
+            for key in ("initial_manifest", "baseline_dir", "source_scope_path", "source_scope", "excludes",
+                        "original_agent_id", "current_author_agent_id", "slice_authors", "review_path",
+                        "review_fingerprint", "scope_amendment_path"):
+                require(event.get(key) == previous.get(key), f"Historical failed-check recovery changed {key}")
+            references, seals = access.slice_failed_check_recovery(contract_file, value, repo, events[:index], failed_path,
+                event["source_manifest"], event_manifest(value, repo, event), historical_seals=inherited, verified=verified_seals)
+            if "scope" in references:
+                require(event.get("scope_path") == references["scope"]
+                        and event.get("scope") == access.guarded_load(references["scope"], value),
+                        "Historical expanded failed-check scope differs")
+            else:
+                require(event.get("scope_path") == previous.get("scope_path") and event.get("scope") == previous.get("scope"),
+                        "Historical failed-check recovery changed scope")
+            require(event.get("slice_gate_path") == references["slice_gate"] and set(seals) <= inherited.keys(),
+                    "Historical failed-check recovery proof is not sealed")
     return verified_seals
 
 

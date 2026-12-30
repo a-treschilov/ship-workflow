@@ -31,7 +31,8 @@ def capture_repair_source(value, repo, previous, touched, *, workflow):
     if previous.get("integration_path"):
         integration = workflow.guarded_load(previous["integration_path"], value)
         authority = workflow.guarded_load(integration["authorization_path"], value)
-        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1",
+                                     "autonomous-slice-failed-check-v2"}:
             scope.update(workflow.manifest(value, repo, integration["start_manifest"])["files"])
     return workflow.state.capture(value["repo_paths"][repo], sorted(scope), previous.get("excludes", []),
                                   workflow.repo_read_excludes(value, repo), policies=workflow.read_policy(value))
@@ -311,6 +312,9 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                     record = {"schema_version": 1, "phase_id": identifier, "start_sha256": workflow.guarded_sha(start_path, value),
                               "task_sha256": workflow.guarded_sha(task_path, value), "at": datetime.now(timezone.utc).isoformat(),
                               "touched": workflow.scope_input(original_task["touched"], value), "report": report}
+                except (ValueError, KeyError, TypeError, OSError):
+                    reconciliation_ref = None
+                else:
                     with workflow.state.open_directory(author_dir, create=True):
                         pass
                     if phase.artifact_exists(report_path):
@@ -318,8 +322,6 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                         record["at"] = saved.get("at") if isinstance(saved, dict) else None
                     implementation.publish_once(contract, report_path, record)
                     reconciliation_ref = {"path": str(report_path), "sha256": workflow.guarded_sha(report_path, value)}
-                except (ValueError, KeyError, TypeError, OSError):
-                    reconciliation_ref = None
         try:
             if not scope_ok:
                 raise ValueError("Slice gate repair scope needs reconciliation")
@@ -330,11 +332,13 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
             draft, matrix = response.handoff_paths(handoff, evidence)
             runtime.guard(contract, [draft, *([matrix] if matrix else [])])
             checkpoint = author_dir / "checkpoint.json"
-            implementation.publish_once(contract, checkpoint, response.checkpoint(identifier, observed["agent"]["session_id"],
-                draft, task_path, matrix, hash_file=journal.file_sha256))
-            outcome = "passed"
+            checkpoint_value = response.checkpoint(identifier, observed["agent"]["session_id"],
+                draft, task_path, matrix, hash_file=journal.file_sha256)
         except (ValueError, KeyError, TypeError, OSError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         partial_checkpoint = None
         category, error = retry.failure_category(observed, operations, identifier, evidence, reconciliation_ref)
         if outcome != "passed" and category is not None and (scope_ok or reconciliation_ref is not None):
