@@ -609,6 +609,14 @@ revalidates a confirmed handoff before selecting another lifecycle step. Missing
 remains uncertain and does not authorize another worker. A confirmed technical author or reviewer failure can advance
 to an authorized retry within the original technical budget; an author retry rechecks its source and original baseline.
 An exhausted budget is reported with the recorded evidence.
+Bound `resume` can also reobserve recorded slice implementation, review, review-fix, pre-review and gate-fix
+operations, including failed-check slice repair, and repository preflight, pre-review, gates, assessment, review-fix,
+static checks and scenario observations under the retained controller selection and deadline. It verifies the original
+task, scope, phase and operation binding, and waits while the operation is live. Only a confirmed terminal operation
+returns control to the normal scheduler, which revalidates the lifecycle before publishing a handoff or selecting the
+next step. Missing, unbound or uncertain evidence never authorizes a replacement. If the first implementation has
+not yet created slice history, status retains the unavailable slice-budget diagnosis while allowing observation of
+that exact operation; it does not grant another repair attempt.
 A bound `recover` can also record a corrected initial-author or reviewer executable after an exhausted, verified
 pre-intent retirement; bound `resume` revalidates the original retirement and available correction before
 continuing the same implementation or review.

@@ -675,10 +675,16 @@ an exhausted budget prevents another launch. A lost or ambiguous launch response
 Bound `resume` may rejoin an orderly stopped attribution observation with the original policy, contract and controller
 binding, provided there are no read exclusions and the original deadline remains valid. It observes the selected
 operation only; an interrupted dispatch or ambiguous operation still requires reconciliation. Direct start cannot
-authenticate that selection. Other failed checks and uncertain controller restarts require reconciliation.
+authenticate that selection. Unsupported or uncertain operations require reconciliation.
 For an initial whole-repository author or reviewer, bound `resume` can reobserve a stopped operation or its recorded
 interrupted dispatch under the retained selection. It cannot dispatch another worker while observing that operation; it validates
 the published handoff and original deadline before continuing. Missing or unverified operation evidence remains uncertain.
+Bound `resume` also reobserves recorded slice implementation, review, repair and checks, and repository preflight,
+pre-review, gates, assessment, review-fix, static checks and scenario observations. The supervisor checks the selected
+task, scope and operation under the original binding, persists an observation marker, and returns to the scheduler
+only after confirming termination. `test_slice_resume_unit.py`, `test_slice_resume_real.py` and
+`test_operation_resume_real.py` cover operation identity, live and completed workers, controller loss, missing slice
+history and a repository check. An unavailable observation does not authorize another dispatch or reset a budget.
 The experimental attribution helper accepts `observe_phase_id` and `failed_phase_id` together to inspect one
 already recorded attribution without invoking the gate scheduler or starting a replacement worker. It reconstructs
 the failed check from its selected task, bound operation, phase boundaries and per-check evidence before comparing

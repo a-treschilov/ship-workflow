@@ -283,6 +283,10 @@ original policy has no read exclusions. Uncertain or interrupted dispatches rema
 Bound resume can reobserve an initial whole-repository author or reviewer after a stop or interrupted dispatch and
 reconcile a confirmed handoff under the original selection and deadline. Missing or unverified operation evidence
 remains uncertain; it does not authorize a replacement worker.
+It can also reobserve recorded slice implementation, review, repair and checks, as well as repository preflight,
+pre-review, gates, assessment, review repair, static checks and scenario observations after a stop or controller
+interruption. It validates the original task, scope and result and waits for termination before the scheduler
+continues. An unavailable observation does not authorize another worker.
 Unbound controller commands cannot accept an inherited read policy before opening the contract.
 The host must guard the `ship_run.py` entry point before Python opens it; see the
 [protocol](workflows/ship-fix/PROTOCOL.md) for the helper-loading and trusted-namespace limits.

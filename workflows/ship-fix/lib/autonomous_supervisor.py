@@ -35,6 +35,131 @@ runtime = schedule.runtime
 workflow = schedule.workflow
 
 
+def operation_observation_request(record):
+    """Select a recorded operation without authorizing a replacement."""
+    if not isinstance(record, dict):
+        return None
+    previous = record.get("last_result") if record.get("status") in {"stopped", "interrupted"} else record
+    if not isinstance(previous, dict):
+        return None
+    if previous.get("status") not in {"running", "uncertain"}:
+        return None
+    if (previous.get("unresolved_operations") or previous.get("dependency_observation")
+            or previous.get("dispatch_observation") or previous.get("last_result") is not None):
+        return None
+    stage, identifier = previous.get("stage"), previous.get("phase_id")
+    prefixes = {
+        "slice-implement": ("slice-implement",), "slice-review": ("slice-review",),
+        "slice-review-fix": ("slice-repair",), "slice-pre-review": ("slice-pre-review", "slice-gate-fix"),
+        "slice-check-repair": ("slice-failed-check", "slice-gate-fix", "slice-pre-review", "slice-review", "slice-repair"),
+        "preflight": ("preflight",), "pre-review": ("pre-review", "gate-repair"),
+        "gates": ("gates", "gate-repair"), "assessment": ("checker", "plan-gap"),
+        "review-fix": ("repair",),
+        "static-preflight": ("static-preflight",), "static-pre-review": ("static-pre-review",),
+        "static-gates": ("static-gates",), "slice-static-pre-review": ("static-pre-review",),
+        "slice-static-dependency-recheck": ("static-pre-review",),
+        "scenario-before": ("scenario",), "scenario-after": ("scenario",),
+    }
+    kinds = prefixes.get(stage, ())
+    if (not isinstance(identifier, str) or not any(re.fullmatch(
+            r"auto-" + re.escape(kind) + r"-[0-9a-f]{64}(?:-retry-[1-9][0-9]*)?", identifier)
+            for kind in kinds)
+            or not isinstance(previous.get("repo"), str) or not previous["repo"]
+            or (stage.startswith("slice-") and (not isinstance(previous.get("slice_id"), str) or not previous["slice_id"]))
+            or (not stage.startswith("slice-") and previous.get("slice_id") is not None)
+            or previous.get("deadline_at") is None or deadline_elapsed(previous["deadline_at"])):
+        return None
+    observation = previous.get("observation")
+    if isinstance(observation, dict) and observation.get("operation") not in (None, identifier):
+        return None
+    return previous
+
+
+def observe_recorded_operation(contract, value, request):
+    """Observe the saved worker and its exact task; never dispatch from here."""
+    contract = Path(contract)
+    identifier, repo, slice_id = request["phase_id"], request["repo"], request.get("slice_id")
+    workflow.require(repo in value["repos"], "Operation observation names an unknown repository")
+    if slice_id is not None:
+        workflow.state.relative_path(slice_id)
+        workflow.require(repo in value.get("slice_schedules", {}), "Slice observation names an unknown repository")
+        workflow.selected_slice(value, repo, slice_id, value["slice_schedules"][repo]["path"])
+    operations = contract.parent / "operations"
+    scenario = identifier.startswith("auto-scenario-")
+    gate = identifier.startswith(("auto-slice-pre-review-", "auto-preflight-", "auto-pre-review-", "auto-gates-"))
+    task_path = operations / (identifier + ("-scenario-task.json" if scenario else "-gate-task.json" if gate else "-task.json"))
+    runtime.guard(contract, [operations, task_path])
+    task, _ = journal.read(task_path)
+    workflow.require(isinstance(task, dict) and task.get("id") == identifier
+                     and task.get("contract_path") == str(contract)
+                     and task.get("contract_sha256") == workflow.guarded_sha(contract, value),
+                     "Operation task differs from the original contract")
+    if gate or scenario:
+        if gate and slice_id is None:
+            state_path = task.get("state_path")
+            argv = task.get("argv")
+            match = re.fullmatch(r"auto-(?:preflight|pre-review|gates)-([0-9a-f]{64})(?:-retry-[1-9][0-9]*)?", identifier)
+            workflow.require(isinstance(state_path, str) and Path(state_path).parent == contract.parent / repo
+                             and isinstance(argv, list) and argv.count("--repo") == 1
+                             and argv.index("--repo") + 1 < len(argv) and argv[argv.index("--repo") + 1] == repo
+                             and argv.count("--contract") == 1 and argv.index("--contract") + 1 < len(argv)
+                             and argv[argv.index("--contract") + 1] == str(contract)
+                             and match is not None and task.get("state_sha256") == match.group(1),
+                             "Check task names another repository state")
+            runtime.guard(contract, [Path(state_path)])
+            workflow.require(workflow.guarded_sha(state_path, value) == task["state_sha256"],
+                             "Check predecessor changed")
+        else:
+            workflow.require(task.get("repo") == repo and task.get("slice_id") == slice_id,
+                             "Check task names another repository or slice")
+        if scenario:
+            workflow.require(task.get("boundary") == request["stage"].removeprefix("scenario-"),
+                             "Scenario task names another boundary")
+        observed = journal.inspect_current(operations, identifier)
+        intent = observed.get("intent")
+        if intent is not None:
+            workflow.require(isinstance(intent, dict) and intent.get("schema_version") == 1
+                             and intent.get("id") == identifier and intent.get("argv") == task.get("argv")
+                             and intent.get("cwd") == task.get("cwd") and intent.get("locks") == task.get("locks")
+                             and intent.get("stdin_sha256") is None and intent.get("policy_contract") == str(contract),
+                             "Check intent differs from its task")
+        terminal = observed.get("status") == "finished"
+        process = observed.get("process")
+        if observed.get("status") == "uncertain" and isinstance(process, dict) and process.get("status") == "exited":
+            for suffix, key in (("-stdout", "stdout_sha256"), ("-stderr", "stderr_sha256")):
+                output = operations / (identifier + suffix)
+                runtime.guard(contract, [output])
+                workflow.require(isinstance(process.get(key), str)
+                                 and workflow.guarded_sha(output, value) == process[key],
+                                 "Check output changed after process-group exit")
+            terminal = True
+    else:
+        start_path = contract.parent / "telemetry" / (identifier + "-start.json")
+        runtime.guard(contract, [start_path])
+        start, start_sha = journal.read(start_path)
+        phases = {"slice-implement": "implement", "slice-review": "review", "slice-repair": "review-fix",
+                  "slice-gate-fix": "gate-fix", "slice-failed-check": "review-fix", "repair": "review-fix",
+                  "gate-repair": "gate-fix", "checker": "checker", "plan-gap": "review-fix",
+                  "static-preflight": "static-check", "static-pre-review": "static-check", "static-gates": "static-check"}
+        kind = next((name for name in phases if identifier.startswith("auto-" + name + "-")), None)
+        workflow.require(isinstance(start, dict) and start.get("event") == "phase-start"
+                         and start.get("phase_id") == identifier and start.get("repo") == repo
+                         and start.get("slice_id") == slice_id and start.get("phase") == phases.get(kind)
+                         and task.get("phase_start_path") == str(start_path)
+                         and task.get("phase_start_sha256") == start_sha, "Worker phase differs from its task")
+        if kind and kind.startswith("static-"):
+            workflow.require(start.get("action") == kind.removeprefix("static-"), "Static check names another stage")
+        observed = schedule.review.phase.agent_operation.inspect(operations, identifier,
+            read_policy=lambda _: workflow.read_policy(value))
+        terminal = observed.get("status") in {"result", "recovered-result", "incomplete-result",
+                                                "process-failed", "invalid-result"}
+    if observed.get("binding_status") == "unverified":
+        return {"status": "uncertain", "observation": observed}
+    if terminal:
+        return {"status": "finished", "observation": observed}
+    return {"status": "running" if observed.get("status") == "running" else "uncertain", "observation": observed}
+
+
 def attribution_observation_request(record):
     """Select only the exact persisted integrated-check attribution operation."""
     if not isinstance(record, dict) or record.get("stage") != "slice-check-attribution":
@@ -957,6 +1082,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     handoff_resume = False
                     reviewer_resume = False
                     review_handoff_resume = False
+                    operation_resume = False
                     host_resume = False
                     if status_exists:
                         try:
@@ -978,6 +1104,8 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                            and reviewer_observation_request(saved) is not None)
                         review_handoff_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
                                                  and reviewer_handoff_request(saved) is not None)
+                        operation_resume = (expected_contract_sha256 is not None and expected_config_sha256 is not None
+                                        and operation_observation_request(saved) is not None)
                         if has_unresolved_attribution(saved) and not attribution_resume:
                             os.close(lock)
                             return {**saved, "status": "uncertain", "recorded_status": saved["status"],
@@ -1000,10 +1128,10 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                         if expected_config_sha256 is not None and saved.get("stage") in {"review", "implementation"} and not (host_resume or author_resume or reviewer_resume):
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
-                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume):
+                        if has_unconfirmed_observation(saved) and not (preflight_resume or dependency_resume or attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume or operation_resume):
                             os.close(lock)
                             return observed_operation_requires_reconciliation(saved)
-                        if isinstance(saved, dict) and saved.get("reconciliation_required") is True and not (author_resume or reviewer_resume):
+                        if isinstance(saved, dict) and saved.get("reconciliation_required") is True and not (author_resume or reviewer_resume or operation_resume):
                             os.close(lock)
                             return saved
                         if (not attribution_resume and isinstance(saved, dict) and saved.get("status") == "stopped"
@@ -1101,7 +1229,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                     finally:
                         os.close(guard_lock)
                     def verify_preflight_resume(*, allow_stop=False):
-                        if not (preflight_resume or dependency_resume or attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume):
+                        if not (preflight_resume or dependency_resume or attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume or operation_resume):
                             return
                         verify_request_lock(parent, request)
                         verify_control_lock(parent, control)
@@ -1115,6 +1243,14 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                                 or (not allow_stop and journal.exists_at(parent, "supervisor-stop.json"))):
                             raise ValueError("Original controller selection or stop request changed")
                         with runtime.state.controller_binding.scope(contract, inherited_policy, expected_contract_sha256):
+                            if operation_resume:
+                                previous = operation_observation_request(current_status)
+                                original_deadline = journal.autonomous_deadline(str(contract))
+                                if (previous is None or original_deadline is None
+                                        or journal.parse_deadline(previous["deadline_at"]) != original_deadline
+                                        or previous["repo"] not in value["repos"]):
+                                    raise ValueError("Original operation observation cannot be safely resumed")
+                                return
                             if review_handoff_resume:
                                 previous = reviewer_handoff_request(current_status)
                                 original_deadline = journal.autonomous_deadline(str(contract))
@@ -1203,7 +1339,7 @@ def start(project_root, contract_path, host, executable, *, expected_status=None
                             if not isinstance(marker, dict) or marker.get("prior_phase") != saved["phase_id"]:
                                 raise ValueError("Preflight recovery names a different failed operation")
                     try:
-                        verify_preflight_resume(allow_stop=attribution_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume)
+                        verify_preflight_resume(allow_stop=attribution_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume or operation_resume)
                     except (OSError, ValueError, TypeError, KeyError) as error:
                         if guard_anchor is not None:
                             os.close(guard_anchor)
@@ -2318,12 +2454,14 @@ def worker(config, lock, *, inherited_policy=()):
         handoff_pending = None
         reviewer_pending = None
         review_handoff_pending = None
+        operation_pending = None
         if journal.exists_at(parent, "supervisor-status.json"):
             previous, _ = journal.read_at(parent, "supervisor-status.json")
             author_pending = author_observation_request(previous)
             handoff_pending = author_handoff_request(previous)
             reviewer_pending = reviewer_observation_request(previous)
             review_handoff_pending = reviewer_handoff_request(previous)
+            operation_pending = operation_observation_request(previous)
             if (isinstance(previous, dict) and previous.get("stage") in {"implementation", "review"}
                     and previous.get("observation_only") is True and previous.get("reconciliation_required") is True
                     and author_pending is None and reviewer_pending is None):
@@ -2415,7 +2553,7 @@ def worker(config, lock, *, inherited_policy=()):
                     return
                 try:
                     dispatch_marker = [None]
-                    if pending is None and author_pending is None and reviewer_pending is None:
+                    if pending is None and author_pending is None and reviewer_pending is None and operation_pending is None:
                         def before_agent(repo, identifier, deadline_at, *, stage, prefix, label):
                             deadline = journal.autonomous_deadline(str(contract))
                             if (dispatch_marker[0] is not None or not isinstance(repo, str) or not repo
@@ -2483,6 +2621,33 @@ def worker(config, lock, *, inherited_policy=()):
                                 result["dependency_observation"] = dependency
                                 result["unresolved_operations"] = [{"operation": operation,
                                                                      "observation": dependency}]
+                    elif operation_pending is not None:
+                        marker = {**operation_pending, "status": "uncertain", "observation_only": True,
+                                  "observation": {"status": "unavailable", "possibly_live": True},
+                                  "reconciliation_required": True, "next_action": "observe",
+                                  "reason": "Operation observation was interrupted; evidence requires reconciliation"}
+                        atomic_status(parent, directory, contract, marker, inherited_policy=inherited_policy,
+                                      expected_sha256=config["contract_sha256"])
+                        try:
+                            with workflow.state.controller_binding.scope(contract, inherited_policy, config["contract_sha256"]):
+                                deadline = journal.autonomous_deadline(str(contract))
+                                if (deadline is None or journal.parse_deadline(operation_pending["deadline_at"]) != deadline
+                                        or deadline_elapsed(operation_pending["deadline_at"])):
+                                    raise ValueError("Original autonomous deadline reached or changed")
+                                value = workflow.contract(str(contract))
+                                observed = observe_recorded_operation(contract, value, operation_pending)
+                            result = {key: operation_pending[key] for key in ("stage", "repo", "slice_id", "phase_id", "deadline_at")
+                                      if key in operation_pending}
+                            result.update(status="running" if observed["status"] in {"running", "finished"} else "uncertain",
+                                          observation=observed["observation"], observation_only=observed["status"] != "finished",
+                                          reason="Operation confirmed; revalidating lifecycle" if observed["status"] == "finished"
+                                                 else "Observing the original operation", next_action="observe")
+                            if observed["status"] == "finished":
+                                operation_pending = None
+                            elif observed["status"] == "uncertain":
+                                result["reconciliation_required"] = True
+                        except (OSError, ValueError, TypeError, KeyError) as error:
+                            result = {**marker, "reason": "Operation observation requires reconciliation: " + str(error)}
                     elif reviewer_pending is not None:
                         marker = {**reviewer_pending, "status": "uncertain", "observation_only": True,
                                   "observation": {"status": "unavailable", "possibly_live": True},
@@ -2703,7 +2868,7 @@ def worker(config, lock, *, inherited_policy=()):
             if result["status"] in {"blocked", "completed"} or expired or result.get("reconciliation_required") is True:
                 return
             if result["status"] in {"running", "uncertain"}:
-                time.sleep(2 if pending is not None or author_pending is not None or reviewer_pending is not None else .5)
+                time.sleep(2 if pending is not None or author_pending is not None or reviewer_pending is not None or operation_pending is not None else .5)
 
 
 def start_anchor(config, *, inherited_policy=()):

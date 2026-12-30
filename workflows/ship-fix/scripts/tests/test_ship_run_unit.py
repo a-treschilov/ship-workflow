@@ -16,6 +16,27 @@ spec.loader.exec_module(subject)
 
 
 class ControllerJoinTests(unittest.TestCase):
+    def test_bound_and_auto_status_offer_only_observation_of_the_selected_operation(self):
+        supervisor = Mock()
+        previous = {"phase_id": "auto-gates-" + "a" * 64, "stage": "gates", "repo": "api", "deadline_at": "selected"}
+        supervisor.operation_observation_request.return_value = previous
+        supervisor.journal.autonomous_deadline.return_value = "deadline"
+        supervisor.journal.parse_deadline.return_value = "deadline"
+        supervisor.observe_recorded_operation.return_value = {"status": "running"}
+        controller = {"status": "stopped", "last_result": previous}
+        template = {"diagnosis": {"next_action": "observe", "active_operations": [{"operation": previous["phase_id"],
+                    "scope": {"stage": "gates", "repo": "api", "phase_id": previous["phase_id"]}}]}}
+        for current in (controller, {"controller_observation": controller}):
+            result = subject.supported_operation_observation_action(copy.deepcopy(template), current, supervisor, "/run/contract.json")
+            self.assertEqual("resume", result["diagnosis"]["next_action"])
+        changed = copy.deepcopy(template)
+        changed["diagnosis"]["active_operations"].append({"operation": "different"})
+        result = subject.supported_operation_observation_action(changed, controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+        supervisor.observe_recorded_operation.return_value = {"status": "uncertain"}
+        result = subject.supported_operation_observation_action(copy.deepcopy(template), controller, supervisor, "/run/contract.json")
+        self.assertEqual("observe", result["diagnosis"]["next_action"])
+
     def test_bound_reviewer_status_checks_selected_operation_and_handoff(self):
         supervisor = Mock()
         previous = {"phase_id": "auto-review-" + "a" * 64, "repo": "api", "deadline_at": "selected"}

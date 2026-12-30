@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- Reobserve supported live or confirmed completed slice and repository operations after stopping or losing the
+  controller, preserving the original task, deadline and budgets before continuing the lifecycle.
 - Reobserve a confirmed scenario failure in bound status and continue after a recorded dependency correction,
   preserving its original task, participant locks, retry history and deadline.
 - Clarify CLI help for bound resume and recovery, including the original selection, deadline and budgets.
