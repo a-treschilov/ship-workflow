@@ -190,7 +190,6 @@ class BootstrapPreintentRetryTests(AutonomousScheduleFixture, unittest.TestCase)
                                           stopped_attribution_observation=supervisor.stopped_attribution_observation,
                                           author_observation_request=supervisor.author_observation_request,
                                           reviewer_observation_request=supervisor.reviewer_observation_request,
-                                          operation_observation_request=supervisor.operation_observation_request,
                                           author_handoff_request=supervisor.author_handoff_request,
                                           reviewer_handoff_request=supervisor.reviewer_handoff_request)
         with patch.object(runner, "bootstrap_module", return_value=bootstrap), \
