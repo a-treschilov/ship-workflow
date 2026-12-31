@@ -275,6 +275,9 @@ selection. The consumer-preflight decision with mocked history and producer obse
 Reserved failed-check phase routing is covered in `test_reserved_slice_phase_unit.py`. The slice attribution
 integration suite exercises the original author's scoped repair, dependent rechecks, review and assessment,
 including a dependent check that requires its own author's repair.
+`test_slice_resume_real.py` exercises bound status and resume for a live or completed slice worker after stop and
+for a completed worker after controller loss; `test_slice_resume_unit.py` covers task identity and uncertain evidence.
+`test_operation_resume_real.py` verifies reobservation of a live repository pre-review check without a second dispatch.
 
 The exclusive archive rename case is isolated in `test_archive_rename_integration.py`. It uses real directory
 descriptors and files, retaining both no-overwrite and successful-rename assertions, without staging an entire

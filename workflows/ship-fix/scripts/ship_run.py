@@ -267,7 +267,7 @@ def parser():
         description = ("Supply all four original selection and policy options together for bound observation."
                        if name == "status" else
                        "Supply all four original selection and policy options together to reobserve a stopped "
-                       "author or reviewer, or continue an eligible recorded correction. Check status for the "
+                       "operation or continue an eligible recorded correction. Check status for the "
                        "permitted action; the original deadline and budgets still apply."
                        if name == "resume" else None)
         command = commands.add_parser(name, description=description)
@@ -757,7 +757,8 @@ def bound_status(contract_text, contract_sha256, config_sha256, repositories_tex
                 raise ValueError("Caller-selected contract changed during observation")
         result = supported_stopped_attribution_action(supported_bound_actions(result), current, supervisor, contract, policies)
         result = supported_author_observation_action(result, current, supervisor, contract)
-        return supported_reviewer_observation_action(result, current, supervisor, contract)
+        result = supported_reviewer_observation_action(result, current, supervisor, contract)
+        return supported_operation_observation_action(result, current, supervisor, contract)
 
 
 def supported_agent_observation_action(result, current, supervisor, contract, *, reviewer):
@@ -827,6 +828,63 @@ def supported_reviewer_observation_action(result, current, supervisor, contract)
 
 def supported_author_observation_action(result, current, supervisor, contract):
     return supported_agent_observation_action(result, current, supervisor, contract, reviewer=False)
+
+
+def supported_operation_observation_action(result, current, supervisor, contract):
+    """Offer resume only after reobserving the selected operation."""
+    controller = current.get("controller_observation", current)
+    if not isinstance(controller, dict):
+        return result
+    saved = selected_controller_status(controller)
+    previous = supervisor.operation_observation_request(saved)
+    diagnostic = result.get("diagnosis")
+    if (not isinstance(previous, dict) or not isinstance(diagnostic, dict) or result.get("unresolved_operations")
+            or any(diagnostic.get(key) for key in ("deadline_expired", "deadline_error",
+                   "deadline_audit_error", "operation_error", "operation_binding_error"))):
+        return result
+    operations = diagnostic.get("active_operations", []) + diagnostic.get("uncertain_operations", [])
+    for item in operations:
+        if not isinstance(item, dict) or any(key in item for key in ("controller_layer", "bootstrap_operation",
+                                                                      "controller_contract", "controller_contract_sha256")):
+            return result
+        if item.get("operation") == previous["phase_id"]:
+            scope = item.get("scope")
+            if isinstance(scope, dict) and any(scope.get(key) is not None and scope[key] != previous.get(key)
+                                               for key in ("stage", "repo", "slice_id", "phase_id")):
+                return result
+            continue
+        if not (item.get("layer") == 0 and item.get("kind") == "observation" and item.get("operation") is None
+                and item.get("observation") == controller.get("observation")
+                and controller.get("observation") == {"status": "unavailable", "possibly_live": True}
+                and controller.get("reason") == "A recorded worker observation requires reconciliation before controller restart"):
+            return result
+    inspected = diagnostic.get("inspected_live_operations", [])
+    if (not isinstance(inspected, list) or any(not isinstance(item, dict) or item.get("operation") != previous["phase_id"]
+            or any(key in item for key in ("controller_layer", "bootstrap_operation", "controller_contract",
+                                           "controller_contract_sha256")) for item in inspected)):
+        return result
+    try:
+        deadline = supervisor.journal.autonomous_deadline(str(contract))
+        value = supervisor.workflow.contract(str(contract))
+        budget_error = diagnostic.get("budget_error")
+        if budget_error:
+            initial = (budget_error == "No lifecycle history" and previous["stage"] == "slice-implement"
+                       and isinstance(diagnostic.get("budget_state_path"), str)
+                       and not supervisor.workflow.history(Path(contract).parent / previous["repo"] / "slices" /
+                                                           previous["slice_id"], value))
+            if not initial:
+                return result
+        if deadline is None or supervisor.journal.parse_deadline(previous["deadline_at"]) != deadline:
+            return result
+        observed = supervisor.observe_recorded_operation(contract, value, previous)
+        if observed["status"] in {"running", "finished"}:
+            diagnostic["next_action"] = "resume"
+            diagnostic["next_action_reason"] = "Resume observation of the original operation"
+            if result.get("next_action") == "observe":
+                result["next_action"] = "resume"
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return result
 
 
 def supported_stopped_attribution_action(result, current, supervisor, contract, policies):
@@ -967,17 +1025,20 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
             saved = current["last_result"]
         if current.get("status") == "interrupted" and isinstance(supervisor.reviewer_handoff_request(current), dict):
             saved = current["last_result"]
+        if current.get("status") == "interrupted" and isinstance(supervisor.operation_observation_request(current), dict):
+            saved = current["last_result"]
         attribution_resume = supervisor.stopped_attribution_observation(saved) is not None
         author_resume = isinstance(supervisor.author_observation_request(saved), dict)
         handoff_resume = isinstance(supervisor.author_handoff_request(saved), dict)
         reviewer_resume = isinstance(supervisor.reviewer_observation_request(saved), dict)
         review_handoff_resume = isinstance(supervisor.reviewer_handoff_request(saved), dict)
+        operation_resume = isinstance(supervisor.operation_observation_request(saved), dict)
         host_resume = (isinstance(saved, dict) and saved.get("stage") in {"review", "implementation"}
                        and saved.get("failure") == "pre-intent" and isinstance(saved.get("blocker"), str))
         scenario_resume = (isinstance(saved, dict) and saved.get("stage") in {"scenario-before", "scenario-after"}
                            and saved.get("reason") == "Declared scenario dependency is unavailable"
                            and isinstance(saved.get("blocker"), str))
-        if not unstarted and not attribution_resume and not author_resume and not handoff_resume and not reviewer_resume and not review_handoff_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
+        if not unstarted and not attribution_resume and not author_resume and not handoff_resume and not reviewer_resume and not review_handoff_resume and not operation_resume and (not isinstance(saved, dict) or saved.get("status") != "blocked"
                 or (saved.get("stage") not in {"preflight", "pre-review", "gates"} and not host_resume and not scenario_resume)):
             return current
         if unstarted:
@@ -987,7 +1048,7 @@ def bound_resume(contract_text, contract_sha256, config_sha256, repositories_tex
             status_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-status.json"
             supervisor.runtime.guard(contract, [status_path], inherited_policy=policies, expected_sha256=contract_sha256)
             saved, _ = supervisor.journal.read(status_path)
-            if (not isinstance(saved, dict) or ((attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume) and saved != observed)
+            if (not isinstance(saved, dict) or ((attribution_resume or host_resume or author_resume or handoff_resume or reviewer_resume or review_handoff_resume or operation_resume) and saved != observed)
                     or any(saved.get(key) != observed.get(key) for key in ("status", "stage", "repo", "phase_id"))):
                 raise ValueError("Controller status changed after observation")
         config_path = supervisor.paths(contract, inherited_policy=policies, expected_sha256=contract_sha256) / "supervisor-config.json"
@@ -1083,6 +1144,7 @@ def main(argv=None, *, prepared_callback=None):
                     diagnosed = supported_stopped_attribution_action(diagnosed, result, supervisor, selected, policies)
                     diagnosed = supported_author_observation_action(diagnosed, result, supervisor, selected)
                     diagnosed = supported_reviewer_observation_action(diagnosed, result, supervisor, selected)
+                    diagnosed = supported_operation_observation_action(diagnosed, result, supervisor, selected)
                 return diagnosed
         except (OSError, ValueError, TypeError, KeyError) as error:
             return unverified(result, error, diagnosis)

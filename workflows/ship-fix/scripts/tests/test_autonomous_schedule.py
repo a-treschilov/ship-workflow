@@ -844,13 +844,32 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             process_end = json.loads((bootstrap_directory / "bootstrap-1-process-end.json").read_text())
             self.assertEqual(process_end["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
             start_response = json.loads(stdout.splitlines()[-1])
+            operation = process_files[0].name.removesuffix("-process.json")
+            intent = run / "operations" / (operation + "-intent.json")
+            original_intent = intent.read_bytes()
+            config = run / "operations/supervisor-config.json"
+            original_config = config.read_bytes()
             resume = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
                 "resume", "--contract", contract, "--contract-sha256", workflow.sha(contract),
                 "--controller-config-sha256", start_response["controller_config_sha256"],
                 "--repositories", args[args.index("--repositories") + 1], "--read-policy", args[args.index("--read-policy") + 1]],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, resume.returncode, resume.stderr)
-            self.assertEqual("uncertain", json.loads(resume.stdout)["status"], resume.stdout)
+            # A bound resume may start the controller solely to reobserve the original
+            # operation. A lost worker must still settle as uncertain, without a retry.
+            self.assertIn(json.loads(resume.stdout)["status"], {"running", "uncertain"}, resume.stdout)
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit:
+                observed = supervisor.status(contract)
+                if observed.get("status") == "uncertain":
+                    break
+                time.sleep(.05)
+            self.assertEqual("uncertain", observed.get("status"), observed)
+            self.assertEqual("observe", observed.get("next_action"), observed)
+            self.assertEqual(original_intent, intent.read_bytes())
+            self.assertEqual(original_config, config.read_bytes())
+            self.assertFalse((run / "operations" / (operation + "-result.json")).exists())
+            self.assertFalse((run / "operations" / (operation + "-process-end.json")).exists())
             self.assertEqual("x", gate_counter.read_text())
             self.assertEqual(1, len(list((run / "operations").glob("auto-gates-*-intent.json"))))
             self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
@@ -1926,9 +1945,10 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         for item in launched:
             if item["status"] == "uncertain":
                 self.assertEqual("Supervisor control operation is in progress", item["reason"])
-                self.assertEqual("existing-run", item["preparation_status"])
+                self.assertIn(item["preparation_status"], {"prepared", "existing-run"})
             else:
                 self.assertEqual("running", item["status"], item)
+        self.assertCountEqual(["prepared", "existing-run"], [item["preparation_status"] for item in launched])
         self.assertEqual(1, len({item["contract_path"] for item in launched}))
         contract = launched[0]["contract_path"]
         self.addCleanup(supervisor.stop, contract)
