@@ -125,11 +125,16 @@ class AutonomousScheduleUnitTests(unittest.TestCase):
             "attribution_sha256": "a" * 64}})()
         authorizer = type("Authorizer", (), {"PublicationUncertain": RuntimeError, "publish": lambda *args, **kwargs: {
             "path": "/run/authorization.json", "sha256": "b" * 64}})()
-        with patch.object(schedule, "load", side_effect=lambda name: checker if name == "slice_failed_check_attribution" else authorizer):
+        reservation = type("Reservation", (), {"reserve": lambda *args, **kwargs: {
+            "state_path": "/run/reservation.json"}})()
+        modules = {"slice_failed_check_attribution": checker, "slice_failed_check_authorization": authorizer,
+                   "slice_failed_check_reservation": reservation}
+        with patch.object(schedule, "load", side_effect=modules.__getitem__):
             for kind in ("pre-review", "gates"):
                 result = schedule.attribute_sliced_failure(self.project, Path(self.contract), value, "api", "codex",
                                                            str(self.executable), kind, failed)
-                self.assertEqual("blocked", result["status"])
+                self.assertEqual("recorded", result["status"])
+                self.assertEqual("/run/reservation.json", result["reservation_path"])
                 self.assertEqual("check-phase", result["failed_phase_id"])
                 self.assertEqual("independent-checker", result["phase_id"])
                 self.assertEqual("/run/attribution.json", result["attribution_path"])
