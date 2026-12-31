@@ -304,6 +304,10 @@ def start(project_root, contract, identifier, phase, repo, host, executable, pro
     declaration_path = directory / (identifier + "-dispatch.json")
     phase_path = contract.parent / "telemetry" / (identifier + "-start.json")
     existing_declaration = artifact_exists(declaration_path)
+    if not existing_declaration and (not Path(executable).is_file() or not os.access(executable, os.X_OK)):
+        error = FileNotFoundError(2, "Selected host executable is missing or not executable", executable)
+        error.phase_id, error.repo, error.phase = identifier, repo, phase
+        raise error
     if not existing_declaration and artifact_exists(phase_path):
         raise ValueError("Phase was started without an agent dispatch declaration")
     try:

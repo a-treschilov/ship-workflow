@@ -130,6 +130,19 @@ def integration_context(task, contract, *, started):
             and workflow.guarded_sha(authorization_path, contract) == authorization_sha,
             "Integration task authorization changed")
     authority = workflow.guarded_load(authorization_path, contract)
+    if isinstance(authority, dict) and authority.get("kind") == "autonomous-slice-failed-check-v1":
+        require(task.get("slice_failed_check") is True and not task.get("repo_refresh_phase_id")
+                and not task.get("slice_plan_gap"), "Invalid slice failed-check task")
+        require(not started, "Failed-check author execution is not yet supported")
+        module = workflow._load_internal("slice_failed_check_checkpoint")
+        checkpoint = module.verify_current(task["contract"], task["repo"], task["slice_id"], path, expected_hash)
+        auth = workflow._load_internal("slice_failed_check_authorization").verify_historical(
+            task["contract"], task["repo"], checkpoint["authorization_path"], checkpoint["authorization_sha256"])
+        expected = workflow._load_internal("slice_failed_check_dispatch").task_for(
+            task["contract"], contract, task["repo"], task["slice_id"], task["slice_author_phase_id"], path,
+            expected_hash, auth, workflow=workflow)
+        require(task == expected, "Slice failed-check task differs from the original author scope")
+        return auth["write_scopes"][task["slice_id"]], set()
     if isinstance(authority, dict) and authority.get("kind") == "autonomous-slice-plan-gap-v1":
         require(task.get("slice_plan_gap") is True and not task.get("repo_refresh_phase_id"),
                 "Invalid slice plan-gap task")
@@ -152,7 +165,7 @@ def integration_context(task, contract, *, started):
                 expected_hash, auth, workflow=workflow)
             require(task == expected, "Slice plan-gap task differs from the original author scope")
         return auth["write_scopes"][task["slice_id"]], set()
-    require(not task.get("slice_plan_gap"), "Unexpected slice plan-gap task")
+    require(not task.get("slice_plan_gap") and not task.get("slice_failed_check"), "Unexpected slice integration task")
     followup = task.get("repo_refresh_phase_id")
     final_refresh = task.get("repo_refresh_all") is True
     followup_all = task.get("repo_refresh_followup_all") is True
@@ -252,6 +265,8 @@ def begin_edit(task, paths, *, work_started=False, adopt=False):
             git_genesis = git_author.inventory.genesis(task["contract"], contract, task["repo"], workflow=workflow)
     review_reserved = workflow.pending_slice_repo_recovery(task["contract"], task["repo"])
     gap_reserved = workflow.pending_slice_plan_gap(task["contract"], task["repo"])
+    require(not workflow.pending_slice_failed_check(task["contract"], task["repo"]),
+            "A failed-check repair reserves this repository")
     require(not (review_reserved and gap_reserved), "Competing slice repair reservations")
     reserved = review_reserved or gap_reserved
     gate_phase = None
@@ -587,7 +602,7 @@ def run_check(contract, repo, identifier):
     raise ValueError(f"Unknown check: {identifier}")
 
 
-def run(task, name, argv, check, deliverable_manifest=None):
+def run(task, name, argv, check, deliverable_manifest=None, *, boundary=None):
     run_name(name)
     evidence = Path(task["evidence_dir"])
     record = evidence / "runs" / f"{name}.json"
@@ -622,6 +637,8 @@ def run(task, name, argv, check, deliverable_manifest=None):
         delivery, _ = workflow.deliverable_binding(contract, repo, deliverable_manifest, slice_item=item)
     inputs, observed = workflow.before_check_inputs(contract, repo, check_spec, evidence / "inputs" / f"{name}-files",
                                                     pinned_out_dir=task["_pinned_evidence_dir"] / "inputs" / f"{name}-files")
+    if boundary is not None:
+        boundary.unconfirmed = True
     returncode, raw, timed_out = bounded_run(argv, root)
     text = checks.sanitize(raw, truncated=timed_out or len(raw) >= checks.LIMIT)
     suffix = " (timeout)" if timed_out else ""
@@ -675,6 +692,8 @@ def bounded_run(argv, cwd, timeout=RUN_TIMEOUT_SECONDS):
         proc.wait()
     finally:
         selector.close()
+        if not proc.stdout.closed:
+            proc.stdout.close()
     return proc.returncode, bytes(buf), timed_out
 
 
@@ -1354,7 +1373,16 @@ def init_task(args):
         require(isinstance(checkpoint, dict) and isinstance(checkpoint.get("authorization_path"), str),
                 "Invalid integration task checkpoint")
         authorization = workflow.guarded_load(checkpoint["authorization_path"], contract)
-        if isinstance(authorization, dict) and authorization.get("kind") == "autonomous-slice-plan-gap-v1":
+        if isinstance(authorization, dict) and authorization.get("kind") == "autonomous-slice-failed-check-v1":
+            require(not args.findings and not args.integration_followup and not args.integration_final_refresh,
+                    "Slice failed-check task cannot use review findings")
+            scopes = authorization.get("write_scopes")
+            require(isinstance(scopes, dict), "Invalid failed-check write scopes")
+            scope = scopes.get(args.slice)
+            require(isinstance(scope, list) and scope, "Slice has no authorized failed-check scope")
+            task["write_scope"] = scope
+            task["slice_failed_check"] = True
+        elif isinstance(authorization, dict) and authorization.get("kind") == "autonomous-slice-plan-gap-v1":
             require(not args.findings and not args.integration_followup and not args.integration_final_refresh,
                     "Slice plan-gap task cannot use review findings")
             task["slice_plan_gap"] = True
@@ -1455,22 +1483,28 @@ def main(argv):
                 require_readable(task, path)
                 require(workflow.in_scope(path, task["write_scope"], names), f"Outside write_scope: {path}")
             workflow.mark_work_started(task["contract"], task["repo"])
-        with state.open_directory(task["_pinned_touched"].parent, create=True) as descriptor:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            try:
-                task = task_file(args.task)
-                if args.command in {"begin-edit", "adopt-edit"}:
-                    begin_edit(task, args.paths, work_started=True, adopt=args.command == "adopt-edit")
-                else:
-                    scope_check(task, reconcile=args.reconcile)
-            finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        guard = workflow._load_internal("failed_check_lock").hold(task["contract"], workflow=workflow)
+        with guard:
+            with state.open_directory(task["_pinned_touched"].parent, create=True) as descriptor:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                try:
+                    task = task_file(args.task)
+                    if args.command in {"begin-edit", "adopt-edit"}:
+                        begin_edit(task, args.paths, work_started=True, adopt=args.command == "adopt-edit")
+                    else:
+                        require(not workflow.pending_slice_failed_check(task["contract"], task["repo"]),
+                                "A failed-check repair reserves this repository")
+                        scope_check(task, reconcile=args.reconcile)
+                finally:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
         return
     if args.command == "check-file":
         check_file(task, args.paths)
     elif args.command == "run":
         command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
-        run(task, args.name, command, args.check, args.deliverable_manifest)
+        with workflow._load_internal("direct_check_boundary").track(task["contract"], task["repo"], task["evidence_dir"],
+                                                                    "task-run", workflow=workflow) as boundary:
+            run(task, args.name, command, args.check, args.deliverable_manifest, boundary=boundary)
     elif args.command == "record":
         record(task, args.name, args.claim, args.environment, args.data_scope)
     elif args.command == "matrix":

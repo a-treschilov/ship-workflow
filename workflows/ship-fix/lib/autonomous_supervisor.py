@@ -154,7 +154,7 @@ def atomic_status(directory, directory_path, contract, value):
             pass
 
 
-def start(project_root, contract_path, host, executable):
+def start(project_root, contract_path, host, executable, *, expected_status=None):
     """Start one detached controller for an already prepared autonomous contract."""
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or host not in {"codex", "claude"} or not Path(executable).is_absolute():
@@ -165,15 +165,18 @@ def start(project_root, contract_path, host, executable):
     recovery = Path(__file__).resolve().with_name("supervisor_guard_recovery.py")
     anchor = Path(__file__).resolve().with_name("supervisor_anchor.py")
     runtime.guard(contract, [project, Path(executable), Path(__file__).resolve(), Path(sys.executable), guard, emergency, recovery, anchor])
-    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
-        raise ValueError("Selected host executable is missing or not executable")
     if not guard.is_file() or not emergency.is_file() or not recovery.is_file() or not anchor.is_file():
         raise ValueError("Supervisor deadline guard is missing")
     value = workflow.contract(str(contract))
     if value.get("autonomy") is not None:
         schedule.require_review_policy(value)
     with workflow.state.open_directory(directory, create=True) as parent:
-        control = lock_file(parent, "supervisor-control.lock")
+        request = acquire_request_lock(parent)
+        try:
+            control = lock_file(parent, "supervisor-control.lock")
+        except BaseException:
+            os.close(request)
+            raise
         try:
             verify_control_lock(parent, control)
             try:
@@ -181,7 +184,6 @@ def start(project_root, contract_path, host, executable):
             except BlockingIOError as error:
                 raise ValueError("Supervisor is already running") from error
             verify_control_lock(parent, control)
-            request = acquire_request_lock(parent)
             try:
                 lock = lock_file(parent, "supervisor.lock")
                 try:
@@ -190,6 +192,17 @@ def start(project_root, contract_path, host, executable):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as error:
                         raise ValueError("Supervisor is already running") from error
+                    if expected_status is not None:
+                        previous = (expected_status.get("last_result") if expected_status.get("status") == "interrupted"
+                                    else None if expected_status.get("status") == "not-started" else expected_status)
+                        current = (journal.read_at(parent, "supervisor-status.json")[0]
+                                   if journal.exists_at(parent, "supervisor-status.json") else None)
+                        if current != previous:
+                            os.close(lock)
+                            if isinstance(current, dict) and current.get("status") in {"blocked", "stopped", "completed"}:
+                                return current
+                            return {"status": "uncertain", "reason": "Controller status changed before start",
+                                    "last_result": current}
                     guard_lock = lock_file(parent, "supervisor-guard.lock")
                     try:
                         try:
@@ -214,6 +227,7 @@ def start(project_root, contract_path, host, executable):
                     raise
             finally:
                 os.close(request)
+                request = None
             try:
                 history = load("supervisor_guard_recovery").inspect(contract, workflow.guarded_sha(contract, value),
                             workflow=workflow, journal=journal, runtime=runtime)
@@ -223,6 +237,8 @@ def start(project_root, contract_path, host, executable):
                 if datetime.now(timezone.utc) >= deadline:
                     raise ValueError("Autonomous deadline reached")
                 if not journal.exists_at(parent, "supervisor-config.json"):
+                    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+                        raise ValueError("Selected host executable is missing or not executable")
                     schedule.review.ensure_models(project, contract, host)
                 config = {"schema_version": 1, "project_root": str(project), "contract_path": str(contract),
                           "contract_sha256": workflow.guarded_sha(contract, value), "host": host,
@@ -260,6 +276,8 @@ def start(project_root, contract_path, host, executable):
             finally:
                 os.close(lock)
         finally:
+            if request is not None:
+                os.close(request)
             os.close(control)
 
 
@@ -301,51 +319,88 @@ def stop(contract_path):
             os.close(request)
 
 
+def control_in_progress(parent):
+    """Observe a control request without waiting for it while holding request lock."""
+    if not journal.exists_at(parent, "supervisor-control.lock"):
+        return False
+    control = lock_file(parent, "supervisor-control.lock")
+    try:
+        verify_control_lock(parent, control)
+        try:
+            fcntl.flock(control, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            busy = False
+        except BlockingIOError:
+            busy = True
+        verify_control_lock(parent, control)
+        return busy
+    finally:
+        os.close(control)
+
+
 def status(contract_path):
     """Report actual lock ownership and the last durable controller result."""
     contract = Path(contract_path)
     directory = paths(contract)
+    opened = False
     try:
         parent_context = workflow.state.open_directory(directory)
         with parent_context as parent:
+            opened = True
+            request = acquire_request_lock(parent)
             try:
-                lock = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
-            except FileNotFoundError:
-                if journal.exists_at(parent, "supervisor-config.json"):
-                    raise ValueError("Supervisor lock is missing")
-                return {"status": "not-started"}
-            try:
-                verify_controller_lock(parent, lock)
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    running = False
-                except BlockingIOError:
-                    running = True
-                guard_lock = lock_file(parent, "supervisor-guard.lock")
-                try:
-                    verify_guard_lock(parent, guard_lock)
-                    if not running:
-                        try:
-                            fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            running = True
-                        verify_guard_lock(parent, guard_lock)
-                finally:
-                    os.close(guard_lock)
-                record = None
-                if journal.exists_at(parent, "supervisor-status.json"):
-                    record, _ = journal.read_at(parent, "supervisor-status.json")
-                if running:
-                    return {"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
-                            "last_result": record}
-                if record and record.get("status") in {"blocked", "stopped", "completed"}:
-                    return record
-                if record is None and not journal.exists_at(parent, "supervisor-config.json"):
+                    lock = os.open("supervisor.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
+                except FileNotFoundError:
+                    if journal.exists_at(parent, "supervisor-config.json"):
+                        raise ValueError("Supervisor lock is missing")
+                    if control_in_progress(parent):
+                        return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
                     return {"status": "not-started"}
-                return {"status": "interrupted", "last_result": record}
+                try:
+                    verify_controller_lock(parent, lock)
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        running = False
+                    except BlockingIOError:
+                        running = True
+                    guard_lock = lock_file(parent, "supervisor-guard.lock")
+                    try:
+                        verify_guard_lock(parent, guard_lock)
+                        if not running:
+                            try:
+                                fcntl.flock(guard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                running = True
+                            verify_guard_lock(parent, guard_lock)
+                    finally:
+                        os.close(guard_lock)
+                    record = None
+                    if journal.exists_at(parent, "supervisor-status.json"):
+                        record, _ = journal.read_at(parent, "supervisor-status.json")
+                    control_busy = not running and control_in_progress(parent)
+                    verify_request_lock(parent, request)
+                    if running:
+                        return {"status": "stopping" if journal.exists_at(parent, "supervisor-stop.json") else "running",
+                                "last_result": record}
+                    if control_busy:
+                        return {"status": "uncertain", "reason": "Supervisor control operation is in progress",
+                                "last_result": record}
+                    if record and record.get("status") in {"blocked", "stopped", "completed"}:
+                        return record
+                    if record is None and not journal.exists_at(parent, "supervisor-config.json"):
+                        return {"status": "not-started"}
+                    return {"status": "interrupted", "last_result": record}
+                finally:
+                    os.close(lock)
             finally:
-                os.close(lock)
+                os.close(request)
+    except TimeoutError as error:
+        if str(error) != "Supervisor request lock is busy":
+            raise
+        return {"status": "uncertain", "reason": "Supervisor control operation is in progress"}
     except FileNotFoundError:
+        if opened:
+            raise
         return {"status": "not-started"}
 
 
@@ -367,32 +422,53 @@ def worker(config, lock):
                 fcntl.flock(control, fcntl.LOCK_EX)
                 verify_control_lock(parent, control)
                 if journal.exists_at(parent, "supervisor-stop.json"):
-                    atomic_status(parent, directory, contract, {"status": "stopped", "reason": "Stop requested",
-                                                               "at": datetime.now(timezone.utc).isoformat()})
+                    stopped = {"status": "stopped", "reason": "Stop requested",
+                               "at": datetime.now(timezone.utc).isoformat()}
+                    if journal.exists_at(parent, "supervisor-status.json"):
+                        try:
+                            previous, _ = journal.read_at(parent, "supervisor-status.json")
+                        except json.JSONDecodeError:
+                            previous = None
+                        if isinstance(previous, dict):
+                            if previous.get("status") == "stopped" and isinstance(previous.get("last_result"), dict):
+                                previous = previous["last_result"]
+                            if isinstance(previous, dict):
+                                stopped["last_result"] = previous
+                    atomic_status(parent, directory, contract, stopped)
                     return
                 try:
                     result = schedule.step(config["project_root"], str(contract), config["host"], config["executable"])
                 except Exception as error:
                     traceback.print_exc()
-                    try:
-                        recovery = load("controller_recovery")
-                        result = recovery.record(contract, config["contract_sha256"], error,
-                                                 workflow=workflow, journal=journal, runtime=runtime)
-                    except Exception as recovery_error:
-                        traceback.print_exc()
-                        result = {"status": "blocked", "reason": str(error),
-                                  "recovery_error": str(recovery_error)}
+                    if (isinstance(error, FileNotFoundError) and error.filename == config["executable"]
+                            and error.strerror == "Selected host executable is missing or not executable"):
+                        result = {"status": "blocked", "stage": "agent-dispatch", "reason": error.strerror}
+                        for attribute in ("phase_id", "repo", "phase"):
+                            if getattr(error, attribute, None) is not None:
+                                result["stage" if attribute == "phase" else attribute] = getattr(error, attribute)
+                    else:
+                        try:
+                            recovery = load("controller_recovery")
+                            result = recovery.record(contract, config["contract_sha256"], error,
+                                                     workflow=workflow, journal=journal, runtime=runtime)
+                        except Exception as recovery_error:
+                            traceback.print_exc()
+                            result = {"status": "blocked", "reason": str(error),
+                                      "recovery_error": str(recovery_error)}
             finally:
                 os.close(control)
-            record = {key: result[key] for key in ("status", "repo", "slice_id", "stage", "phase_id", "phase_status", "reason", "gate_path",
+            record = {key: result[key] for key in ("status", "repo", "slice_id", "stage", "lifecycle_status", "phase_id", "phase_status", "reason", "gate_path",
                                                     "deadline_at", "state_path", "review_path", "assessment_path", "matrix_path", "capsule_path", "applied_path", "certificate_path",
-                                                    "evidence_paths", "checks", "gate_results", "repairable_failures", "precheck", "digest", "diagnostic_path", "descriptor_path", "failure",
+                                                    "evidence_paths", "checks", "gate_results", "repairable_failures", "precheck", "digest", "diagnostic_path", "diagnostic", "descriptor_path", "failure", "observation",
                                                     "technical_retries_used", "technical_retries_limit",
                                                     "scope_reconciliation_retries_used", "scope_reconciliation_retries_limit",
                                                     "preflight_recovery_retries_used", "preflight_recovery_retries_limit",
                                                     "controller_recovery_path", "controller_retries_used", "controller_retries_limit", "recovery_error",
                                                     "unregistered_paths", "criterion_ids", "pending_requirements",
                                                     "handoff_observations", "handoff_path", "handoff_sha256", "scenario_observation",
+                                                    "check_id", "blocker", "dependency_observation", "failed_phase_status",
+                                                    "failed_phase_id", "attribution_path", "attribution_sha256", "routing",
+                                                    "reservation_path", "authorization_path",
                                                     "preparation_path", "preview_path", "destination_path",
                                                     "indexes_path", "index_candidates", "unresolved_indexes",
                                                     "selection_path", "index_update_paths", "archive_status", "archive_path",

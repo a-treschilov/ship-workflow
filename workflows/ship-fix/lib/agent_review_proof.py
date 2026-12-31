@@ -33,18 +33,25 @@ class ReviewProofAccess(NamedTuple):
     timestamp: Any
 
 
-def prior_retired_paths(contract, value, repo, identifier, previous_hash, *, access, slice_id=None):
+def prior_retired_paths(contract, value, repo, identifier, previous_hash, *, access, slice_id=None, final_start=None, live=True):
     """Revalidate and seal read-only attempts retired before the accepted review."""
     prefix = ("auto-slice-review-" if slice_id is not None else "auto-review-") + previous_hash
     matched = re.fullmatch(re.escape(prefix) + r"-retry-([1-9][0-9]*)", identifier)
     if not matched:
         return []
     count = int(matched.group(1))
-    access.require(count <= value.get("autonomy", {}).get("technical_retries", 0),
+    technical_limit = value.get("autonomy", {}).get("technical_retries", 0)
+    recovery_limit = value.get("autonomy", {}).get("recovery_retries", 0) if slice_id is None else 0
+    access.require(count <= technical_limit + recovery_limit,
                    "Review retry budget exceeded")
     retry = load("agent_preintent_retry")
     operations = Path(contract).parent / "operations"
     sealed = []
+    if slice_id is None and count > technical_limit:
+        access.require(final_start is not None, "Review recovery lacks a final phase")
+        access.guard_path(Path(__file__).with_name("reviewer_recovery_proof.py"), value)
+        sealed.extend(load("reviewer_recovery_proof").require_chain(contract, value, repo, previous_hash, identifier,
+            final_start["at"], timestamp=access.timestamp, require=access.require, guard_path=access.guard_path))
     for number in range(count):
         prior = prefix if number == 0 else prefix + "-retry-" + str(number)
         paths = retry.paths(contract, prior)
@@ -52,9 +59,13 @@ def prior_retired_paths(contract, value, repo, identifier, previous_hash, *, acc
         with agent.operation_journal.open_directory(operations) as directory:
             exists = agent.operation_journal.exists_at(directory, paths[0].name)
         if exists:
+            access.guard_path(operations / (prior + "-role.json"), value)
             retry.validate(contract, value, repo, prior, previous_hash, workflow=access,
-                           journal=agent.operation_journal, agent=agent, slice_id=slice_id)
+                           journal=agent.operation_journal, agent=agent, slice_id=slice_id,
+                           live=live and number < technical_limit)
             sealed.extend(map(str, paths))
+        if number >= technical_limit:
+            access.require(exists and final_start is not None, "Review recovery lacks a retired launch")
     return sealed
 
 
@@ -145,7 +156,7 @@ def validate(value, repo, review_path, review, run_root, final, *, access):
                        "Reviewer static observation differs from the recorded response")
         evidence_paths += [str(inspection), str(input_path), str(output_path)]
     prior = prior_retired_paths(contract, value, repo, identifier, access.guarded_sha(previous_path, value),
-                                access=access, slice_id=start.get("slice_id"))
+                                access=access, slice_id=start.get("slice_id"), final_start=start)
     return [str(start_path), str(end_path), *operation_paths, *evidence_paths, *prior]
 
 
@@ -260,7 +271,8 @@ def audit_recorded(contract_path, value, repo, slice_id, events, index, *, acces
                    "Historical review differs from the recorded reviewer response")
     required = {str(start_path), str(end_path), *paths}
     required.update(prior_retired_paths(contract_path, value, repo, identifier,
-                                        access.guarded_sha(previous_path, value), access=access, slice_id=slice_id))
+                                        access.guarded_sha(previous_path, value), access=access, slice_id=slice_id,
+                                        final_start=start, live=False))
     for entry in envelope["static_evidence"]:
         inspection = output_dir / ("inspection-" + entry["id"] + ".json")
         input_path = output_dir / ("evidence-input-" + entry["id"] + ".json")

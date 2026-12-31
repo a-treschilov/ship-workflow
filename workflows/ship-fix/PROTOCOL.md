@@ -128,10 +128,15 @@ the original bootstrap. It reports an interrupted preparation distinctly from an
 If a detached bootstrap worker fails before recording an operation, a repeated identical `auto` request may
 retire that attempt under its operation lock and retry within the existing four-attempt and deadline limits.
 The retirement binds the frozen configuration, actual launch request and diagnostic; it cannot restart an
-uncertain or still-running worker. `auto-status` remains read-only and reports this interruption without retrying.
+uncertain or still-running worker. `auto-status` checks those prerequisites read-only under the operation lock;
+when they are confirmed it reports an interruption that can be reconciled by repeating `auto`. Otherwise it
+reports uncertainty. A missing operation lock cannot be recreated as proof of the earlier worker's termination.
+Status does not itself retire or retry the worker.
 A completed fix is revalidated against its certificate, current source and sealed history before reporting it.
-An observed process failure or
-an exited process without a result can consume a bounded technical retry. The bootstrap does not yet cover every lifecycle stage.
+A bootstrap process that exits unsuccessfully after its operation started may already have launched a controller.
+It remains uncertain until its effects are reconciled; do not start another bootstrap attempt solely from that exit.
+Confirmed pre-intent launch failures remain eligible for the bounded retry described above. The bootstrap does not
+yet cover every lifecycle stage.
 When a detached controller step raises an unexpected exception, it records a chained, immutable diagnostic under
 `operations/controller-recovery/`, keyed by the observed repository and slice lifecycle state, and re-enters the
 normal scheduler up to `autonomy.technical_retries` times for that state. It preserves the budget across controller
@@ -434,6 +439,41 @@ the run policy and the observed state before acting.
 Repository and slice reviewers and supported repair authors expose an explicit blocker reason from their observed
 completed response in status; a missing or malformed reason falls back to the phase evidence. This changes no
 phase result and does not treat a reported blocker as a technical failure.
+`status` and `auto-status` include a versioned `diagnosis` projection of the latest available observation,
+including its stage, repository, slice, phase, reason, evidence references, recorded budget counters, deadline
+and next action. Missing data remains null or absent. A running controller's diagnosis describes its last recorded
+result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
+if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
+status fields remain available. An unavailable budget audit also requires evidence inspection before resuming;
+running operations still require observation and that error alone does not change a completed result's `none` action.
+An expired or invalid recorded deadline requires evidence inspection instead of starting, resuming or requesting a
+new recovery. A live or unconfirmed operation remains an observation, and a completed result remains complete.
+The diagnosis identifies a deadline recovered from the original scheduler binding or, before binding, the run
+metadata. It retains recorded deadline observations and reports the earliest and any disagreement separately.
+When a bootstrap binding or retry history is inconsistent, status checks recorded attempts for live work and
+reports unresolved operation evidence. It may rejoin a controller only from a response bound to its original
+request; an unresolved attempt prevents reporting a recovered controller as complete. Evidence-only reconciliation
+requires inspection; a live or unconfirmed operation continues to require observation.
+If any recovery request remains unresolved, the diagnosis identifies its request and after-observation operation.
+It recommends observation while that operation is live or unconfirmed. Otherwise it recommends inspecting the
+request before resuming or starting recovery for another blocker; a matching request can be rejoined with `recover`.
+Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
+other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
+status again instead of starting another controller.
+For an initial repository author whose confirmed pre-intent failures exhausted the technical limit, the controller
+can also report a live observation of its original host executable, linked to the recorded retirement evidence.
+The same diagnostic is available for an exhausted repository reviewer's confirmed pre-intent launch. It binds that
+review's source state and original executable; a busy lock or changed source makes the observation unverified.
+The live observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
+executable caused the launch failure and does not authorize a retry.
+If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
+stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
+reconciled against that controller. A response without a controller remains diagnostic when the process exit code
+is unavailable. An incomplete response is uncertain because the bootstrap may already have started a controller;
+inspect the evidence to reconcile it. This uncertainty cannot authorize another bootstrap operation.
+An existing controller may resume while its saved host executable is unavailable so that it can reconcile an
+already-dispatched operation. A new agent dispatch checks that executable before publishing its phase; if it is
+unavailable, the controller reports a blocker without consuming an exception retry.
 
 Make a concrete correction within the user's request and existing permissions when one is available: for example,
 repair a local environment or configuration problem, or use the recorded author's supported lifecycle repair path
@@ -462,12 +502,79 @@ If the check worker was lost after its process exited, the recorded process boun
 establish the failed check without inventing a worker result; its check records and logs remain sealed.
 Repeating the command before the recorded recheck ends rejoins that recovery and retains its original reason.
 
+For an autonomous contract with a nonzero `autonomy.recovery_retries`, an empirical repository pre-review or
+required gate may declare `recovery_probe: {"argv": ["..."], "unavailable_exit_code": N}`. The direct-argv
+probe must be safe to run as an observation; zero means available and the declared nonzero exit means unavailable.
+Another exit, timeout or launch error does not prove availability. A failed check with such a declaration is
+observed under the repository locks before source repair. A confirmed unavailable dependency is a blocker and
+status identifies its observation and `blocker` ID. After the active supervising host has corrected that condition,
+record and observe the same run with the standalone command
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION`.
+Repeat it to rejoin a pending observation; a concurrent request joins the same reservation and retains its
+original reason. Each distinct completed unsuccessful correction consumes a run-wide recovery allowance; a
+later correction needs a new reason. A confirmed available observation authorizes one new attempt of the exact
+failed check phase, not a passing result. Resume the controller and require the actual checks, review and
+assessment to pass. The original state, failed operation, observations, request and result are sealed in the
+successful transition. A newly created scheduler-bound probe task remains eligible to start until the original autonomous
+deadline; once dispatched, its execution is limited to ten seconds or the remaining run time, whichever is less.
+Normal guarded-process termination and its grace period apply at that execution deadline. An unstarted task is
+reused after a controller restart; a worker request or uncertain operation is observed rather than relaunched.
+A task already recorded with an earlier, shorter launch deadline retains that deadline and remains blocked if it
+expired before launch. Its immutable task cannot be extended by starting another operation.
+An uncertain operation is observed rather than repeated. A completed process without a confirmed probe result
+does not authorize a retry. Contracts without this allowance preserve their existing behavior.
+An exhausted initial-author or repository-reviewer launch confirmed retired before intent can use the same command
+when the separately journaled host-executable observation reports unavailable. The probe checks the executable from that exact retired
+task under the repository locks; its before and after results, retirement and source binding are sealed. The active
+supervising host must first correct the condition and supply the reported blocker and a concrete reason. A confirmed
+available after-observation permits one new attempt of that role within the shared run-wide recovery allowance; it does not
+prove why the earlier launch failed or that implementation succeeded. Previous technical and scope retries remain
+counted by category, and the original source, baselines, deadline and author evidence remain binding. If no unavailable
+before-observation was recorded, no such correction can be inferred from a currently available executable.
+The retried reviewer must still independently review the bound source; its resulting review seals the recovery chain.
+An unstarted host before-probe may launch only with the current helper's interpreter. Its after-probe
+uses the command sealed by that completed before-observation. If an unstarted before-probe names a different
+interpreter after a helper environment change, leave it blocked for diagnosis; historical observations do not
+depend on the interpreter path of the later auditor.
+An autonomous fix scenario may declare the same `recovery_probe` in its scenario probe. A failed initial or final
+scenario then observes that dependency under all participant locks. A confirmed correction permits a fresh
+scenario operation against the same bound states; the initial selection or final selection seals the failed
+observation, recovery chain and new operation. The initial scenario must still reproduce the original symptom,
+and the final scenario must still observe the declared success before independent assessment.
+
+After accepted slices are integrated, a failed whole-repository pre-review or gate can be inspected by an
+independent plan-checker against the captured failure logs and source. Its attribution must cite the failed
+check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
+their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
+attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
+available; retain the run and its budgets until that capability is available. Internal failed-check repair
+authorization binds the original user authorization, exact attributed paths, authors and dependency order. A
+reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
+the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event. While such a
+reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check
+or author operation; direct lifecycle transitions, new phases and edit preparation also reject competing work.
+Reservation and edit preparation share a boundary lock, and reservation requires prior author phases to have
+settled or to have the corresponding confirmed pre-intent retirement proof. A terminal state remains available to
+the normal terminal lifecycle. Direct check execution publishes a run-local start and completion boundary. A
+missing completion boundary prevents reservation unless a bound enclosing operation's guardian independently
+confirms that its process group exited; an unbound or uncertain operation remains blocked. Process-group exit does
+not establish that a descendant which changed its group or session has exited. The current internal reservation
+proof does not cover that case. New reservations are therefore refused until descendant containment or equivalent
+independent evidence is available; they do not consume a repair attempt.
+Direct commands that actually start a subprocess currently leave this boundary open: a returned leader alone does
+not establish that descendants have stopped. Consequently an unbound direct check can prevent this reservation
+even after the command returns; retain the run until completion can be independently established.
+For a prepared failed-check reservation, the artifact helper can initialize the selected original author's task
+with the attributed paths as its write scope and the original first-touch files. This is task preparation only;
+the helper rejects author execution until the corresponding operation and verification path is implemented.
+
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,
-`technical_retries`, optional nonnegative `scope_reconciliation_retries` and `preflight_recovery_retries`,
+`technical_retries`, optional nonnegative `scope_reconciliation_retries`, `preflight_recovery_retries` and `recovery_retries`,
 and positive integer `deadline_seconds`.
 New autonomous contracts use two scope-reconciliation retries; contracts without the optional field have zero.
 They also allow two separately recorded preflight recoveries; contracts without that field have zero.
+New autonomous contracts also allow two run-wide dependency recoveries; contracts without that field have zero.
 The limits are authorized before execution and bind to the
 immutable contract. Lifecycle validation applies the three repair limits. The internal autonomous repository
 review step applies `technical_retries` per pre-review state to observed process failures, incomplete responses

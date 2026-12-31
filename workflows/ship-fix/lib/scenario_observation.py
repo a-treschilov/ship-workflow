@@ -6,16 +6,28 @@ relying on an observation.
 """
 
 import shlex
+import importlib.util
 import subprocess
+from functools import lru_cache
 from pathlib import Path
+
+
+@lru_cache(maxsize=1)
+def recovery_probe():
+    spec = importlib.util.spec_from_file_location("ship_scenario_recovery_probe", Path(__file__).with_name("recovery_probe.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def validate(probe):
     """Validate an exact direct-argv or legacy-shell probe and its expected symptom."""
     if not isinstance(probe, dict):
         raise ValueError("Scenario probe must be an object")
-    if set(probe) - {"argv", "command", "failure", "success", "input_paths", "external_input_stores"}:
+    if set(probe) - {"argv", "command", "failure", "success", "input_paths", "external_input_stores", "recovery_probe"}:
         raise ValueError("Unknown scenario probe field")
+    if "recovery_probe" in probe:
+        recovery_probe().validate(probe["recovery_probe"])
     if ("argv" in probe) == ("command" in probe):
         raise ValueError("Scenario probe needs exactly one of argv or command")
     if "argv" in probe:

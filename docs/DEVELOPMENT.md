@@ -286,8 +286,10 @@ caller to repeat the step while planning; it is not itself a detached bootstrap 
 `ship_run.py auto` starts a detached journaled bootstrap that repeats `auto-step` until it starts the controller
 or encounters a real blocker. Repeating the same authorized input observes or rejoins the original bootstrap,
 preserving its first authorization and run identity. A changed plan for the same request is rejected rather
-than creating another bootstrap; earlier bootstrap directory layouts are still discovered. A failed process or a confirmed exited process with no result may be retried
-up to three times without replacing its recorded operation. The bootstrap result supplies the controller
+than creating another bootstrap; earlier bootstrap directory layouts are still discovered. A failed process after
+operation intent remains uncertain because it may already have launched a controller; inspect its effects before
+any further action. A confirmed pre-intent launch failure can be retired and retried within the original attempt
+limit. The bootstrap result supplies the controller
 contract path; subsequent `auto` calls refresh controller status and revalidate a completed fix against its
 certificate and source. Not all lifecycle stages are automated.
 `ship_run.py auto-status` takes the returned `--bootstrap-dir` and original `--repositories` / `--read-policy`
@@ -466,6 +468,25 @@ condition changed and the worker status permits it. This procedure does not run 
 `agent_operation.reported_blocker_reason` extracts a reason only from a completed, observed incomplete response;
 review and supported repair steps carry it into status without changing their retry or evidence decisions. Exercise
 malformed and interrupted observations as well as real blocked reviewer and author operations when changing it.
+`status_diagnosis.py` projects the recorded status and counters for the CLI without modifying run state. If budget
+auditing fails it reports the error and requires evidence inspection, retaining observation for active operations;
+the budget error alone does not change a completed run's action. Guard recovery adapters against read exclusions
+before importing them. Status must not suggest new work after an expired or invalid recorded deadline, even when
+an available recovery budget would otherwise suggest recovery. Active operations still require observation. The
+bootstrap can locate and revalidate a recorded controller using hash-verified output after a confirmed worker exit.
+An incomplete bootstrap response cannot identify a controller, which may nevertheless have started. A future
+request-bound target receipt could close this gap: declare the receipt capability in the original operation
+binding, then durably publish the selected contract after preparation or adoption and before any controller
+start or resume. Recovery must authenticate the receipt against that exact request and the selected run's
+contract, authorization, scope and history; the selected run can differ from the requested path. The receipt is
+only a locator, not evidence that the controller started or completed. Preserve inherited exclusions, revalidate
+through pinned descriptors, serialize publication with controller control, and report conflicts, missing evidence
+or old workers without the capability as uncertain. Reconcile a nonzero bootstrap exit before retrying: the worker
+may already have started a controller. This receipt protocol is not implemented.
+New scheduler-bound recovery probe tasks keep the original run deadline across a controller restart; the operation
+guardian applies the separate ten-second execution limit after locked preflight. An existing worker request or
+uncertain operation must never be treated as an unstarted task. Previously recorded tasks with a shorter deadline
+retain it and remain blocked if it expired before launch.
 Detached process groups and partial edits
 still require separate recovery. Verified fixes and eligible whole-plan ship runs can publish and reconcile their
 completion evidence; other lifecycle stages remain to be implemented.
@@ -508,6 +529,130 @@ including an in-flight operation and an invalid host executable. The first start
 syncs managed model adapters before the controller starts; resume can first reconcile already-running work.
 `ship_run.py recover-preflight` records a separately budgeted recovery request after an environment correction;
 resume then starts or rejoins the bound recheck under the protocol's ordinary evidence rules.
+For opted-in empirical repository checks, `recovery_probe.py` journals bounded before/after dependency
+observations and `recovery_ledger.py` serializes run-wide recovery reservations. `ship_run.py recover` rejoins a
+pending reservation; a confirmed correction permits a fresh check whose transition seals its full evidence.
+Test concurrent requests, exhaustion, unchanged conditions, missing results, deadlines and altered evidence.
+`scenario_recovery_probe.py` applies that journal to the recorded initial or final scenario while holding every
+participant lock. Scenario retry selection and historical selection audit retain both observations and the
+original multi-repository state binding.
+`author_host_diagnostic.py` reports a live executable observation bound to an exhausted, retired initial-author
+or repository-reviewer launch. It is not an immutable recovery record; its diagnostic does not establish causation or grant another
+attempt. `author_recovery_probe.py` separately journals the unavailable and corrected executable condition, and
+`author_recovery_proof.py` validates the shared recovery ledger and seals it into a later implementation. Retry
+accounting includes prior technical and scope categories; audit uses the caller's inherited read policy and the
+recorded interpreter. Exercise changed source, excluded paths, a busy worker or lock, mixed retry categories,
+concurrent recovery, exhausted allowance and tampered observations. An unstarted before-probe must bind the
+current interpreter; an after-probe must bind the sealed before command, never an unverified task's interpreter.
+`reviewer_recovery_probe.py` and `reviewer_recovery_proof.py` apply the same ledger to an exhausted repository
+reviewer launch, bind every extra retry before phase publication and worker execution, and seal the correction into
+the independent review. Historical contracts without a recovery allowance retain their original retry limit.
+For an integrated sliced repository, failed pre-review and gate checks dispatch an independent source-bound
+attribution. `slice_failed_check_proof.py` reconstructs its response, original failure, accepted slice states and
+retry lineage after later source changes. The scheduler currently reports the routing as blocked; it does not yet
+authorize an author operation from it. The internal `slice_failed_check_authorization.py` binds the original
+authorization, owner, narrow path scope and dependent order; `slice_failed_check_reservation.py` validates the
+proposed budget reservation but refuses new reservations until descendant containment is independently established.
+These helpers do not dispatch a writer or complete the repair.
+`slice_failed_check_checkpoint.py` binds the reserved operation to the selected original author, source and
+accepted sibling states, and rejects an out-of-order slice before publishing its checkpoint.
+`slice_failed_check_dispatch.py` derives the task and prompt from that evidence while preserving the original
+first-touch files. Its preparation also verifies the original author operation and current checkpoint before returning
+the proposed assignment; this preparation does not authorize or start a worker. `ship_artifacts.py init-task`
+validates the narrow task against that derivation. Operation dispatch
+and result verification remain to be connected. A guardian's process-group exit alone does not establish that an
+escaped descendant exited, so the current internal reservation cannot consume budget without stronger containment
+or independent evidence.
+`slice_failed_check_phase.py` validates the proposed first author phase against the current checkpoint; it does not
+publish a phase or authorize retry attempts.
+Before enabling that path, thread the caller's effective inherited read policy through the checkpoint,
+reservation, authorization and attribution audits, including recursive history checks, and guard each dynamically
+loaded helper before import. The existing helper chain can reload a contract without the caller's additional policy;
+its current validation must therefore not be used as authorization to run an author operation.
+Repository history audit currently refuses a failed-check reservation when its effective read policy has
+exclusions, before importing the authorization helper. This conservative refusal is not policy propagation
+through the remaining helper chain and must be replaced only after that chain is guarded and tested end to end.
+The attribution proof refuses inherited exclusions before contract validation. Declared-only exclusions still
+require a policy-safe preliminary contract read, and nested lock derivation, agent task validation and transitive
+recovery adapters need policy-bound filesystem access. Other callers must not treat this partial proof layer as
+sufficient authorization for a failed-check writer.
+That preliminary read must bind the exact validated contract bytes to every later contract hash and retain the
+identity of the run directory throughout validation. Reopening the contract for its hash can bind a different
+snapshot, and resolving a parent symlink only once does not prevent subsequent reads from entering another run.
+Exercise replacement of the contract and retargeting of its parent while validation is in progress before removing
+the refusal.
+Test unknown or shared owners, stale logs, concurrent reservations, exhausted budgets, mixed retry history and exclusions.
+
+#### Future descendant containment interface
+
+This is a design constraint for a future version, not a supported command or an authorization to resume. A
+containment provider must establish its boundary **before** the operation can spawn children, bind a unique
+boundary identity and the operation intent to the run, and provide verifiable start and terminal observations.
+The terminal observation must establish that all contained descendants have exited and cannot re-enter or escape
+the boundary. Keep repository locks until that observation is durable. A restarted controller must rejoin the
+same boundary; a missing provider, lost proof, uncertain membership or live descendant remains blocked.
+
+A future provider interface can expose the following operations; these names describe a proposed internal
+contract, not implemented CLI commands:
+
+- `prepare(run, operation, intent, repositories, deadline)` establishes an empty boundary before execution,
+  binds it to the sealed operation intent and original run deadline, and returns a durable boundary reference.
+  The caller keeps the existing repository locks and must not start the operation if preparation fails.
+- `start(boundary, argv, cwd)` admits the exact operation to that boundary before it can create descendants.
+  Repeating a request must rejoin the recorded boundary or return an indeterminate state; it must not create
+  another worker when the original operation may still be running.
+- `observe(boundary)` independently reports `running`, `exited`, `uncertain` or `unsupported`, with evidence
+  bound to the same boundary and intent. `exited` is valid only when all descendants are known to have terminated
+  and the provider has prevented escape and re-entry. A worker's own result or a
+  process-group exit is not sufficient. The controller retains the locks while termination is unconfirmed.
+- `verify(reference, evidence)` reconstructs both boundary identity and terminal observation from durable
+  evidence during reattachment and historical audit. Missing, changed or unverifiable evidence blocks repair;
+  an observation made after launch cannot establish the boundary retroactively.
+
+Provider availability must be checked for every previous operation that could still write the repository,
+including earlier slice authors and repository checks. An implementation must not infer that a legacy run is
+contained merely because a provider is available for the next operation. A verified boundary establishes
+process termination only; it does not allocate a new repair allowance or authorize a source change by itself.
+
+Any future recovery record must seal the original blocker, state and operation, the containment evidence and the
+independent before/after observation of the specific corrected condition. It must join identical or concurrent
+requests, charge only the existing run-wide recovery allowance, and retain the original deadline, first-touch
+baselines, repair budgets and immutable history. An empty boundary is not evidence that an external service is
+available or that a check passed; the normal check, review and assessment still run. A boundary introduced after
+an operation has started cannot retroactively establish that its earlier descendants have exited.
+
+One possible Linux provider is a properly delegated cgroup v2 subtree. The
+[kernel interface](https://docs.kernel.org/admin-guide/cgroup-v2.html) exposes whether a subtree is populated, but
+an empty `cgroup.events` alone is insufficient: the provider must also prevent migration out of the protected
+subtree, bind the actual operation to it before execution, and protect the evidence from replacement. The current
+macOS process-group guardian provides no equivalent descendant containment. Implementations must explicitly
+report unsupported or unverified platforms rather than infer containment from a PID, process-group exit or a
+caller-supplied assertion.
+
+For future macOS research, [XNU's coalition documentation](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
+describes membership inherited across `fork`, `exec` and `posix_spawn`, with creation and assignment managed by
+launchd. A dedicated launchd job may provide a boundary for operations started inside it, but the currently
+available `launchctl print` output is explicitly not a stable API. Before using coalitions, establish a supported,
+race-free way to bind and inspect the unique boundary, prevent restart or reassignment, retain repository locks
+and account for work delegated through services outside that boundary. This cannot prove containment for an
+operation already started outside it; the current code does not implement a coalition provider.
+The [XNU resource-accounting implementation](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/coalition.c)
+tracks started and exited tasks while holding the coalition lock. A research implementation would still need
+to establish a supported ABI and prove that its boundary cannot be repopulated after a terminal observation;
+equal task counts by themselves do not establish either property. In particular, launchd job restart policy
+must be controlled independently of the observed counts.
+
+A future isolated-candidate provider could instead run the original author against a private copy and export a
+sealed snapshot for independent checks. A copy or Git worktree alone does not isolate writes: the provider must
+deny access to the live repository and other writable aliases, including delegated services, and must revoke
+candidate writes or prove their termination before capture. The trusted publisher must then verify the exact
+snapshot and destination baseline while the destination is protected from *all* earlier writers. Existing locks
+only coordinate cooperating processes, and replacing paths does not revoke already-open handles. If earlier
+writers cannot be fenced, publication to the existing checkout remains uncertain; migrating to a new authoritative
+environment would require its own controlled switch and evidence. Candidate isolation does not waive inherited
+read exclusions, original-author identity, budgets, deadline, dependent checks, review or assessment. No such
+provider, migration or publication command is currently implemented.
+
 Before a new autonomous reviewer dispatch, managed host role adapters are checked and regenerated on drift,
 then checked again; model configuration errors remain visible and do not trigger a fallback model.
 `autonomous_implementation.py` runs an initial unsliced author and records its task, observed identity, matrix

@@ -20,9 +20,13 @@ def load(name):
     return module
 
 
-gates = load("autonomous_gates")
+# Recovery audits may supply an already guarded workflow and inherited policy.
+if "_scenario_context" in globals():
+    workflow, journal, runtime = _scenario_context
+else:
+    gates = load("autonomous_gates")
+    workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
 retirement = load("preintent_retirement")
-workflow, journal, runtime = gates.workflow, gates.journal, gates.runtime
 RUNNER = ".agents/workflows/ship-fix/scripts/ship_run_checks.py"
 
 
@@ -65,8 +69,12 @@ def validate_retirement(project, contract, value, saved, *, historical=False, de
     recorded, _ = journal.read(paths[0])
     if recorded != retirement_decision(project, contract, value, saved, historical=historical, deadline=deadline):
         raise ValueError("Scenario retirement evidence changed")
-    journal.guard_operation(str(contract), contract.parent / "operations", saved["id"], project)
-    observed = journal.inspect(contract.parent / "operations", saved["id"])
+    operations = contract.parent / "operations"
+    runtime.guard(contract, [operations, project, *(operations / (saved["id"] + suffix) for suffix in
+        (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr",
+         "-worker-stderr", "-worker-request.json", "-scenario-task.json", "-scenario-retired.json"))])
+    journal.guard_operation(str(contract), operations, saved["id"], project)
+    observed = journal.inspect(operations, saved["id"])
     if observed.get("status") == "running":
         raise BlockingIOError("Scenario worker is still running")
     if observed.get("status") != "absent":
@@ -76,26 +84,53 @@ def validate_retirement(project, contract, value, saved, *, historical=False, de
 
 def prior_retirements(project, contract, value, saved, *, historical=False, deadline=None):
     paths = []
+    retired = 0
     if saved["attempt"] and deadline is None:
         deadline = journal.autonomous_deadline(str(contract))
     for number in range(saved["attempt"]):
         prior = task(project, contract, value, saved["repo"], saved["boundary"], number, historical=historical,
                      bound_states=saved.get("states") if historical and saved["boundary"] == "after" else None)
-        paths.extend(validate_retirement(project, contract, value, prior, historical=historical, deadline=deadline))
+        marker = retirement_paths(contract, prior["id"])[0]
+        runtime.guard(contract, [marker])
+        if workflow.guarded_exists(marker, value):
+            retired += 1
+            if retired > value["autonomy"].get("technical_retries", 0):
+                raise ValueError("Scenario technical retry budget exceeded")
+            paths.extend(validate_retirement(project, contract, value, prior, historical=historical, deadline=deadline))
+        else:
+            workflow.guard_path(Path(__file__).with_name("recovery_ledger.py"), value)
+            workflow.guard_path(Path(__file__).with_name("recovery_probe.py"), value)
+            recovered = load("recovery_ledger").successful(contract, value, saved["repo"],
+                            prior["states"][saved["repo"]]["state_sha256"], prior["id"],
+                            workflow=workflow, journal=journal, runtime=runtime, live=not historical)
+            if recovered is None:
+                raise ValueError("Scenario retry lacks a retired launch or confirmed recovery")
+            paths.extend(recovered["paths"])
     return paths
 
 
 def select_attempt(project, contract, value, repo, boundary, *, deadline=None):
     limit = value["autonomy"].get("technical_retries", 0)
-    for number in range(limit + 1):
+    recovery_limit = value["autonomy"].get("recovery_retries", 0)
+    retired = 0
+    for number in range(limit + recovery_limit + 1):
         saved = task(project, contract, value, repo, boundary, number)
         marker = retirement_paths(contract, saved["id"])[0]
         runtime.guard(contract, [marker])
-        if not workflow.guarded_exists(marker, value):
+        if workflow.guarded_exists(marker, value):
+            validate_retirement(project, contract, value, saved, deadline=deadline)
+            if retired == limit:
+                return None
+            retired += 1
+            continue
+        if recovery_limit:
+            workflow.guard_path(Path(__file__).with_name("recovery_ledger.py"), value)
+            workflow.guard_path(Path(__file__).with_name("recovery_probe.py"), value)
+        recovered = (load("recovery_ledger").successful(contract, value, repo, saved["states"][repo]["state_sha256"],
+                        saved["id"], workflow=workflow, journal=journal, runtime=runtime, live=True)
+                     if recovery_limit else None)
+        if recovered is None:
             return saved
-        validate_retirement(project, contract, value, saved, deadline=deadline)
-        if number == limit:
-            return None
     raise ValueError("Scenario retry selection failed")
 
 
@@ -135,7 +170,8 @@ def task(project, contract, value, repo, boundary, attempt, *, historical=False,
     if historical and boundary == "after" and (not isinstance(bound_states, dict)
                                                or set(bound_states) != set(value["acceptance"]["scenario_probes"])):
         raise ValueError("Historical final scenario needs every bound repository state")
-    if type(attempt) is not int or not 0 <= attempt <= value["autonomy"].get("technical_retries", 0):
+    limit = value["autonomy"].get("technical_retries", 0) + value["autonomy"].get("recovery_retries", 0)
+    if type(attempt) is not int or not 0 <= attempt <= limit:
         raise ValueError("Scenario operation exceeds its retry budget")
     participants = sorted(value["acceptance"]["scenario_probes"])
     observations = {}
@@ -145,7 +181,7 @@ def task(project, contract, value, repo, boundary, attempt, *, historical=False,
                 boundary == "before" and not historical and events[-1][2].get("status") != "initialized"):
             raise ValueError("Every scenario repository must be initialized before the first probe")
         if not historical:
-            workflow.validate_history(str(contract), participant)
+            workflow.validate_history(str(contract), participant, inherited_policy=workflow.read_policy(value))
         if historical and boundary == "after":
             reference = bound_states[participant]
             if (not isinstance(reference, dict) or set(reference) != {"state_path", "state_sha256"}
@@ -209,6 +245,10 @@ def validate_finished(project, contract, value, saved, *, historical=False, fres
         raise ValueError("Scenario task no longer matches the current source")
     identifier = expected["id"]
     operations = contract.parent / "operations"
+    for path in (contract, operations, project, *(operations / (identifier + suffix) for suffix in
+            (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr",
+             "-worker-stderr", "-worker-request.json", "-scenario-task.json", "-scenario-retired.json"))):
+        workflow.guard_path(path, value)
     journal.guard_operation(str(contract), operations, identifier, project)
     observed = journal.inspect(operations, identifier)
     intent = observed.get("intent", {})
@@ -230,6 +270,7 @@ def validate_finished(project, contract, value, saved, *, historical=False, fres
     directory = contract.parent / "scenario-observations" / saved["repo"] / identifier
     record_path = directory / "observation.json"
     runtime.guard(contract, [output, record_path])
+    workflow.guard_path(output, value)
     with journal.open_regular(output) as handle:
         summary = json.load(handle)
     record = workflow.guarded_load(record_path, value)
@@ -303,14 +344,36 @@ def validate_finished(project, contract, value, saved, *, historical=False, fres
             raise ValueError("Scenario external input is stale")
     streams = []
     for name in ("stdout_log", "stderr_log"):
+        workflow.guard_path(Path(record[name]), value)
         with journal.open_regular(Path(record[name])) as handle:
             streams.append(handle.read().decode("utf-8"))
+    workflow.guard_path(Path(__file__).with_name("scenario_observation.py"), value)
+    if "recovery_probe" in probe:
+        workflow.guard_path(Path(__file__).with_name("recovery_probe.py"), value)
     scenario = load("scenario_observation")
     status = scenario.verify_result(probe, saved["boundary"], record, stdout=streams[0], stderr=streams[1])
     expected_exit = 0 if status in {"reproduced", "observed-success"} else 1
     if finished and observed["result"]["exit_code"] != expected_exit:
         raise ValueError("Scenario worker exit does not match its observation")
     return record
+
+
+def failed_dependency(contract, value, saved, result):
+    """Observe an explicitly declared scenario dependency without inventing its outcome."""
+    declared = value["acceptance"]["scenario_probes"][saved["repo"]]
+    if not value["autonomy"].get("recovery_retries", 0) or "recovery_probe" not in declared:
+        return result
+    observation = load("recovery_probe").observe(str(contract), saved["repo"],
+                    saved["states"][saved["repo"]]["state_path"], saved["id"], "scenario.probe", "before")
+    if observation["status"] == "available":
+        return result
+    if observation["status"] in {"running", "uncertain"}:
+        return {**result, "status": observation["status"], "reason": "Observing scenario dependency",
+                "dependency_observation": observation, "check_id": "scenario.probe"}
+    reason = ("Declared scenario dependency is unavailable" if observation["status"] == "unavailable"
+              else "Declared scenario dependency could not be verified")
+    return {**result, "reason": reason, "check_id": "scenario.probe", "blocker": observation.get("operation"),
+            "dependency_observation": observation}
 
 
 def advance_initial(project, contract, value, deadline):
@@ -377,13 +440,14 @@ def advance_initial(project, contract, value, deadline):
         descriptors = journal.acquire_repository_locks(saved["locks"], deadline=deadline.isoformat())
         try:
             record = validate_finished(project, contract, value, saved)
-            if record["status"] != "reproduced":
-                return {"status": "blocked", "stage": "scenario-before", "repo": repo, "phase_id": identifier,
-                        "reason": "The expected original symptom was not reproduced", "observation": record["status"],
-                        "scenario_observation": record["status"]}
         finally:
             for descriptor in reversed(descriptors):
                 os.close(descriptor)
+        if record["status"] != "reproduced":
+            result = {"status": "blocked", "stage": "scenario-before", "repo": repo, "phase_id": identifier,
+                      "reason": "The expected original symptom was not reproduced", "observation": record["status"],
+                      "scenario_observation": record["status"]}
+            return failed_dependency(contract, value, saved, result)
         completed.append(saved)
     publish_initial_selection(project, contract, value, completed, deadline)
     return None
@@ -643,23 +707,24 @@ def advance_final(project, contract, value, repo, deadline):
     descriptors = journal.acquire_repository_locks(saved["locks"], deadline=deadline.isoformat())
     try:
         record = validate_finished(project, contract, value, saved)
-        if record["status"] != "observed-success":
-            return {"status": "blocked", "stage": "scenario-after", "phase_id": identifier,
-                    "reason": "The final scenario did not observe the declared success", "observation": record["status"],
-                    "scenario_observation": record["status"]}
-        path = contract.parent / "scenario-observations" / repo / identifier / "final-selection.json"
-        runtime.guard(contract, [path])
-        selection = final_selection(project, contract, value, saved, create=not workflow.guarded_exists(path, value))
-        try:
-            journal.publish(path, selection, policy_contract=str(contract))
-        except FileExistsError:
-            existing, _ = journal.read(path)
-            if existing != selection:
-                raise ValueError("Final scenario selection changed")
-        return None
+        if record["status"] == "observed-success":
+            path = contract.parent / "scenario-observations" / repo / identifier / "final-selection.json"
+            runtime.guard(contract, [path])
+            selection = final_selection(project, contract, value, saved, create=not workflow.guarded_exists(path, value))
+            try:
+                journal.publish(path, selection, policy_contract=str(contract))
+            except FileExistsError:
+                existing, _ = journal.read(path)
+                if existing != selection:
+                    raise ValueError("Final scenario selection changed")
+            return None
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
+    result = {"status": "blocked", "stage": "scenario-after", "repo": repo, "phase_id": identifier,
+              "reason": "The final scenario did not observe the declared success", "observation": record["status"],
+              "scenario_observation": record["status"]}
+    return failed_dependency(contract, value, saved, result)
 
 
 def validate_final_selection_current(project, contract, value, repo):

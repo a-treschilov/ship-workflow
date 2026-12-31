@@ -4,6 +4,7 @@ import copy
 from functools import lru_cache
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -86,8 +87,18 @@ def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(),
     unique_ids = access.unique_ids
     validate_store_declarations = access.validate_store_declarations
     with_read_policy = access.with_read_policy
-    path = absolute_file(path) if draft is None else Path(path).absolute()
-    value = state.load(path) if draft is None else copy.deepcopy(draft)
+    if draft is None and inherited_policy:
+        require(isinstance(path, (str, Path)) and Path(path).is_absolute(), f"Missing absolute file: {path}")
+        path = Path(path)
+        guarded = state.guard_excluded_paths(path, inherited_policy, pinned=True)
+        try:
+            with state.capture_open(guarded) as handle:
+                value = json.loads(handle.read().decode("utf-8"))
+        except OSError as error:
+            raise ValueError(f"Missing absolute file: {path}") from error
+    else:
+        path = absolute_file(path) if draft is None else Path(path).absolute()
+        value = state.load(path) if draft is None else copy.deepcopy(draft)
     archived_plan = False
     require(isinstance(value, dict), "Contract must be an object")
     require(bootstrap_source is None or (draft is not None and value.get("workflow") == "ship"

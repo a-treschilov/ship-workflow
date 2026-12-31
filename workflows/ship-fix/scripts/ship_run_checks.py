@@ -243,6 +243,17 @@ def group_checks(contract, repo, group, workflow):
 
 def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail, *,
               deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None, empirical_only=False):
+    """Publish a durable direct-check boundary before running any configured command."""
+    workflow = workflow_module()
+    with workflow._load_internal("direct_check_boundary").track(contract_path, repo, out_dir, group, workflow=workflow) as boundary:
+        return _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail,
+                          deliverable_manifest=deliverable_manifest, slice_id=slice_id, schedule=schedule,
+                          progress=progress, summary=summary, empirical_only=empirical_only, boundary=boundary)
+
+
+def _run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop_on_fail, *,
+              deliverable_manifest=None, slice_id=None, schedule=None, progress=None, summary=None, empirical_only=False,
+              boundary=None):
     repo_path = contract["repo_paths"][repo]
     workflow = workflow_module()
     if (contract.get("external_stores") or workflow.staged_deliverables(contract, repo) or deliverable_manifest
@@ -297,6 +308,10 @@ def run_group(contract_path, contract, repo, scope, out_dir, group, wanted, stop
         inputs, observed = workflow.before_check_inputs(contract, repo, check, inputs_dir,
                                                         pinned_out_dir=inputs_dir)
         command = workflow.check_command(check)
+        # A returned command leader cannot prove that its descendants exited.
+        # A bound outer guardian may settle the open boundary after group exit.
+        if boundary is not None:
+            boundary.unconfirmed = True
         done = (run(check["argv"], cwd=repo_path) if "argv" in check
                 else run(command, cwd=repo_path, shell=True))
         if summary is not None:

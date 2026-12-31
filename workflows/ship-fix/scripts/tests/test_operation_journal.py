@@ -14,7 +14,7 @@ import time
 import traceback
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 MODULE = Path(__file__).resolve().parents[2] / "lib" / "operation_journal.py"
@@ -28,6 +28,27 @@ class OperationJournalTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
+
+    def test_recovery_probe_execution_is_bounded_from_dispatch(self):
+        run_deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+        modules = [Mock(), Mock()]
+        modules[1].preflight = Mock()
+        spec = Mock()
+        before = datetime.now(timezone.utc)
+        with patch.object(journal, "autonomous_deadline", return_value=run_deadline), \
+             patch.object(journal, "validate_lock_fds"), \
+             patch.object(journal, "exists_at", return_value=True), \
+             patch.object(journal.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(journal.importlib.util, "module_from_spec", side_effect=modules), \
+             patch.object(journal.process_guard, "run", return_value={"exit_code": 0}) as run:
+            journal.run_process(["/bin/true"], str(self.root), None, None, None,
+                [{"path": "/lock", "mode": "exclusive"}], [4], 5, "recovery-probe-test", "a" * 64,
+                "/run/contract.json", run_deadline.isoformat())
+        after = datetime.now(timezone.utc)
+        actual = datetime.fromisoformat(run.call_args.kwargs["deadline"])
+        self.assertLessEqual(before + timedelta(seconds=10), actual)
+        self.assertLessEqual(actual, after + timedelta(seconds=10))
+        modules[1].preflight.assert_called_once()
 
     def test_completed_operation_is_not_executed_twice(self):
         counter = self.root / "counter"

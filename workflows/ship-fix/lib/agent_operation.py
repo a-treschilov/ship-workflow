@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -79,9 +80,17 @@ def phase_locks(contract_path, contract, phase, role):
     paths = contract.get("repo_paths")
     if not isinstance(paths, dict) or any(repo not in paths for repo in repos):
         raise ValueError("Agent phase has no repository roots")
-    if (role == "implementer" and phase.get("phase") != "matrix-refresh" and phase.get("repo") is not None
-            and contract.get("telemetry_policy", {}).get("agent_handoff_binding_required")
-            and any(item.get("consumer") == phase["repo"] for item in contract.get("repo_handoffs", []))):
+    state_hash = phase.get("previous_state_sha256")
+    identifier = phase.get("phase_id")
+    reviewer_retry = (re.fullmatch(re.escape("auto-review-" + state_hash) + r"-retry-([1-9][0-9]*)", identifier)
+                      if isinstance(state_hash, str) and isinstance(identifier, str) else None)
+    recovered_reviewer = (role == "reviewer" and phase.get("phase") == "review" and phase.get("slice_id") is None
+                          and reviewer_retry and int(reviewer_retry.group(1)) > (contract.get("autonomy") or {}).get("technical_retries", 0))
+    handoff_author = (role == "implementer" and phase.get("phase") != "matrix-refresh" and phase.get("repo") is not None
+                      and contract.get("telemetry_policy", {}).get("agent_handoff_binding_required")
+                      and any(item.get("consumer") == phase["repo"] for item in contract.get("repo_handoffs", [])))
+    if recovered_reviewer or handoff_author:
+        runtime_access.guard(contract_path, [Path(__file__).with_name("repo_handoffs.py")])
         handoffs = load("repo_handoffs")
         adapter = SimpleNamespace(state=runtime_access.state, read_policy=runtime_access.state.read_policy_input)
         runtime_access.guard(contract_path, [Path("/tmp")])
@@ -169,13 +178,15 @@ def prepare(directory, identifier, host, executable, project_root, role, prompt,
     return str(path)
 
 
-def load_task(directory, identifier, *, check_live_role=True):
+def load_task(directory, identifier, *, check_live_role=True, expected_task=None):
     """Read a task and verify its frozen inputs and, for dispatch, the live role."""
     operation_journal.validate_identifier(identifier)
     contract_path = Path(directory).parent / "contract.json"
     runtime_access.guard(contract_path, [Path(directory), Path(directory) / (identifier + "-task.json")])
     operation_journal.operation_paths(directory, identifier)
     task, _ = operation_journal.read(Path(directory) / (identifier + "-task.json"))
+    if expected_task is not None and task != expected_task:
+        raise ValueError("Agent task changed before its inputs were inspected")
     if (not isinstance(task, dict) or task.get("schema_version") != 1 or task.get("id") != identifier
             or task.get("host") not in {"codex", "claude"}):
         raise ValueError("Invalid agent task")
@@ -281,6 +292,15 @@ def load_task(directory, identifier, *, check_live_role=True):
 def start(directory, identifier):
     """Launch a prepared role task in a detached worker."""
     task = load_task(directory, identifier)
+    executable = task["argv"][0]
+    if (not Path(executable).is_file() or not os.access(executable, os.X_OK)):
+        observed = operation_journal.inspect(directory, identifier)
+        if observed.get("status") == "absent":
+            error = FileNotFoundError(2, "Selected host executable is missing or not executable", executable)
+            error.phase_id = identifier
+            phase, _ = operation_journal.read(Path(task["phase_start_path"]))
+            error.repo, error.phase = phase.get("repo"), phase.get("phase")
+            raise error
     return operation_journal.start_worker(directory, identifier, task["argv"], task["cwd"], task["prompt"],
                                           task["locks"], policy_contract=task["contract_path"])
 
@@ -368,18 +388,32 @@ def validate_dispatch(task, declaration, start):
         raise ValueError("Agent phase start differs from its dispatch")
 
 
-def verify_repair_source(task):
+def verify_repair_source(task, *, inherited_value=None):
     """Recheck a recorded repair or review source after acquiring repository locks."""
+    def contract_value(workflow, path):
+        return workflow.contract(str(path)) if inherited_value is None else inherited_value
+
+    def read_policies(contract_path):
+        return (runtime_access.state.contract_read_policy(contract_path) if inherited_value is None else
+                inherited_value.get("_read_policy", runtime_access.state.read_policy_input(inherited_value)))
+
+    contract_path = Path(task["contract_path"])
+    policies = read_policies(contract_path)
+    for path in (contract_path, Path(task["phase_start_path"])):
+        runtime_access.state.guard_excluded_paths(path, policies, pinned=bool(policies))
     phase, phase_hash = operation_journal.read(Path(task["phase_start_path"]))
     if phase_hash != task["phase_start_sha256"]:
         raise ValueError("Repair phase start changed before dispatch")
+    if inherited_value is not None and not (phase.get("slice_id") is None and isinstance(phase.get("repo"), str)
+            and (task.get("role"), phase.get("phase")) in {("implementer", "implement"), ("reviewer", "review")}):
+        raise ValueError("Inherited source verification requires an initial author or repository reviewer")
     if (task.get("role") == "implementer" and phase.get("phase") == "implement" and phase.get("slice_id") is None
             and isinstance(phase.get("repo"), str) and isinstance(task.get("contract_path"), str)):
         contract_path = Path(task["contract_path"])
         repo = runtime_access.state.relative_path(phase["repo"])
         initial_path = contract_path.parent / repo / "state-1.json"
         runtime_access.guard(contract_path, [initial_path])
-        policies = runtime_access.state.contract_read_policy(contract_path)
+        policies = read_policies(contract_path)
         if runtime_access.state.guarded_exists(initial_path, policies):
             initial = operation_journal.read(initial_path)[0]
             if isinstance(initial, dict) and initial.get("git_worktree_inventory_path") is not None:
@@ -392,7 +426,7 @@ def verify_repair_source(task):
                                                       Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py")
         workflow = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(workflow)
-        value = workflow.contract(str(contract_path))
+        value = contract_value(workflow, contract_path)
         workflow.require(workflow.guarded_sha(contract_path, value) == task["contract_sha256"], "Git author contract changed")
         git_author = load("git_initial_author")
         initial = git_author.genesis(contract_path, value, phase["repo"], workflow=workflow)
@@ -405,7 +439,7 @@ def verify_repair_source(task):
         repo = runtime_access.state.relative_path(phase["repo"])
         initial_path = contract_path.parent / repo / "state-1.json"
         runtime_access.guard(contract_path, [initial_path])
-        policies = runtime_access.state.contract_read_policy(contract_path)
+        policies = read_policies(contract_path)
         initial = (operation_journal.read(initial_path)[0]
                    if runtime_access.state.guarded_exists(initial_path, policies) else None)
         if isinstance(initial, dict) and initial.get("git_slice_baselines_path") is not None:
@@ -413,7 +447,7 @@ def verify_repair_source(task):
                                                           Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py")
             workflow = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(workflow)
-            value = workflow.contract(str(contract_path))
+            value = contract_value(workflow, contract_path)
             workflow.require(workflow.guarded_sha(contract_path, value) == task["contract_sha256"],
                              "Author contract changed before baseline validation")
             events = workflow.history(contract_path.parent / repo, value)
@@ -601,9 +635,24 @@ def verify_repair_source(task):
     if not previous_path.is_absolute() or not previous_path.is_relative_to(contract_path.parent):
         raise ValueError("Repair predecessor must be inside the run")
     runtime_access.guard(contract_path, [previous_path])
+    policies = read_policies(contract_path)
+    runtime_access.state.guard_excluded_paths(previous_path, policies, pinned=bool(policies))
     previous, previous_hash = operation_journal.read(previous_path)
     if not isinstance(previous, dict) or previous_hash != phase.get("previous_state_sha256"):
         raise ValueError("Repair predecessor changed before dispatch")
+    reviewer_retry = (re.fullmatch(re.escape("auto-review-" + previous_hash) + r"-retry-([1-9][0-9]*)", phase.get("phase_id", ""))
+                      if task.get("role") == "reviewer" and phase.get("phase") == "review" and phase.get("slice_id") is None
+                      else None)
+    if reviewer_retry and int(reviewer_retry.group(1)) > (contract.get("autonomy") or {}).get("technical_retries", 0):
+        value = contract if inherited_value is None else inherited_value
+        def guard_recovery(path, _value):
+            runtime_access.guard(contract_path, [path])
+            policies = read_policies(contract_path)
+            runtime_access.state.guard_excluded_paths(Path(path), policies, pinned=bool(policies))
+        guard_recovery(Path(__file__).with_name("reviewer_recovery_proof.py"), value)
+        load("reviewer_recovery_proof").require_chain(contract_path, value, phase["repo"], previous_hash,
+            phase["phase_id"], phase["at"], timestamp=runtime_access.state.timestamp, require=runtime_access.state.require,
+            guard_path=guard_recovery, live=True)
     if review and source.get("state_sha256") != previous_hash:
         raise ValueError("Review source does not bind its predecessor")
     manifest = source.get("manifest")
@@ -614,7 +663,7 @@ def verify_repair_source(task):
     repo = phase["repo"]
     root = contract["repo_paths"][repo]
     state = runtime_access.state
-    policies = state.read_policy_input(contract)
+    policies = state.read_policy_input(contract) if inherited_value is None else read_policies(contract_path)
     slice_id = phase.get("slice_id")
     marker = Path(root) / ".git"
     state.guard_excluded_paths(marker, policies, pinned=bool(policies))
@@ -700,7 +749,7 @@ def verify_repair_source(task):
                                                       Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py")
         workflow = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(workflow)
-        value = workflow.contract(str(contract_path))
+        value = contract_value(workflow, contract_path)
         directory = contract_path.parent / repo
         if slice_id is not None:
             directory = directory / "slices" / slice_id
@@ -770,9 +819,20 @@ def verify_repair_source(task):
                 raise ValueError("Repair task does not bind the recorded producer handoff")
 
 
-def inspect(directory, identifier, *, recorded_end=None):
+def inspect(directory, identifier, *, recorded_end=None, read_policy=None, expected_task=None, evidence_loader=None):
     """Return the identified result; sealed history may be read during observer contention."""
-    task = load_task(directory, identifier, check_live_role=False)
+    if read_policy is not None:
+        operation_journal.validate_identifier(identifier)
+        policies = read_policy({})
+        root = Path(directory).parent
+        paths = [root / "contract.json", root / "telemetry" / (identifier + "-start.json"),
+                 root / "telemetry" / (identifier + "-end.json"),
+                 *(Path(directory) / (identifier + suffix) for suffix in
+                   (".lock", "-task.json", "-role.json", "-dispatch.json", "-intent.json", "-result.json",
+                    "-process.json", "-process-end.json", "-stdout", "-stderr"))]
+        for path in paths:
+            runtime_access.state.guard_excluded_paths(path, policies, pinned=bool(policies))
+    task = load_task(directory, identifier, check_live_role=False, expected_task=expected_task)
     runtime_access.guard(task["contract_path"], [*operation_journal.operation_paths(directory, identifier),
                          Path(directory) / (identifier + "-process.json"),
                          Path(directory) / (identifier + "-process-end.json")])
@@ -788,9 +848,10 @@ def inspect(directory, identifier, *, recorded_end=None):
                 or recorded_end.get("start_sha256") != task["phase_start_sha256"]):
             raise ValueError("Recorded agent phase end does not bind its task")
         contract_data, _ = operation_journal.read(contract_path)
-        evidence = load("agent_operation_evidence")
+        evidence = evidence_loader() if evidence_loader is not None else load("agent_operation_evidence")
         sealed = evidence.sealed_paths(contract_path, contract_data, recorded_end, state=runtime_access.state,
-                                       read_policy=runtime_access.state.read_policy_input, require=runtime_access.state.require)
+                                       read_policy=read_policy or runtime_access.state.read_policy_input,
+                                       require=runtime_access.state.require)
         if not sealed:
             raise ValueError("Recorded agent phase has no sealed operation evidence")
         with operation_journal.open_directory(directory) as parent:

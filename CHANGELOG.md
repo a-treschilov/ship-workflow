@@ -4,6 +4,34 @@
 
 ### Improvements
 
+- Diagnose declared unavailable dependencies in failed repository checks and fix scenarios and support bounded same-run recovery
+  after a confirmed correction, retaining the observations and check retry history.
+- Rejoin an unstarted recovery observation after a controller restart while bounding its execution and preserving
+  the original autonomous deadline.
+- Report an unconfirmed or missing recovery operation without restarting it, including after an observation was recorded.
+- Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
+- Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
+- Preserve the lifecycle stage and available operation observations in controller status; require observation or
+  evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
+- Require evidence inspection before resuming or recovering when status cannot audit recovery, repository or
+  slice repair budgets, while preserving active observation and completed-run guidance.
+- Require evidence inspection instead of suggesting new work after an expired or invalid recorded deadline.
+- Reconcile bootstrap attempt history before reporting completion or restarting, and expose unresolved recovery
+  requests and unconfirmed workers in status guidance.
+- Report an incomplete response from an exited bootstrap as uncertain, since its controller may already have started.
+- Preserve uncertainty after a bootstrap process failure recorded after intent, instead of automatically starting a
+  second attempt that could race a controller already launched by the first.
+- Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
+- Report the same diagnostic for an exhausted repository reviewer's retired pre-intent launch.
+- Permit a separately observed reviewer host correction to resume the same independent review within the shared
+  recovery allowance and retain its evidence in the resulting review history.
+- Permit a separately observed host-executable correction to resume that initial author within the shared recovery
+  allowance, retaining prior retry categories and the original run evidence. Bind each observation's interpreter
+  to the current helper or the recorded recovery request before execution.
+- Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
+- Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.
+- Report a concurrent controller start as uncertain while its status is being published, instead of failing a
+  simultaneous resume or starting another controller.
 - Classify scenario observation and static-check tests into the reviewed unit and integration selections.
 
 ## v2.1.0 - 2026-12-15

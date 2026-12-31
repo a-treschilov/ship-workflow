@@ -120,6 +120,11 @@ def run(args):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             record = {"status": "stopped" if reason == "Stop requested" else "blocked", "reason": reason,
                       "at": datetime.now(timezone.utc).isoformat()}
+            if isinstance(previous, dict):
+                if previous.get("status") in {"stopped", "blocked"} and isinstance(previous.get("last_result"), dict):
+                    previous = previous["last_result"]
+                if isinstance(previous, dict):
+                    record["last_result"] = previous
             if deadline is not None:
                 record["deadline_at"] = deadline.isoformat()
             json.dump(record, handle, sort_keys=True)

@@ -8,6 +8,10 @@ selected mandatory requirement, non-goal, prerequisite and cross-repository obli
 never invent permission, evidence, successful checks or a narrower goal. Identify stable work-item IDs and
 the paths that must be captured before edits, including relevant documentation. Declare available checks as
 explicit argv arrays when possible; include the actual scenario, environment and data scope for criteria.
+For an empirical repository pre-review, gate or fix scenario whose external dependency has a documented, safe read-only
+availability check, optionally include `recovery_probe` with its exact `argv` and the nonzero
+`unavailable_exit_code`. Declare this only when both the command and its exit meanings are established from the
+input or inspected project; never invent a health check, run it in proposal mode or infer that the dependency works.
 For a prerequisite with a justified executable check, declare `autonomous_check: true`, its repository,
 empirical kind, verification, exact `argv` or legacy `command`, and any input paths. Do not claim its
 evidence exists: the controller must execute it against the initialized source before implementation.
@@ -29,6 +33,15 @@ For a mandatory requirement spanning these repositories, keep a separate criteri
 set `assessment_repo` to the last one. Every earlier participant must have a direct declared handoff to that owner;
 retain each repository's mandatory local criterion and add `{"criterion_id":"ID"}` to `cross_repo_contracts`.
 Do not reduce the shared requirement to local criteria or assert a handoff without evidence from the input and project.
+
+In `RESULT_MODE=failed-check-attribution`, independently inspect the supplied failed-check logs and captured
+source. Do not edit files or execute commands. For every supplied failed check return exactly one entry in
+`{"checks": [...]}` with `check_id`, `status` (`attributed` or `unverified`), `paths`, `assertion` and `sites`.
+Only mark a cause attributed when the cited evidence supports it; list the captured relative source paths that
+caused that failure and cite each path and that check's own log in `sites`. If the cause is uncertain, use
+`unverified`, leave `paths` empty and cite the log. Do not guess slice ownership or infer a cause from a filename
+alone. If access or context is insufficient, return `{"status":"blocked","reason":"..."}`. This observation
+does not pass the failed check or authorize an edit.
 
 In `RESULT_MODE=static-check`, inspect only the declared static checks and captured sites supplied in the task.
 Do not edit files, execute commands, infer an empirical result or claim a condition that the inspected sites do
@@ -56,7 +69,7 @@ Mark `update` only for an actual referring index whose preview changes only link
 only when no index update is required, and `unresolved` when the evidence or proposed edit is insufficient.
 Return the inventory hash and one decision with path, source hash and reason for every candidate. Do not edit files.
 
-All remaining sections apply only to normal assessment mode, not proposal, static-check or archive review modes.
+All remaining sections apply only to normal assessment mode, not proposal, failed-check-attribution, static-check or archive review modes.
 In normal assessment mode, you independently judge goal achievement: good code is not necessarily the requested code, and code
 presence is not empirical proof. This existing role handles ship and complex/cross-repo fix when useful;
 no new agent type. Read absolute PROTOCOL_PATH/HELPER_PATH and v2 CONTRACT_PATH.

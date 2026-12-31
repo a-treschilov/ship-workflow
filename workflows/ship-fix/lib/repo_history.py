@@ -70,6 +70,9 @@ def audit_transition_counters(
             require(state.timestamp(value["autonomy"]["approved_at"]) <= state.timestamp(event["at"]),
                     "Autonomy authorization postdates lifecycle work")
         status = event.get("status")
+        if index and status not in terminal and events[index - 1][2].get("slice_failed_check_reservation") is not None:
+            require(event.get("slice_failed_check_reservation") == events[index - 1][2]["slice_failed_check_reservation"],
+                    "Pending failed-check reservation cannot be removed or replaced")
         fix_registration = str(event_path) in registration_states
         require(
             not event.get("fix_requirement_amendment_applied") or fix_registration,
@@ -94,6 +97,13 @@ def audit_transition_counters(
         slice_gate_reservation = (index and status == prior_status and status in {"ready", "gates-passed"}
                                   and event.get("slice_gate_reservation") is not None
                                   and event.get("slice_gate_reservation") != events[index - 1][2].get("slice_gate_reservation"))
+        failed_check_reservation = (index and status == prior_status
+                                    and status in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                                    and event.get("slice_failed_check_reservation") is not None
+                                    and event.get("slice_failed_check_reservation") != events[index - 1][2].get("slice_failed_check_reservation"))
+        if event.get("slice_failed_check_reservation") is not None and (not index or
+                event.get("slice_failed_check_reservation") != events[index - 1][2].get("slice_failed_check_reservation")):
+            require(failed_check_reservation, "Invalid failed-check reservation transition")
         requirement_registration = (
             status == prior_status == "ready"
             and event.get("amendment_applied") is True
@@ -132,6 +142,7 @@ def audit_transition_counters(
                 or requirement_registration
                 or binding_recheck
                 or slice_gate_reservation
+                or failed_check_reservation
                 or fix_registration,
                 "Invalid historical lifecycle transition",
             )
@@ -140,6 +151,7 @@ def audit_transition_counters(
             and not event.get("budget_grant_applied")
             and not deferral
             and not fix_registration
+            and not failed_check_reservation
         ):
             path = accept_review_findings(
                 contract_file,
@@ -153,20 +165,21 @@ def audit_transition_counters(
                 event.get("artifact_hashes", {}).get(path) == sha(path),
                 "Historical review acceptance is not sealed",
             )
-        if status == "edited-unverified" and not binding_recheck and not fix_registration:
+        if status == "edited-unverified" and not binding_recheck and not fix_registration and not failed_check_reservation:
             action = event.get("action")
             require(action in {"review-fix", "plan-gap", "gate-fix"}, "Invalid historical repair action")
             if action in {"review-fix", "plan-gap"}:
                 expected_review_fixes += 1
             else:
                 expected_gate_fixes += 1
-        if slice_gate_reservation:
+        if slice_gate_reservation or failed_check_reservation:
             expected_gate_fixes += 1
         if (
             status in {"needs-fix", "reviewed"}
             and not event.get("budget_grant_applied")
             and not deferral
             and not fix_registration
+            and not failed_check_reservation
         ):
             expected_round += 1
         require(
@@ -209,7 +222,13 @@ def audit_recovery_seals(contract_file, value, repo, events, *, access, registra
         access.audit_static_preflight(contract_file, value, repo, event)
         # A validated amendment registration copies the preceding lifecycle
         # state; it is not a second execution of that state's agent operation.
-        if str(event_path) in registration_states:
+        failed_check_reservation = (index and event.get("status") == events[index - 1][2].get("status")
+                                    and event.get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                                    and event.get("slice_failed_check_reservation") is not None
+                                    and event.get("slice_failed_check_reservation") != events[index - 1][2].get("slice_failed_check_reservation"))
+        # Budget audit verifies this same-state event and its sealed authorization;
+        # its inherited reviewer or repair is not a second operation.
+        if str(event_path) in registration_states or failed_check_reservation:
             inherited = event.get("artifact_hashes", {})
             continue
         access.audit_agent_implementation(contract_file, value, repo, events, index)

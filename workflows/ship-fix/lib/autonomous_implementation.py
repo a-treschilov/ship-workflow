@@ -159,10 +159,11 @@ def select_attempt(project, contract, value, repo, previous_path, previous):
     base = "auto-implement-" + state_hash
     limit = value.get("autonomy", {}).get("technical_retries", 0)
     scope_limit = value.get("autonomy", {}).get("scope_reconciliation_retries", 0)
+    recovery_limit = value.get("autonomy", {}).get("recovery_retries", 0)
     technical_used = 0
     scope_used = 0
     operations = contract.parent / "operations"
-    for number in range(limit + scope_limit + 1):
+    for number in range(limit + scope_limit + recovery_limit + 1):
         identifier = base if number == 0 else base + "-retry-" + str(number)
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         author_preintent = load("author_preintent_retry")
@@ -175,11 +176,17 @@ def select_attempt(project, contract, value, repo, previous_path, previous):
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if technical_used >= limit:
-                return identifier, number, {"status": "blocked", "phase_id": identifier,
-                    "reason": "Implementation technical retries exhausted", "failure": "pre-intent",
-                    "technical_retries_used": technical_used, "technical_retries_limit": limit,
-                    "scope_reconciliation_retries_used": scope_used, "scope_reconciliation_retries_limit": scope_limit}
-            technical_used += 1
+                if recovery_limit:
+                    runtime.guard(contract, [Path(__file__).with_name("author_recovery_proof.py")])
+                recovered = load("author_recovery_proof").successful(contract, value, repo, state_hash, identifier,
+                    live=False, guard_path=workflow.guard_path) if recovery_limit else None
+                if recovered is None:
+                    return identifier, number, {"status": "blocked", "phase_id": identifier,
+                        "reason": "Implementation technical retries exhausted", "failure": "pre-intent",
+                        "technical_retries_used": technical_used, "technical_retries_limit": limit,
+                        "scope_reconciliation_retries_used": scope_used, "scope_reconciliation_retries_limit": scope_limit}
+            else:
+                technical_used += 1
             continue
         if not phase.artifact_exists(end_path):
             decision_path = contract.parent / repo / "author" / identifier / "retry-decision.json"
@@ -335,6 +342,37 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
     previous_path, previous = events[-1][1:]
     identifier, retry_number, stopped = select_attempt(project, contract, value, repo, previous_path, previous)
     if stopped is not None:
+        if stopped.get("status") == "blocked" and stopped.get("failure") == "pre-intent":
+            try:
+                runtime.guard(contract, [Path(__file__).with_name("author_host_diagnostic.py")])
+                diagnostic = load("author_host_diagnostic").observe(contract, value, repo, previous_path, identifier,
+                    workflow=workflow, journal=journal, runtime=runtime, agent=phase.agent_operation,
+                    preintent=load("author_preintent_retry"))
+            except (OSError, ValueError) as error:
+                return {**stopped, "diagnostic": {"status": "unverified", "reason": str(error)}}
+            if diagnostic is not None:
+                if (value.get("autonomy") or {}).get("recovery_retries", 0) > 0:
+                    runtime.guard(contract, [Path(__file__).with_name("recovery_probe.py")])
+                    probe = load("recovery_probe")
+                    check_id = probe.author_adapter(contract=contract, runtime=runtime).CHECK_ID
+                    observation_id = probe.identifier(workflow.guarded_sha(previous_path, value), identifier,
+                                                      check_id, "before", "")
+                    task_path = contract.parent / "operations" / (observation_id + "-recovery-probe-task.json")
+                    runtime.guard(contract, [task_path])
+                    if diagnostic["condition"] != "available" or workflow.guarded_exists(task_path, value):
+                        try:
+                            observation = probe.observe(str(contract), repo, previous_path, identifier, check_id, "before")
+                        except (OSError, ValueError) as error:
+                            return {**stopped, "diagnostic": diagnostic,
+                                    "dependency_observation": {"status": "unverified", "reason": str(error)}}
+                        if observation["status"] in {"running", "uncertain"}:
+                            return {**stopped, "status": observation["status"], "diagnostic": diagnostic,
+                                    "dependency_observation": observation}
+                        if observation["status"] == "unavailable":
+                            return {**stopped, "diagnostic": diagnostic, "dependency_observation": observation,
+                                    "blocker": observation_id}
+                        return {**stopped, "diagnostic": diagnostic, "dependency_observation": observation}
+                return {**stopped, "diagnostic": diagnostic}
         return stopped
     retry_counts = {"technical_retries_used": 0, "scope_reconciliation_retries_used": 0}
     base = "auto-implement-" + workflow.guarded_sha(previous_path, value)
@@ -346,7 +384,9 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
         runtime.guard(contract, [path])
         decision, _ = journal.read(path)
         key = "scope_reconciliation_retries_used" if decision.get("failure") == "scope-reconciliation" else "technical_retries_used"
-        retry_counts[key] += 1
+        if not (key == "technical_retries_used" and phase.artifact_exists(marker)
+                and retry_counts[key] >= value.get("autonomy", {}).get("technical_retries", 0)):
+            retry_counts[key] += 1
     metadata = contract.parent / "run.json"
     runtime.guard(contract, [metadata])
     metadata_record, metadata_hash = journal.read(metadata)

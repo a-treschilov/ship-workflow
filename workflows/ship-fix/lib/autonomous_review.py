@@ -129,23 +129,10 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
             os.close(fd)
 
 
-def technical_failure(observation, end):
+def technical_failure(observation, end, *, contract):
     """Classify only observed process/format failures; retain real blockers."""
-    status = observation["status"]
-    if status in {"process-failed", "invalid-result", "incomplete-result"}:
-        return status
-    agent = observation.get("agent")
-    if status not in {"result", "recovered-result"} or not isinstance(agent, dict):
-        return None
-    if agent.get("status") == "failed":
-        return "agent-failed"
-    if end.get("status") != "passed":
-        return None
-    try:
-        review.response.decode(agent["result"])
-    except (ValueError, TypeError, KeyError):
-        return "invalid-review-response"
-    return None
+    phase.agent_operation.runtime_access.guard(contract, [Path(__file__).with_name("agent_review_retry.py")])
+    return load("agent_review_retry").technical_failure(observation, end, decode=review.response.decode)
 
 
 def blocked_result(operations, identifier, end):
@@ -160,9 +147,10 @@ def blocked_result(operations, identifier, end):
 def select_attempt(project, contract, value, repo, state_hash, previous):
     """Reconcile completed attempts against their recorded phases before retrying."""
     limit = value.get("autonomy", {}).get("technical_retries", 0)
+    recovery_limit = value.get("autonomy", {}).get("recovery_retries", 0)
     base = "auto-review-" + state_hash
     operations = contract.parent / "operations"
-    for number in range(limit + 1):
+    for number in range(limit + recovery_limit + 1):
         identifier = base if number == 0 else base + "-retry-" + str(number)
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         marker, *_ = preintent_retry.paths(contract, identifier)
@@ -173,10 +161,15 @@ def select_attempt(project, contract, value, repo, state_hash, previous):
                                          journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
-            if number == limit:
-                return identifier, number, {"status": "blocked", "phase_id": identifier,
-                    "reason": "Review technical retries exhausted", "technical_retries_used": number,
-                    "technical_retries_limit": limit}
+            if number >= limit:
+                if recovery_limit:
+                    phase.agent_operation.runtime_access.guard(contract, [Path(__file__).with_name("author_recovery_proof.py")])
+                recovered = load("author_recovery_proof").successful(contract, value, repo, state_hash, identifier,
+                    live=False, guard_path=workflow.guard_path) if recovery_limit else None
+                if recovered is None:
+                    return identifier, number, {"status": "blocked", "phase_id": identifier,
+                        "reason": "Review technical retries exhausted", "failure": "pre-intent", "technical_retries_used": limit,
+                        "technical_retries_limit": limit}
             scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
             workflow.fresh(value, repo, previous["source_manifest"], scope, previous.get("excludes", []))
             continue
@@ -190,13 +183,13 @@ def select_attempt(project, contract, value, repo, state_hash, previous):
         if recorded.get("status") != "recorded":
             return identifier, number, {"status": "uncertain", "phase_id": identifier}
         observation = recorded["observation"]
-        failure = technical_failure(observation, end)
+        failure = technical_failure(observation, end, contract=contract)
         if failure is None:
             return identifier, number, None
-        if number == limit:
+        if number >= limit:
             return identifier, number, {"status": "blocked", "phase_id": identifier,
                                        "reason": "Review technical retries exhausted", "failure": failure,
-                                       "technical_retries_used": number, "technical_retries_limit": limit,
+                                       "technical_retries_used": limit, "technical_retries_limit": limit,
                                        "observation": observation}
         scope = sorted(set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
         workflow.fresh(value, repo, previous["source_manifest"], scope, previous.get("excludes", []))
@@ -211,6 +204,37 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
     state_hash = workflow.guarded_sha(previous_path, value)
     identifier, retry_number, stopped = select_attempt(project, contract, value, repo, state_hash, previous)
     if stopped is not None:
+        if stopped.get("status") == "blocked" and stopped.get("failure") == "pre-intent":
+            try:
+                phase.agent_operation.runtime_access.guard(contract, [Path(__file__).with_name("author_host_diagnostic.py")])
+                diagnostic = load("author_host_diagnostic").observe(contract, value, repo, previous_path, identifier,
+                    workflow=workflow, journal=journal, runtime=phase.agent_operation.runtime_access,
+                    agent=phase.agent_operation, preintent=preintent_retry, readonly=True)
+            except (OSError, ValueError) as error:
+                return {**stopped, "diagnostic": {"status": "unverified", "reason": str(error)}}
+            if diagnostic is not None:
+                if (value.get("autonomy") or {}).get("recovery_retries", 0) > 0:
+                    phase.agent_operation.runtime_access.guard(contract, [Path(__file__).with_name("recovery_probe.py")])
+                    probe = load("recovery_probe")
+                    check_id = probe.host_adapter(identifier, contract=contract,
+                                                  runtime=phase.agent_operation.runtime_access).CHECK_ID
+                    observation_id = probe.identifier(state_hash, identifier, check_id, "before", "")
+                    task_path = contract.parent / "operations" / (observation_id + "-recovery-probe-task.json")
+                    phase.agent_operation.runtime_access.guard(contract, [task_path])
+                    if diagnostic["condition"] != "available" or workflow.guarded_exists(task_path, value):
+                        try:
+                            observation = probe.observe(str(contract), repo, previous_path, identifier, check_id, "before")
+                        except (OSError, ValueError) as error:
+                            return {**stopped, "diagnostic": diagnostic,
+                                    "dependency_observation": {"status": "unverified", "reason": str(error)}}
+                        if observation["status"] in {"running", "uncertain"}:
+                            return {**stopped, "status": observation["status"], "diagnostic": diagnostic,
+                                    "dependency_observation": observation}
+                        if observation["status"] == "unavailable":
+                            return {**stopped, "diagnostic": diagnostic, "dependency_observation": observation,
+                                    "blocker": observation_id}
+                        return {**stopped, "diagnostic": diagnostic, "dependency_observation": observation}
+                return {**stopped, "diagnostic": diagnostic}
         return stopped
     operations = contract.parent / "operations"
     declaration = operations / (identifier + "-dispatch.json")
@@ -282,7 +306,7 @@ def _advance(project, contract, value, repo, host, executable, verify_models=Fal
         result = phase.finish(project, contract, identifier, status=outcome)
         if result["status"] != "recorded":
             return {"status": result["status"], "phase_id": identifier}
-        if technical_failure(result["observation"], result["phase"]):
+        if technical_failure(result["observation"], result["phase"], contract=contract):
             return _advance(project, contract, value, repo, host, executable, verify_models)
     end, _ = journal.read(end_path)
     if end.get("status") != "passed":

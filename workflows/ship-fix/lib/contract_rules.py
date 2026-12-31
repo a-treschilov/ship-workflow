@@ -1,7 +1,18 @@
 """Validation of contract checks, prerequisites and acceptance criteria."""
 
 from pathlib import Path
+from functools import lru_cache
+import importlib.util
 import re
+
+
+@lru_cache(maxsize=1)
+def recovery_probe():
+    spec = importlib.util.spec_from_file_location("ship_contract_recovery_probe",
+                                                  Path(__file__).with_name("recovery_probe.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def is_autonomous_prerequisite(entry):
@@ -102,6 +113,10 @@ def validate_contract_checks(
     def validate_check(entry):
         require(entry.get("kind") in {"static", "empirical"}, "Invalid check kind")
         state.text(entry.get("verification"), "check verification")
+        if "recovery_probe" in entry and "recovery_retries" in (value.get("autonomy") or {}):
+            require(value.get("autonomy") is not None and entry["kind"] == "empirical",
+                    "Recovery probe requires an autonomous empirical check")
+            recovery_probe().validate(entry["recovery_probe"])
         inputs = entry.get("input_paths", [])
         require(isinstance(inputs, list), "Invalid check input_paths")
         for input_path in inputs:
@@ -135,6 +150,9 @@ def validate_contract_checks(
             unique_ids(entries, group)
             require(entries, f"Empty {group} for {repo}; declare justified inspection when no runner exists")
             for entry in entries:
+                require(group != "preflight_checks" or "recovery_probe" not in entry
+                        or "recovery_retries" not in (value.get("autonomy") or {}),
+                        "Recovery probe is unavailable for preflight")
                 validate_check(entry)
     for repo in repos:
         all_checks = [
@@ -149,6 +167,8 @@ def validate_contract_checks(
         state.text(entry.get("verification"), "prerequisite verification")
         if is_autonomous_prerequisite(entry):
             require(value.get("autonomy") is not None, "Autonomous prerequisite requires autonomy")
+            require("recovery_probe" not in entry or "recovery_retries" not in (value.get("autonomy") or {}),
+                    "Recovery probe is unavailable for prerequisites")
             require(entry["id"] not in ids and all(entry["id"] != check["id"]
                     for group in ("required_gates", "pre_review_checks", "preflight_checks")
                     for check in value[group][entry["repo"]]), "Autonomous prerequisite ID overlaps")
@@ -172,7 +192,7 @@ def validate_autonomy(value, *, state, require):
     policy = value["autonomy"]
     fields = {"approved_by", "user_authorization", "approved_at", "review_fix_limit", "slice_review_fix_limit",
               "gate_fix_limit", "technical_retries", "deadline_seconds"}
-    optional = {"scope_reconciliation_retries", "preflight_recovery_retries"}
+    optional = {"scope_reconciliation_retries", "preflight_recovery_retries", "recovery_retries"}
     require(isinstance(policy, dict) and fields <= set(policy) <= fields | optional,
             "Invalid autonomy authorization")
     require(policy.get("approved_by") == "user", "Autonomy requires user authorization")
@@ -186,6 +206,9 @@ def validate_autonomy(value, *, state, require):
     if "preflight_recovery_retries" in policy:
         require(type(policy["preflight_recovery_retries"]) is int and policy["preflight_recovery_retries"] >= 0,
                 "Invalid autonomy preflight_recovery_retries")
+    if "recovery_retries" in policy:
+        require(type(policy["recovery_retries"]) is int and policy["recovery_retries"] >= 0,
+                "Invalid autonomy recovery_retries")
     require(type(policy.get("deadline_seconds")) is int and policy["deadline_seconds"] > 0,
             "Invalid autonomy deadline_seconds")
     if "autonomy_deadline_at" in value:

@@ -13,7 +13,7 @@ The package installs as a pinned snapshot. There is no package manager, workspac
 on the source repository.
 
 The installed `ship_run.py` provides partial autonomous `proposal-context`, `propose`, `auto-step`, `auto`, `auto-status`, `prepare`, `launch`, `start`, `status`,
-`stop`, `resume` and `recover-preflight` controls. `proposal-context` returns guarded input and an incomplete skeleton without creating a
+`stop`, `resume`, `recover` and `recover-preflight` controls. `proposal-context` returns guarded input and an incomplete skeleton without creating a
 run. `propose` dispatches the read-only plan-checker and returns an untrusted proposal. `prepare` currently requires a structured proposal and caller-owned authorization, repositories and
 read policy; it does not extract a proposal from a plan. New `/ship` and `/fix` requests use the autonomous
 `auto` controller by default; existing historical runs retain their recorded lifecycle. See [Development](DEVELOPMENT.md) for the proposal contract and [README](../README.md)
@@ -22,6 +22,11 @@ For a new run with an exhausted preflight retry budget, an active supervising ag
 correction with `recover-preflight` and resume the controller for a bounded recheck; the check must actually pass
 before work continues. Historical contracts without the separate recovery allowance retain their original limits. See the
 [recovery procedure](../workflows/ship-fix/PROTOCOL.md#autonomous-blocker-diagnosis-and-recovery).
+For an opted-in contract with a declared dependency probe, `recover` records a concrete correction and rechecks
+the observed condition within the run-wide recovery budget. Resume the same controller after it reports `recorded`.
+If concurrent controller requests return `uncertain` while the control operation is being published, inspect status
+again instead of starting another controller.
+An opted-in fix scenario can declare the same observation for its initial and final runs.
 New autonomous runs in non-Git repositories preserve a full permitted initial inventory in run storage. Ensure
 the project has enough disk space for the original regular files and time to capture and verify them; configured
 read exclusions remain in force.

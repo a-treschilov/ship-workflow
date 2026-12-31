@@ -102,7 +102,9 @@ class StaticCheckPhaseTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             dispatch.advance(self.project, self.contract, "api", "codex", str(self.executable),
                              stage="preflight", verify_models=False)
-        self.assertFalse((self.run / "operations").exists())
+        operations = self.run / "operations"
+        self.assertFalse(any(operations.glob("auto-static-*-task.json")))
+        self.assertFalse(any(operations.glob("auto-static-*-intent.json")))
 
     def test_source_change_during_inspection_cannot_publish_a_passed_boundary(self):
         script = self.executable.read_text()

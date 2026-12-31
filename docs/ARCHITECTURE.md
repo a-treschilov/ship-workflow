@@ -102,6 +102,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/bootstrap_preintent_retry.py` | Bind a failed bootstrap launch to the original configuration, deadline and diagnostic before bounded retry | Restart an uncertain bootstrap worker or create a replacement run |
 | `lib/preflight_preintent_retry.py` | Bind retired preflight, repository and slice pre-review launches to their state, phase and diagnostic before bounded retry | Treat the failed launch as passing check evidence |
 | `lib/preflight_recovery.py` | Bind separately authorized preflight rechecks to the initialized state and earlier failed operations or retired launches | Assert that a reported correction or failed check passed |
+| `lib/recovery_probe.py`, `lib/scenario_recovery_probe.py`, `lib/recovery_ledger.py` | Observe declared check or scenario dependencies and serialize bounded, source-bound recovery requests | Treat a correction or an uncertain probe as a passing check |
 | `lib/gate_preintent_retry.py` | Bind a retired gate launch to its state, task and diagnostic before bounded retry | Treat the failed launch as passing gate evidence |
 | `lib/autonomous_slice_plan_gap.py`, `lib/slice_plan_gap_*.py` | Route assessed gaps to approved contributors or, for later fix additions, original scoped authors; bind checkpoints, recheck slices and audit the assembled recovery | Certify an unmet criterion or treat an unreviewed slice as accepted |
 | `lib/autonomous_setup.py`, `lib/autonomy_scope.py` | Initialize a prepared contract from a frozen scope descriptor and audit its binding | Extract requirements or scope from an input plan, or create a run and contract |
@@ -113,6 +114,14 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/agent_slice_implementation_proof.py`, `lib/agent_slice_repair_proof.py`, `lib/slice_adoption_proof.py`, `lib/slice_integration_matrix.py` | Audit slice authors, repairs, adopted baselines and accepted contributions before repository integration | Turn a slice contribution into verified whole-criterion evidence |
 | `lib/slice_gate_failure.py`, `lib/slice_gate_reservation.py`, `lib/slice_gate_retry.py`, `lib/agent_slice_gate_proof.py` | Bind failed slice checks, reserve shared gate-fix budget and audit the original author's repair, retry chain and recognized non-Git adoptions | Treat incomplete checks or unfamiliar work as verified |
 | `lib/autonomous_slice_repo_repair.py`, `lib/slice_repo_repair_*.py`, `lib/agent_slice_repo_repair_proof.py` | Route whole-repo findings to slice owners, reserve one repo pass, bind original authors and evidence, recheck dependents and reconstruct the recovery | Invent authorizations or accept unowned or unverified work |
+| `lib/slice_failed_check_attribution.py`, `lib/slice_failed_check_result.py`, `lib/slice_failed_check_routing.py`, `lib/slice_failed_check_proof.py` | Independently observe failed whole-repo checks and audit uniquely owned paths and dependent slices | Authorize a writer or certify a failed check |
+| `lib/slice_failed_check_authorization.py`, `lib/slice_failed_check_reservation.py` | Bind attributed paths to original authors and audit historical reservations; refuse new reservations until descendant containment is proven | Dispatch an author, recheck dependencies or complete repair |
+| `lib/slice_failed_check_checkpoint.py` | Bind a selected slice's turn to accepted siblings, original author and captured source | Dispatch an author or accept the repair |
+| `lib/slice_failed_check_dispatch.py` | Derive the original author's task and independently attributed repair prompt | Start an author operation or verify its result |
+| `lib/slice_failed_check_phase.py` | Validate the proposed first author phase against the current checkpoint and original author | Publish a phase, authorize retries or start an operation |
+| `lib/author_host_diagnostic.py` | Report a live host-executable condition against an exhausted, retired initial-author or repository-reviewer launch | Publish immutable recovery evidence, establish causation or authorize a retry |
+| `lib/author_recovery_probe.py`, `lib/author_recovery_proof.py` | Journal and audit a bounded correction of that executable in the original run | Establish why launch failed or certify implementation |
+| `lib/reviewer_recovery_probe.py`, `lib/reviewer_recovery_proof.py` | Bind an exhausted repository reviewer's host correction and extra retries to the shared recovery ledger | Treat a correction as an independent review |
 | `lib/autonomous_bootstrap.py` | Detach proposal-to-controller setup and rejoin a recorded bootstrap | Automate unsupported lifecycle stages or certify acceptance |
 | `lib/autonomous_proposal.py` | Compile an untrusted setup proposal using caller-owned authorization, repository mapping, read policy and rubrics | Extract a plan, publish a run, or certify semantic completeness |
 | `lib/autonomous_publication.py` | Publish and validate a compiled candidate in its bootstrap-bound initialized run | Create that run, extract a plan or start execution |
@@ -128,7 +137,7 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/autonomous_supervisor.py` | Run the partial scheduler in a detached controller, report its status, and request a graceful stop | Kill in-flight guarded work or claim that unsupported stages completed |
 | `lib/supervisor_guard.py`, `lib/supervisor_anchor.py`, `lib/supervisor_emergency_guard.py`, `lib/supervisor_guard_recovery.py` | Bound and restart the controller process group, retain its identity and guard lock through cleanup, and recover unexpected guard exits | Kill separately guarded operations or fabricate lifecycle progress |
 | `lib/controller_recovery.py`, `lib/bootstrap_recovery.py` | Record unexpected controller or bootstrap exceptions and bound retries to durable state or proposal revision | Retry reported blockers or alter lifecycle evidence |
-| `ship_run.py` | Bootstrap the default autonomous `/ship` and `/fix` flow, control the detached controller and record bounded preflight recovery requests | Certify unsupported phases or bypass lifecycle evidence |
+| `ship_run.py` | Bootstrap the default autonomous `/ship` and `/fix` flow, control the detached controller and record bounded recovery requests | Certify unsupported phases or bypass lifecycle evidence |
 | `ship_checks.py` | Opt-in single declared check execution with an explicit execution spec and digest | Become the default `/ship` executor |
 | `ship_workflow.py`, `ship_store.py` | Versioned lifecycle validation, transition rules and descriptor-based STORE observations | Launch agents or execute project code |
 | `lib/guarded_artifacts.py` | Apply inherited read policies to artifact and path access | Execute project checks or publish state |
@@ -181,6 +190,7 @@ available authorized corrections before resuming the same run. This host-level r
 detached supervisor and cannot operate after the supervising host has stopped. Operation status preserves explicit
 blocker reasons from observed completed reviewer and supported repair responses; the stored status does not
 substitute for the original operation evidence.
+Controller status also retains the scheduler's lifecycle stage and available operation observations.
 
 Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
 metrics use identified Codex wait results and real root requests within the session observation window.

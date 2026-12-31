@@ -167,6 +167,20 @@ def supported_handoffs(value):
     return workflow.repo_handoffs.supports_autonomous(value)
 
 
+def attribute_sliced_failure(project, contract, value, repo, host, executable, kind, result):
+    """Independently identify scoped owners before any integrated-slice repair."""
+    if (result.get("status") != "blocked" or result.get("phase_status") != "failed"
+            or value.get("from_review") or not value.get("slice_schedules", {}).get(repo)
+            or not value.get("telemetry_policy", {}).get("agent_slice_implementation_required")):
+        return result
+    observed = load("slice_failed_check_attribution").advance(project, contract, repo, host, executable, kind=kind)
+    if observed.get("status") == "attributed":
+        observed = {**observed, "status": "blocked",
+                    "reason": "Scoped slice author dispatch is unavailable; process-group exit does not confirm "
+                              "that all descendants of earlier writers and checks have exited"}
+    return {**result, "failed_phase_id": result.get("phase_id"), **observed}
+
+
 def _step(project, contract, value, host, executable, deadline):
     for index, repo in enumerate(value["repos"]):
         summary = workflow.digest(str(contract), repo)
@@ -178,6 +192,17 @@ def _step(project, contract, value, host, executable, deadline):
         events = workflow.history(contract.parent / repo, value)
         if events:
             workflow.validate_history(str(contract), repo)
+            latest = events[-1][2]
+            reference = next((row[2].get("slice_failed_check_reservation") for row in reversed(events)
+                              if row[2].get("slice_failed_check_reservation") is not None), None)
+            if isinstance(reference, dict) and latest.get("status") not in workflow.TERMINAL:
+                pending = load("slice_failed_check_reservation").pending(contract, repo)
+                workflow.require(pending is not None, "Failed-check reservation is not auditable")
+                return {"status": "blocked", "repo": repo, "stage": "slice-check-repair",
+                        "reason": "A failed-check repair is reserved; scoped author dispatch and descendant "
+                                  "containment verification are unavailable",
+                        "reservation_path": pending["path"], "authorization_path": reference["path"],
+                        "deadline_at": deadline.isoformat()}
         current = summary.get("current_status")
         if current == "verified":
             latest = events[-1][2]
@@ -288,6 +313,8 @@ def _step(project, contract, value, host, executable, deadline):
                           "slice_id": selected["slice_id"], "reason": "Autonomous handling for this slice stage is not implemented"}
             if selected.get("slice_id") is not None:
                 result = {**result, "slice_id": selected["slice_id"]}
+            if selected.get("action"):
+                result = {"stage": "slice-" + selected["action"], **result}
         elif current == "ready" and not value.get("from_review") and not value.get("slice_schedules", {}).get(repo):
             if not value.get("telemetry_policy", {}).get("agent_implementation_required"):
                 return {"status": "blocked", "repo": repo, "stage": current,
@@ -314,6 +341,7 @@ def _step(project, contract, value, host, executable, deadline):
             else:
                 result = (gates.advance(project, contract, repo, kind="pre-review", matrix_refresh=matrix_refresh)
                           if matrix_refresh else gates.advance(project, contract, repo, kind="pre-review"))
+                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "pre-review", result)
         elif current == "pre-review-passed":
             result = review.advance(project, contract, repo, host, executable, verify_models=True)
         elif current == "needs-fix" and not value.get("from_review") and value.get("slice_schedules", {}).get(repo):
@@ -339,6 +367,7 @@ def _step(project, contract, value, host, executable, deadline):
                 result = gate_repair.advance(project, contract, repo, host, executable)
             else:
                 result = gates.advance(project, contract, repo)
+                result = attribute_sliced_failure(project, contract, value, repo, host, executable, "gates", result)
         elif current == "gates-passed" and value.get("telemetry_policy", {}).get("agent_checker_required"):
             if (value.get("workflow") == "fix" and value.get("acceptance", {}).get("mode") == "scenario-probe"
                     and repo in value["acceptance"]["scenario_probes"]):
@@ -356,7 +385,16 @@ def _step(project, contract, value, host, executable, deadline):
         else:
             return {"status": "blocked", "repo": repo, "stage": current,
                     "reason": "Autonomous handling for this lifecycle stage is not implemented"}
-        return {**result, "repo": repo, "deadline_at": deadline.isoformat()}
+        stages = {"uninitialized": "setup", "initialized": "preflight", "ready": "implementation",
+                  "implemented": "pre-review", "edited-unverified": "pre-review",
+                  "pre-review-passed": "review", "needs-fix": "review-fix",
+                  "reviewed": "gates", "reviewed-with-findings": "gates", "gates-passed": "assessment"}
+        policy = value.get("autonomy", {})
+        for name in ("technical_retries", "scope_reconciliation_retries", "preflight_recovery_retries"):
+            if name + "_used" in result and name + "_limit" not in result and name in policy:
+                result[name + "_limit"] = policy[name]
+        return {"stage": stages.get(current, current), "lifecycle_status": current, **result,
+                "repo": repo, "deadline_at": deadline.isoformat()}
     completion = contract.parent / "completion.json"
     runtime.guard(contract, [completion])
     review.helper(project, "complete", "--contract", contract, "--out", completion)

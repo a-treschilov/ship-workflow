@@ -1,6 +1,6 @@
 """Validate and publish telemetry phase boundaries for lifecycle operations."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import os
 from pathlib import Path
@@ -21,6 +21,7 @@ class PhaseAccess(NamedTuple):
     pending_repo_recovery: Callable[..., Any]
     pending_slice_repo_recovery: Callable[..., Any]
     pending_slice_plan_gap: Callable[..., Any]
+    pending_slice_failed_check: Callable[..., Any]
     repo_retry_dependency_snapshots: Callable[..., Any]
     repo_retry_evidence_context: Callable[..., Any]
     require_unreserved: Callable[..., Any]
@@ -39,15 +40,57 @@ class PhaseAccess(NamedTuple):
 class PhaseRecorder:
     """Bind phase telemetry to the current run, author and source observations."""
 
-    def __init__(self, state, artifacts, slicer, version, end_reasons, access):
+    def __init__(self, state, artifacts, slicer, version, end_reasons, access, journal, handoffs, boundary):
         self.state = state
         self.artifacts = artifacts
         self.slicer = slicer
         self.version = version
         self.end_reasons = end_reasons
         self.access = access
+        self.journal = journal
+        self.handoffs = handoffs
+        self.boundary = boundary
 
     def phase_from_record(self, contract_path, record, out):
+        value = self.access.contract(contract_path)
+        state_hash = record.get("previous_state_sha256") if isinstance(record, dict) else None
+        identifier = record.get("phase_id") if isinstance(record, dict) else None
+        match = (re.fullmatch(re.escape("auto-review-" + state_hash) + r"-retry-([1-9][0-9]*)", identifier)
+                 if isinstance(state_hash, str) and isinstance(identifier, str) else None)
+        recovered = (match and record.get("event") == "phase-start" and record.get("phase") == "review"
+                     and record.get("slice_id") is None and record.get("repo") in value.get("repos", [])
+                     and int(match.group(1)) > (value.get("autonomy") or {}).get("technical_retries", 0))
+        if not recovered:
+            with self.boundary(contract_path):
+                return self._phase_from_record(contract_path, record, out)
+        self.state.require(record.get("review_source_policy") == "bound",
+                           "Recovered reviewer phase requires a bound source")
+        contract_hash = self.access.guarded_sha(contract_path, value)
+        library = Path(__file__).parent
+        for name in ("operation_journal", "repo_handoffs"):
+            self.artifacts.guard_path(library / (name + ".py"), value)
+        adapter = SimpleNamespace(state=self.state, read_policy=self.artifacts.read_policy)
+        self.artifacts.guard_path(Path("/tmp"), value)
+        locks = self.handoffs.consumer_locks(value, record["repo"], workflow=adapter, journal=self.journal)
+        for lock in locks:
+            self.artifacts.guard_path(Path(lock["path"]), value)
+        deadline = self.journal.autonomous_deadline(str(contract_path))
+        wait_until = datetime.now(timezone.utc) + timedelta(seconds=1)
+        if deadline is not None:
+            wait_until = min(wait_until, deadline)
+        descriptors = self.journal.acquire_repository_locks(locks, deadline=wait_until.isoformat())
+        try:
+            # Authors hold repository locks before entering the failed-check
+            # boundary; preserve that order so their checks can finish.
+            with self.boundary(contract_path, deadline=wait_until):
+                self.state.require(self.access.guarded_sha(contract_path, value) == contract_hash,
+                                   "Contract changed while acquiring recovered reviewer locks")
+                return self._phase_from_record(contract_path, record, out, recovery_deadline=deadline)
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+
+    def _phase_from_record(self, contract_path, record, out, *, recovery_deadline=None):
         value = self.access.contract(contract_path)
         self.slicer.require_setup(self.state, Path(contract_path), value, self.artifacts.read_policy(value))
         self.state.require(isinstance(record, dict), "Telemetry request must be an object")
@@ -139,6 +182,11 @@ class PhaseRecorder:
             "Wrong telemetry run/workflow",
         )
         self.state.require(record.get("event") in {"phase-start", "phase-end"}, "Invalid phase event")
+        if record.get("event") == "phase-start":
+            repos = value.get("repos", []) if record.get("repo") is None else [record.get("repo")]
+            if all(repo in value.get("repos", []) for repo in repos):
+                self.state.require(not any(self.access.pending_slice_failed_check(contract_path, repo) for repo in repos),
+                                   "A failed-check repair reserves this repository")
         self.state.require(
             record.get("phase")
             in {
@@ -877,7 +925,8 @@ class PhaseRecorder:
                 if matched:
                     attempt = int(matched.group(1))
                     self.state.require(attempt <= (value.get("autonomy", {}).get("technical_retries", 0)
-                                                  + value.get("autonomy", {}).get("scope_reconciliation_retries", 0)),
+                                                  + value.get("autonomy", {}).get("scope_reconciliation_retries", 0)
+                                                  + value.get("autonomy", {}).get("recovery_retries", 0)),
                                        "Implementation retry budget exceeded")
                     technical_used = scope_used = 0
                     def load_retry_module(name):
@@ -886,11 +935,19 @@ class PhaseRecorder:
                         module = importlib.util.module_from_spec(spec)
                         spec.loader.exec_module(module)
                         return module
-                    separated = "scope_reconciliation_retries" in value.get("autonomy", {})
-                    author_operation = load_retry_module("agent_operation") if separated else None
+                    separated = ("scope_reconciliation_retries" in value.get("autonomy", {})
+                                 or attempt > value.get("autonomy", {}).get("technical_retries", 0))
+                    policies = self.artifacts.read_policy(value)
+                    def guarded_author_operation():
+                        operation = load_retry_module("agent_operation")
+                        def guard(contract, paths):
+                            for path in (contract, *paths):
+                                self.state.guard_excluded_paths(Path(path), policies, pinned=bool(policies))
+                        operation.runtime_access = SimpleNamespace(guard=guard, state=self.state)
+                        return operation
+                    author_operation = guarded_author_operation() if separated else None
                     author_retry = load_retry_module("agent_implementation_retry") if separated else None
                     preintent = load_retry_module("author_preintent_retry")
-                    policies = self.artifacts.read_policy(value)
                     facade = SimpleNamespace(guard_path=lambda path, _: self.state.guard_excluded_paths(
                         path, policies, pinned=bool(policies)), guarded_sha=self.access.guarded_sha, state=self.state)
                     for number in range(attempt):
@@ -902,7 +959,15 @@ class PhaseRecorder:
                             preintent.validate(contract_path, value, record["repo"], previous_id, previous_path,
                                                workflow=facade, journal=author_operation.operation_journal,
                                                agent=author_operation, live=False)
-                            technical_used += 1
+                            if technical_used < value.get("autonomy", {}).get("technical_retries", 0):
+                                technical_used += 1
+                            else:
+                                recovery = load_retry_module("author_recovery_proof").successful(
+                                    contract_path, value, record["repo"], record["previous_state_sha256"], previous_id,
+                                    live=False, guard_path=self.artifacts.guard_path)
+                                self.state.require(recovery is not None and self.access.timestamp(recovery["finished_at"])
+                                                   <= self.access.timestamp(record["at"]),
+                                                   "Implementation host recovery is missing or not yet complete")
                             continue
                         decision_file = Path(contract_path).parent / record["repo"] / "author" / previous_id / "retry-decision.json"
                         prior_decision = self.access.guarded_load(decision_file, value)
@@ -912,7 +977,8 @@ class PhaseRecorder:
                             end_file = Path(contract_path).parent / "telemetry" / (previous_id + "-end.json")
                             prior_boundary = self.access.guarded_load(end_file, value)
                             observed = author_operation.inspect(Path(contract_path).parent / "operations", previous_id,
-                                                                recorded_end=prior_boundary)
+                                                                recorded_end=prior_boundary,
+                                                                read_policy=lambda _: policies)
                             evidence = Path(contract_path).parent / record["repo"] / "author" / previous_id / "evidence"
                             actual_failure = author_retry.failure_for_decision(observed, evidence, prior_decision)
                             if (actual_failure is None and prior_boundary.get("status") == "blocked"
@@ -933,7 +999,7 @@ class PhaseRecorder:
                     marker, *_ = preintent.paths(contract_path, prior)
                     retired = self.access.guarded_exists(marker, value)
                     if retired:
-                        operation = author_operation or load_retry_module("agent_operation")
+                        operation = author_operation or guarded_author_operation()
                         preintent.validate(contract_path, value, record["repo"], prior, previous_path,
                                            workflow=facade, journal=operation.operation_journal, agent=operation, live=False)
                         retry_path = marker
@@ -1285,6 +1351,9 @@ class PhaseRecorder:
             )
             record["fix_checker_evidence_hashes"] = self.access.seal_files(evidence_paths, value)
         record["schema_version"] = self.version
+        if recovery_deadline is not None:
+            self.state.require(datetime.now(timezone.utc) < recovery_deadline,
+                               "Autonomous deadline expired before recovered review phase publication")
         self.state.write_once(output, record, pinned=True)
         return record
 
@@ -1341,6 +1410,18 @@ class PhaseRecorder:
         self.state.require(record.get("previous_state_path") == str(previous_path)
                            and record.get("previous_state_sha256") == self.access.guarded_sha(previous_path, value),
                            "Bound review state changed")
+        reviewer_retry = re.fullmatch(re.escape("auto-review-" + record["previous_state_sha256"])
+                                      + r"-retry-([1-9][0-9]*)", record["phase_id"])
+        if (start is None and record.get("phase") == "review" and record.get("slice_id") is None
+                and reviewer_retry and int(reviewer_retry.group(1)) > (value.get("autonomy") or {}).get("technical_retries", 0)):
+            source = Path(__file__).with_name("reviewer_recovery_proof.py")
+            self.artifacts.guard_path(source, value)
+            spec = importlib.util.spec_from_file_location("ship_phase_reviewer_recovery", source)
+            proof = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(proof)
+            proof.require_chain(contract_path, value, repo, record["previous_state_sha256"], record["phase_id"], record["at"],
+                                timestamp=self.access.timestamp, require=self.state.require, guard_path=self.artifacts.guard_path,
+                                live=True)
         if start is not None:
             self.state.require(all(record.get(key) == start.get(key) for key in
                                    ("previous_state_path", "previous_state_sha256", "review_source_policy")),

@@ -61,6 +61,23 @@ class AgentPhaseTests(LifecycleFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already ended"):
             agent_phase.start(*args)
 
+    def test_missing_executable_blocks_before_publishing_phase_and_can_be_corrected(self):
+        backup = self.executable.with_name("saved-codex")
+        self.executable.rename(backup)
+        args = (self.project, self.contract, "review-1", "review", "api", "codex", str(self.executable), "Review")
+        with self.assertRaisesRegex(FileNotFoundError, "missing or not executable"):
+            agent_phase.start(*args)
+        self.assertFalse((self.run / "operations/review-1-dispatch.json").exists())
+        self.assertFalse((self.run / "telemetry/review-1-start.json").exists())
+        backup.rename(self.executable)
+        agent_phase.start(*args)
+        deadline = time.monotonic() + 30
+        outcome = {"status": "running"}
+        while outcome["status"] != "recorded" and time.monotonic() < deadline:
+            time.sleep(.02)
+            outcome = agent_phase.finish(self.project, self.contract, "review-1", status="passed")
+        self.assertEqual("recorded", outcome["status"])
+
     def test_missing_result_cannot_close_a_phase_as_passed(self):
         args = (self.project, self.contract, "review-1", "review", "api", "codex", str(self.executable), "Review")
         agent_phase.start(*args)

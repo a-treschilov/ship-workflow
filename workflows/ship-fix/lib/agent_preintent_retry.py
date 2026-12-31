@@ -22,6 +22,9 @@ def decision(contract, value, repo, identifier, state_hash, *, workflow, journal
     marker, diagnostic, task_path, declaration_path, launch_path, start_path = paths(contract, identifier)
     for path in (marker, diagnostic, task_path, declaration_path, launch_path, start_path):
         workflow.guard_path(path, value)
+    # load_task validates the frozen role before returning. Apply the caller's
+    # inherited policy before that validation can read the snapshot.
+    workflow.guard_path(task_path.parent / (identifier + "-role.json"), value)
     task = agent.load_task(task_path.parent, identifier, check_live_role=False)
     declaration, _ = journal.read(declaration_path)
     start, _ = journal.read(start_path)
@@ -55,15 +58,16 @@ def record(contract, value, repo, identifier, state_hash, *, workflow, journal, 
         workflow=workflow, journal=journal)
 
 
-def validate(contract, value, repo, identifier, state_hash, *, workflow, journal, agent, slice_id=None):
+def validate(contract, value, repo, identifier, state_hash, *, workflow, journal, agent, slice_id=None, live=True):
     marker, *_ = paths(contract, identifier)
     workflow.guard_path(marker, value)
     stored, _ = journal.read(marker)
     if stored != decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal, agent=agent,
                           slice_id=slice_id):
         raise ValueError("Read-only agent worker retry evidence changed")
-    status = agent.inspect(Path(contract).parent / "operations", identifier).get("status")
-    if status == "running":
-        raise BlockingIOError("Read-only agent worker lock is busy")
-    if status != "absent":
-        raise ValueError("Read-only agent worker is not confirmed absent")
+    if live:
+        status = agent.inspect(Path(contract).parent / "operations", identifier).get("status")
+        if status == "running":
+            raise BlockingIOError("Read-only agent worker lock is busy")
+        if status != "absent":
+            raise ValueError("Read-only agent worker is not confirmed absent")

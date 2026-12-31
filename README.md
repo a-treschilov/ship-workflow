@@ -140,6 +140,23 @@ without certifying the run.
 It can run supported declared preflight probes from an initialized state, while several lifecycle stages are
 not yet automated. New autonomous contracts also allow bounded preflight rechecks after an active supervising
 agent records an environment correction; the recheck must actually pass and earlier attempts remain auditable.
+An opted-in contract can also declare a dependency observation for an empirical repository pre-review or gate.
+An unavailable dependency is reported with a blocker ID; after a concrete correction, `ship_run.py recover`
+records and observes it under a separate run-wide allowance before the original check is retried. The retry must
+still pass and its recovery evidence is retained in the run history.
+Concurrent controller starts or resumes join an observed controller; if its control operation is still being
+published, the command reports `uncertain` and preserves the last result for a subsequent status check.
+An exhausted initial-author launch can report the live host-executable condition alongside its retirement evidence;
+this diagnosis does not by itself authorize a retry. With an opted-in recovery allowance, a separately recorded
+unavailable observation can be followed by `ship_run.py recover` after the active host corrects the executable;
+the available observation permits one author retry in the same run and retains the original budgets and evidence.
+An exhausted repository reviewer can use the same observed host correction within the shared recovery allowance;
+its new independent review must still complete and seal the recovery evidence.
+The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
+demonstrate the expected symptom or success.
+For a failed check after slice integration, an independent observer can identify a uniquely owned source path
+and affected dependent slices. The current controller reports that attribution and blocks until the scoped
+slice repair path is available and the exit of descendants of earlier writers and checks can be verified.
 Unexpected controller exceptions are recorded and retried up to `autonomy.technical_retries` for the same
 observed lifecycle state, including across controller restarts. A new durable state gets its own bounded allowance;
 source drift alone does not reset it. A reported blocker remains a blocker, and only the normal evidence checks
@@ -208,6 +225,15 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
 on resume. These commands operate on an existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
+`status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
+budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
+If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require
+observation, and a budget audit error alone does not change a completed run's `none` action.
+An unresolved recovery request is shown with its recorded operation. Observe a live or unconfirmed operation;
+inspect another blocker's pending request before starting a new recovery.
+An expired or invalid recorded deadline requires evidence inspection instead of another start, resume or recovery;
+an active operation still requires observation. When available, `deadline_source` identifies the original
+scheduler binding or run metadata; `earliest_deadline_at` and `deadline_disagreement` expose conflicting observations.
 `ship_run.py launch` accepts the same proposal inputs as `prepare` plus `--host` and `--executable`, then starts
 or rejoins the detached controller. See [Development](docs/DEVELOPMENT.md) for the proposal inputs.
 It also permits the executor to select a validated slice schedule using that prior authorization.
