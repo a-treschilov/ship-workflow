@@ -17,7 +17,7 @@ def paths(contract, identifier):
             directory / (identifier + "-worker-request.json"))
 
 
-def decision(contract, value, identifier, state_hash, *, workflow, journal):
+def decision(contract, value, identifier, state_hash, *, workflow, journal, live=True):
     marker, diagnostic, task_path, launch_path = paths(contract, identifier)
     for path in (marker, diagnostic, task_path, launch_path):
         workflow.guard_path(path, value)
@@ -28,7 +28,7 @@ def decision(contract, value, identifier, state_hash, *, workflow, journal):
         raise ValueError("Requirement check retry task differs from its state")
     expected = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
                 "stdin_sha256": None, "locks": task["locks"], "policy_contract": str(contract)}
-    if launch != expected:
+    if not journal.worker_launch_matches(launch, expected, launch_path, inherited_policy=value.get("_read_policy", ()), expected_sha256=value.get("_expected_contract_sha256"), live=live):
         raise ValueError("Requirement check worker launch differs from its task")
     with journal.open_regular(diagnostic) as handle:
         if not handle.read():
@@ -38,17 +38,20 @@ def decision(contract, value, identifier, state_hash, *, workflow, journal):
             "diagnostic_sha256": journal.file_sha256(diagnostic)}
 
 
-def validate(contract, value, identifier, state_hash, *, workflow, journal):
+def validate(contract, value, identifier, state_hash, *, workflow, journal, live=True):
     marker, _, _, _ = paths(contract, identifier)
     workflow.guard_path(marker, value)
     stored, _ = journal.read(marker)
-    if stored != decision(contract, value, identifier, state_hash, workflow=workflow, journal=journal):
+    if stored != decision(contract, value, identifier, state_hash, workflow=workflow, journal=journal, live=live):
         raise ValueError("Requirement check retry evidence changed")
-    status = journal.inspect(Path(contract).parent / "operations", identifier).get("status")
-    if status == "running":
-        raise BlockingIOError("Requirement check worker lock is busy")
-    if status != "absent":
-        raise ValueError("Requirement check worker is not confirmed absent")
+    if live:
+        status = journal.inspect(Path(contract).parent / "operations", identifier).get("status")
+        if status == "running":
+            raise BlockingIOError("Requirement check worker lock is busy")
+        if status != "absent":
+            raise ValueError("Requirement check worker is not confirmed absent")
+    return list(map(str, paths(contract, identifier))) + retirement.binding_paths(
+        contract, value, identifier, workflow=workflow, journal=journal)
 
 
 def record(contract, value, identifier, state_hash, *, workflow, journal):

@@ -28,15 +28,17 @@ def marker_path(contract, state_hash, number):
     return Path(contract).parent / "operations" / (identifier(state_hash, 0) + "-recovery-" + str(number) + ".json")
 
 
-def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *, workflow, journal):
+def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *, workflow, journal, live=True):
     """Revalidate one failed probe or retired launch and return its sealed files."""
     prior = identifier(state_hash, attempt)
     operations = contract.parent / "operations"
     retirement, *_ = preintent.paths(contract, prior)
     workflow.guard_path(retirement, value)
     if workflow.guarded_exists(retirement, value):
+        marker = workflow.guarded_load(retirement, value)
+        verify_live = live and isinstance(marker, dict) and "worker_lock_sha256" in marker
         paths = [Path(path) for path in preintent.validate(contract, value, repo, prior, state_hash,
-                                                            workflow=workflow, journal=journal, live=False)]
+                                                            workflow=workflow, journal=journal, live=verify_live)]
         return "preintent", paths
     paths = [operations / (prior + "-gate-task.json"), contract.parent / "telemetry" / (prior + "-start.json"),
              contract.parent / "telemetry" / (prior + "-end.json"), operations / (prior + "-intent.json"),
@@ -62,7 +64,34 @@ def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *,
             or start.get("workflow") != value["workflow"] or end.get("workflow") != value["workflow"]
             or end.get("start_sha256") != start_hash or end.get("status") != "failed"):
         raise ValueError("Preflight recovery does not bind a failed check")
-    observation = journal.inspect(operations, prior)
+    preintent.guard_inspection(contract, value, prior, workflow=workflow)
+    if live:
+        observation = journal.inspect(operations, prior)
+    else:
+        with journal.open_directory(operations) as parent:
+            observation = journal._inspect_at(parent, prior)
+    observed_intent = observation.get("intent")
+    has_identity = isinstance(observed_intent, dict) and "worker_lock_sha256" in observed_intent
+    if has_identity:
+        launch_path = operations / (prior + "-worker-request.json")
+        workflow.guard_path(launch_path, value)
+        launch = workflow.guarded_load(launch_path, value)
+        if not isinstance(launch, dict) or launch.get("worker_lock_sha256") != observed_intent["worker_lock_sha256"]:
+            raise ValueError("Preflight recovery intent does not bind its worker launch")
+        expected = {"schema_version": 1, "id": prior, "argv": task.get("argv"), "cwd": task.get("cwd"),
+                    "stdin_sha256": None, "locks": task.get("locks"), "policy_contract": str(contract)}
+        if not journal.worker_launch_matches(launch, expected, launch_path, inherited_policy=value.get("_read_policy", ()),
+                                             expected_sha256=value.get("_expected_contract_sha256"), live=live):
+            raise ValueError("Preflight recovery worker launch binding changed")
+        for suffix in ("-worker-binding.json", "-worker-lock.json"):
+            artifact = operations / (prior + suffix)
+            workflow.guard_path(artifact, value)
+            paths.append(artifact)
+        paths.append(launch_path)
+        if live:
+            observation = journal.inspect_current(operations, prior)
+    if observation.get("binding_status") == "unverified":
+        raise ValueError("Preflight recovery worker requires reconciliation")
     finished = observation.get("status") == "finished" and observation.get("result", {}).get("exit_code") == 1
     exited = observation.get("status") == "uncertain" and observation.get("process", {}).get("status") == "exited"
     if not finished and not exited:
@@ -94,6 +123,9 @@ def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *,
     checks = (entry.get("checks") if isinstance(entry, dict) and entry.get("repo") == repo
               and entry.get("group") == "preflight_checks" else None)
     declared = {item["id"] for item in value["preflight_checks"][repo]}
+    declared.update(item["id"] for item in value.get("prerequisites", [])
+                    if item.get("repo") == repo and item.get("autonomous_check") is True
+                    and not item.get("evidence_paths"))
     if not isinstance(checks, dict) or set(checks) != declared:
         raise ValueError("Preflight recovery check summary differs from its contract")
     failed = [key for key, item in checks.items() if isinstance(item, dict) and item.get("status") == "failed"]
@@ -118,7 +150,7 @@ def failure_artifacts(contract, value, repo, state_path, state_hash, attempt, *,
     return "failed-check", paths
 
 
-def decision(contract, value, repo, state_path, state_hash, number, reason, *, workflow, journal):
+def decision(contract, value, repo, state_path, state_hash, number, reason, *, workflow, journal, live=True):
     """Capture a failed check or retired launch and never certify the correction."""
     contract, state_path = Path(contract), Path(state_path)
     policy = value.get("autonomy", {})
@@ -137,11 +169,11 @@ def decision(contract, value, repo, state_path, state_hash, number, reason, *, w
         raise ValueError("Preflight recovery state changed")
     prior = identifier(state_hash, technical + number - 1)
     failure_kind, paths = failure_artifacts(contract, value, repo, state_path, state_hash,
-                                            technical + number - 1, workflow=workflow, journal=journal)
+                                            technical + number - 1, workflow=workflow, journal=journal, live=live)
     if number == 1:
         for attempt in range(technical):
             _, previous_paths = failure_artifacts(contract, value, repo, state_path, state_hash, attempt,
-                                                  workflow=workflow, journal=journal)
+                                                  workflow=workflow, journal=journal, live=live)
             paths.extend(previous_paths)
     else:
         previous = marker_path(contract, state_hash, number - 1)
@@ -165,7 +197,7 @@ def validate(contract, value, repo, state_path, state_hash, number, *, workflow,
         if not isinstance(actual, dict):
             raise ValueError("Invalid preflight recovery")
         expected = decision(contract, value, repo, state_path, state_hash, current, actual.get("reason"),
-                            workflow=workflow, journal=journal)
+                            workflow=workflow, journal=journal, live=False)
         if actual != expected:
             raise ValueError("Preflight recovery evidence changed")
         paths.extend([str(path), *actual["artifact_hashes"]])

@@ -18,7 +18,7 @@ def paths(contract, identifier):
             Path(contract).parent / "telemetry" / (identifier + "-start.json"))
 
 
-def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, agent, slice_id=None):
+def decision(contract, value, repo, identifier, state_hash, *, workflow, journal, agent, slice_id=None, live=True):
     marker, diagnostic, task_path, declaration_path, launch_path, start_path = paths(contract, identifier)
     for path in (marker, diagnostic, task_path, declaration_path, launch_path, start_path):
         workflow.guard_path(path, value)
@@ -39,7 +39,7 @@ def decision(contract, value, repo, identifier, state_hash, *, workflow, journal
                 "stdin_sha256": hashlib.sha256(task["prompt"].encode()).hexdigest(), "locks": task["locks"],
                 "policy_contract": str(contract)}
     launch, _ = journal.read(launch_path)
-    if launch != expected:
+    if not journal.worker_launch_matches(launch, expected, launch_path, inherited_policy=value.get("_read_policy", ()), expected_sha256=value.get("_expected_contract_sha256"), live=live):
         raise ValueError("Read-only agent worker launch differs from its task")
     with journal.open_regular(diagnostic) as handle:
         if not handle.read():
@@ -63,7 +63,7 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
     workflow.guard_path(marker, value)
     stored, _ = journal.read(marker)
     if stored != decision(contract, value, repo, identifier, state_hash, workflow=workflow, journal=journal, agent=agent,
-                          slice_id=slice_id):
+                          slice_id=slice_id, live=live):
         raise ValueError("Read-only agent worker retry evidence changed")
     if live:
         status = agent.inspect(Path(contract).parent / "operations", identifier).get("status")
@@ -71,3 +71,5 @@ def validate(contract, value, repo, identifier, state_hash, *, workflow, journal
             raise BlockingIOError("Read-only agent worker lock is busy")
         if status != "absent":
             raise ValueError("Read-only agent worker is not confirmed absent")
+    return list(map(str, paths(contract, identifier))) + retirement.binding_paths(
+        contract, value, identifier, workflow=workflow, journal=journal)

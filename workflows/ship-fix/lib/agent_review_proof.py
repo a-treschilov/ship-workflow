@@ -60,10 +60,9 @@ def prior_retired_paths(contract, value, repo, identifier, previous_hash, *, acc
             exists = agent.operation_journal.exists_at(directory, paths[0].name)
         if exists:
             access.guard_path(operations / (prior + "-role.json"), value)
-            retry.validate(contract, value, repo, prior, previous_hash, workflow=access,
-                           journal=agent.operation_journal, agent=agent, slice_id=slice_id,
-                           live=live and number < technical_limit)
-            sealed.extend(map(str, paths))
+            sealed.extend(retry.validate(contract, value, repo, prior, previous_hash, workflow=access,
+                                         journal=agent.operation_journal, agent=agent, slice_id=slice_id,
+                                         live=live and number < technical_limit))
         if number >= technical_limit:
             access.require(exists and final_start is not None, "Review recovery lacks a retired launch")
     return sealed

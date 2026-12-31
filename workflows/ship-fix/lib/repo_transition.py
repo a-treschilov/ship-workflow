@@ -87,6 +87,7 @@ class RepoTransitionAccess(NamedTuple):
     scope_input: Any
     slice_repair_recovery: Any
     slice_plan_gap_recovery: Any
+    slice_failed_check_recovery: Any
     slicer: Any
     source_names: Any
     stale_binding: Any
@@ -330,7 +331,8 @@ def validate_transition_evidence(context, *, access):
                     "slice_authors must equal the authors recorded by the accepted slices")
             sealed += check_slice_delivery(value, repo, gate_path)
         if (recovery_anchor and (recovery_anchor.get("slice_repair_recovery_path")
-                                 or recovery_anchor.get("slice_plan_gap_recovery_path")) and status == "pre-review-passed"):
+                                 or recovery_anchor.get("slice_plan_gap_recovery_path")
+                                 or recovery_anchor.get("slice_failed_check_recovery_path")) and status == "pre-review-passed"):
             if gate_path != recovery_anchor["slice_gate_path"]:
                 schedule = value["slice_schedules"][repo]["path"]
                 expected_gate = prepare_slice_gate(
@@ -479,7 +481,7 @@ def validate_transition_evidence(context, *, access):
     return sealed, delivery, recovery_path
 
 
-def transition(contract_path, repo, request_path, out, *, access):
+def transition(contract_path, repo, request_path, out, *, access, before_link=None):
     GateFixLineage = access.GateFixLineage
     REVIEW_FIX_BUDGET = access.REVIEW_FIX_BUDGET
     TERMINAL = access.TERMINAL
@@ -545,8 +547,19 @@ def transition(contract_path, repo, request_path, out, *, access):
     budget_limit, applied_grants = review_budget(events, contract_path, value, repo, gate_lineage=lineage)
     request = guarded_load(absolute_file(request_path, value), value)
     require(isinstance(request, dict), "Transition request must be an object")
-    require(not access.pending_slice_failed_check(contract_path, repo) or request.get("status") in access.TERMINAL,
-            "A failed-check repair reserves this repository")
+    failed_reservation = access.pending_slice_failed_check(contract_path, repo)
+    if failed_reservation and request.get("status") not in access.TERMINAL:
+        candidate_path = request.get("slice_failed_check_recovery_path")
+        require(request.get("status") == "edited-unverified" and request.get("action") == "gate-fix"
+                and isinstance(candidate_path, str), "A failed-check repair reserves this repository")
+        candidate = guarded_load(absolute_file(candidate_path, value), value)
+        require(candidate.get("previous_state") == {"path": str(events[-1][1]),
+                                                      "sha256": guarded_sha(events[-1][1], value)}
+                and candidate.get("reservation") == {"path": failed_reservation["path"],
+                                                      "sha256": failed_reservation["sha256"]}
+                and previous.get("slice_failed_check_reservation") == failed_reservation["reference"]
+                and candidate.get("authorization") == failed_reservation["reference"],
+                "Failed-check recovery differs from its reservation")
     slice_reservation = access.pending_slice_repo_recovery(contract_path, repo)
     if slice_reservation:
         recovery_path = request.get("slice_repair_recovery_path")
@@ -558,7 +571,8 @@ def transition(contract_path, repo, request_path, out, *, access):
                 and recovery.get("finding_slices") == slice_reservation["authorization"]["finding_slices"],
                 "Repository recovery differs from its reservation")
     gap_reservation = access.pending_slice_plan_gap(contract_path, repo)
-    require(not (slice_reservation and gap_reservation), "Competing slice recovery reservations")
+    require(sum(bool(item) for item in (slice_reservation, gap_reservation, failed_reservation)) <= 1,
+            "Competing slice recovery reservations")
     if gap_reservation:
         gap_path = request.get("slice_plan_gap_recovery_path")
         require(request.get("status") == "edited-unverified" and request.get("action") == "plan-gap"
@@ -580,14 +594,17 @@ def transition(contract_path, repo, request_path, out, *, access):
     sliced = inputs.sliced
     recovery_path = inputs.recovery_path
     plan_gap_recovery = bool(request.get("slice_plan_gap_recovery_path"))
+    failed_check_recovery = bool(request.get("slice_failed_check_recovery_path"))
     if recovery_path and value.get("telemetry_policy", {}).get("agent_repair_required"):
-        require(gap_reservation is not None if plan_gap_recovery else slice_reservation is not None,
+        require(failed_reservation is not None if failed_check_recovery else
+                gap_reservation is not None if plan_gap_recovery else slice_reservation is not None,
                 "Autonomous slice recovery requires a reserved repo pass")
     policy = inputs.repair_phase_required
     source_anchor = next((event for _, _, event in reversed(events)
                           if event["status"] in {"implemented", "edited-unverified"}), None)
     recovery_anchor = (source_anchor if source_anchor and
                        (source_anchor.get("slice_repair_recovery_path") or source_anchor.get("slice_plan_gap_recovery_path") or
+                        source_anchor.get("slice_failed_check_recovery_path") or
                         source_anchor.get("repo_repair_recovery_path")) else None)
     requirement_amendment_path = request.get("amendment_path")
     is_requirement_amendment = ("amendment_path" in request
@@ -640,6 +657,7 @@ def transition(contract_path, repo, request_path, out, *, access):
                 "Deferral cannot change lifecycle context")
     require("review_acceptance_path" not in request or accepting, "Unexpected acceptance path")
     require(deferring or gate_correction or valid_grant_transition or accepting or is_requirement_amendment or identity_correction or binding_recheck
+            or (before in {"implemented", "edited-unverified"} and status == "edited-unverified" and failed_check_recovery)
             or (before in {"implemented", "edited-unverified"} and status == "edited-unverified"
                 and request.get("action") == "gate-fix" and request.get("gate_repair_task_path") is not None
                 and not value.get("slice_schedules", {}).get(repo) and not value.get("from_review")
@@ -798,7 +816,8 @@ def transition(contract_path, repo, request_path, out, *, access):
     elif repo in value.get("slice_schedules", {}) and before in {"implemented", "pre-review-passed", "needs-fix", "reviewed", "gates-passed", "verified"}:
         require(set(scope) == set(previous["scope"]) or
                 (recovery_path and (value.get("telemetry_policy", {}).get("agent_repair_required") is True
-                                    or plan_gap_recovery and value.get("telemetry_policy", {}).get("agent_plan_gap_required") is True)),
+                                    or plan_gap_recovery and value.get("telemetry_policy", {}).get("agent_plan_gap_required") is True
+                                    or failed_check_recovery)),
                 "Sliced repo scope expansion requires amendment")
     changed = names.changed(initial, final)
     if not recovery_path:
@@ -988,10 +1007,12 @@ def transition(contract_path, repo, request_path, out, *, access):
         data["review_deferral_paths"] = [*previous.get("review_deferral_paths", []), deferral_path]
     data.pop("slice_repair_recovery_path", None)
     data.pop("slice_plan_gap_recovery_path", None)
+    data.pop("slice_failed_check_recovery_path", None)
     if recovery_path:
         require(dependency_scope == previous["source_scope"],
                 "Slice repair recovery requires the recorded dependency scope")
-        references, recovery_seals = (slice_plan_gap_recovery(contract_path, value, repo, events, recovery_path, source_path, final)
+        references, recovery_seals = (access.slice_failed_check_recovery(contract_path, value, repo, events, recovery_path, source_path, final)
+                                      if failed_check_recovery else slice_plan_gap_recovery(contract_path, value, repo, events, recovery_path, source_path, final)
                                       if plan_gap_recovery else slice_repair_recovery(
                                           contract_path, value, repo, events, recovery_path, source_path, final))
         if scope != previous["scope"] or scope_path != previous["scope_path"]:
@@ -1000,9 +1021,10 @@ def transition(contract_path, repo, request_path, out, *, access):
         else:
             require("scope" not in references, "Unexpected expanded recovery scope")
         require(changed <= names.keys(scope), "Changes outside touched scope; resolve ownership first")
-        data["slice_plan_gap_recovery_path" if plan_gap_recovery else "slice_repair_recovery_path"] = recovery_path
+        data["slice_failed_check_recovery_path" if failed_check_recovery else
+             "slice_plan_gap_recovery_path" if plan_gap_recovery else "slice_repair_recovery_path"] = recovery_path
         data["slice_gate_path"] = references["slice_gate"]
-        if not plan_gap_recovery:
+        if not plan_gap_recovery and not failed_check_recovery:
             data["applied_path"] = references["applied"]
         sealed += recovery_seals
     if is_grant_transition:
@@ -1151,5 +1173,5 @@ def transition(contract_path, repo, request_path, out, *, access):
             fresh(value, repo, source_path, sorted(set(scope) | set(dependency_scope)), exclusions)
     if status == "verified":
         validate_handoff_candidate(value, repo, data, access=access)
-    state.write_once(output, data, pinned=True)
+    state.write_once(output, data, pinned=True, before_link=before_link)
     return data

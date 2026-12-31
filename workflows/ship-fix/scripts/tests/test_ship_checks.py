@@ -26,6 +26,16 @@ runner_spec.loader.exec_module(runner)
 
 
 class CheckTests(unittest.TestCase):
+    def test_sanitize_uri_credentials_and_long_plain_output(self):
+        value = ("1https://user:pass@example.test _HTTPS://name:secret@host "
+                 "https://no-credentials.test " + "x" * 65536).encode()
+        result = checks.sanitize(value)
+        self.assertTrue(result.startswith("1https://[REDACTED]@example.test "
+                                          "_HTTPS://[REDACTED]@host https://no-credentials.test "))
+        self.assertNotIn("user:pass", result)
+        self.assertNotIn("name:secret", result)
+        self.assertEqual(len(result), checks.LIMIT)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["SHIP_TEST_TMPDIR"], prefix="check-runner-")
         self.addCleanup(self.temp.cleanup)

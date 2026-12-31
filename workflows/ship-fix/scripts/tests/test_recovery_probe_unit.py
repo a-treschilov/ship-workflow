@@ -60,7 +60,7 @@ class RecoveryProbeTests(unittest.TestCase):
         journal = SimpleNamespace(autonomous_deadline=Mock(return_value=deadline),
             publish=Mock(side_effect=lambda path, data, **_: files.update({str(path): data})),
             read=Mock(side_effect=lambda path: (files[str(path)], "hash")),
-            inspect=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
+            inspect_current=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
             start_worker=Mock(side_effect=[RuntimeError("controller stopped"), None]))
         gates = SimpleNamespace(workflow=workflow, journal=journal, runtime=SimpleNamespace(guard=Mock()))
 
@@ -70,7 +70,7 @@ class RecoveryProbeTests(unittest.TestCase):
                 return now - timedelta(seconds=20)
 
         args = ("/run/contract.json", "api", "/run/api/state.json", phase, "check", "before")
-        with patch.object(probe, "gates_module", return_value=gates):
+        with patch.object(probe, "gates_module", return_value=gates), patch.object(probe, "ensure_history_lock"):
             with patch.object(probe, "datetime", Earlier), self.assertRaisesRegex(RuntimeError, "controller stopped"):
                 probe.observe(*args)
             result = probe.observe(*args)
@@ -93,7 +93,7 @@ class RecoveryProbeTests(unittest.TestCase):
         journal = SimpleNamespace(autonomous_deadline=Mock(side_effect=[None, now + timedelta(hours=1)]),
             publish=Mock(side_effect=lambda path, data, **_: files.update({str(path): data})),
             read=Mock(side_effect=lambda path: (files[str(path)], "hash")),
-            inspect=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
+            inspect_current=Mock(return_value={"status": "absent"}), parse_deadline=Mock(side_effect=datetime.fromisoformat),
             start_worker=Mock(side_effect=RuntimeError("controller stopped")))
         gates = SimpleNamespace(workflow=workflow, journal=journal, runtime=SimpleNamespace(guard=Mock()))
 
@@ -103,7 +103,7 @@ class RecoveryProbeTests(unittest.TestCase):
                 return now - timedelta(seconds=20)
 
         args = ("/run/contract.json", "api", "/run/api/state.json", phase, "check", "before")
-        with patch.object(probe, "gates_module", return_value=gates):
+        with patch.object(probe, "gates_module", return_value=gates), patch.object(probe, "ensure_history_lock"):
             with patch.object(probe, "datetime", Earlier), self.assertRaisesRegex(RuntimeError, "controller stopped"):
                 probe.observe(*args)
             saved = dict(next(iter(files.values())))

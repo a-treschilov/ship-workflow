@@ -37,13 +37,15 @@ def select_attempt(project, contract, value, repo, slice_id, base):
         runtime.guard(contract, [end_path, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, slice_id, identifier, workflow=workflow,
-                                   journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, slice_id, identifier, workflow=workflow,
+                                                         journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if technical_used >= limit:
                 return identifier, number, {"status": "blocked", "phase_id": identifier,
                     "reason": "Slice implementation technical retries exhausted", "failure": "pre-intent",
+                    "diagnostic_path": str(preintent.paths(contract, identifier)[1]),
+                    "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
                     "technical_retries_used": technical_used, "technical_retries_limit": limit,
                     "scope_reconciliation_retries_used": scope_used, "scope_reconciliation_retries_limit": scope_limit}
             technical_used += 1
@@ -279,7 +281,11 @@ def advance(project_root, contract_path, repo, slice_id, host, executable, *, ve
                 raise
             return {"status": "running", "phase_id": identifier}
         if observed["status"] in {"running", "uncertain"}:
-            return {"status": observed["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observed.get("binding_status") == "unverified"
+                               and observed["status"] == "uncertain" else observed["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observed["binding_reason"], "observation": observed}
+                       if observed.get("binding_status") == "unverified" else {})}
         scope_failed = False
         try:
             implementation.artifact_helper(project, "--task", task, "scope-check")
@@ -294,11 +300,13 @@ def advance(project_root, contract_path, repo, slice_id, host, executable, *, ve
                 raise ValueError("Slice author did not finish")
             matrix, draft = implementation.handoff_paths(contract, evidence, handoff)
             checkpoint = evidence.parent / "checkpoint.json"
-            implementation.publish_once(contract, checkpoint, implementation.response.checkpoint(
-                identifier, observed["agent"]["session_id"], matrix, draft, task, hash_file=journal.file_sha256))
-            outcome = "passed"
+            checkpoint_value = implementation.response.checkpoint(
+                identifier, observed["agent"]["session_id"], matrix, draft, task, hash_file=journal.file_sha256)
         except (ValueError, KeyError, TypeError, OSError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         recorded = phase.finish(project, contract, identifier, status=outcome,
                                 checkpoint_path=str(checkpoint) if outcome == "passed" else None)
         if recorded["status"] != "recorded":

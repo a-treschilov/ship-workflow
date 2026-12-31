@@ -1,6 +1,9 @@
 """Exercise read-only reviewer results through existing lifecycle validators."""
 
 import importlib.util
+import fcntl
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -54,6 +57,173 @@ class AgentReviewTests(LifecycleFixture, unittest.TestCase):
             '{"type":"item.completed","item":{"type":"agent_message","text":answer}},'
             '{"type":"turn.completed","usage":{}}]: print(json.dumps(e))\n')
         self.executable.chmod(0o755)
+
+    def test_record_evidence_child_keeps_inherited_exclusion(self):
+        private = self.repo.resolve() / "private"
+        private.mkdir()
+        source = private / "evidence.json"
+        source.write_text('{}')
+        output = self.run / "evidence.json"
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        expected = workflow.sha(self.contract)
+        with review.agent.runtime_access.state.controller_binding.scope(self.contract, policy, expected):
+            with self.assertRaisesRegex(ValueError, "read_excludes"):
+                review.record_evidence(self.project, self.contract, "api", source, output)
+        self.assertFalse(output.exists())
+
+    def test_read_only_phase_observation_does_not_restore_removed_end(self):
+        self.ready()
+        self.implement()
+        body = json.loads(Path(self.review()).read_text())
+        self.dispatch({"review": body, "static_evidence": []})
+        end = self.run / "telemetry" / "review-agent-1-end.json"
+        original_read = phase.journal.read
+        removed = False
+        def remove_after_read(path, *args, **kwargs):
+            nonlocal removed
+            result = original_read(path, *args, **kwargs)
+            if Path(path) == end and not removed:
+                removed = True
+                end.unlink()
+            return result
+        with patch.object(phase.journal, "read", side_effect=remove_after_read), \
+             patch.object(phase, "helper", side_effect=AssertionError("unexpected phase publication")):
+            with self.assertRaises((FileNotFoundError, ValueError)):
+                phase.finish(self.project, self.contract, "review-agent-1", status="passed", require_existing=True)
+        self.assertTrue(removed)
+        self.assertFalse(end.exists())
+
+    def test_read_only_phase_observation_rejects_replaced_end(self):
+        self.ready()
+        self.implement()
+        body = json.loads(Path(self.review()).read_text())
+        self.dispatch({"review": body, "static_evidence": []})
+        end = self.run / "telemetry" / "review-agent-1-end.json"
+        original_read = phase.journal.read
+        changed = False
+        def change_after_read(path, *args, **kwargs):
+            nonlocal changed
+            result = original_read(path, *args, **kwargs)
+            if Path(path) == end and not changed:
+                changed = True
+                end.write_bytes(end.read_bytes() + b" ")
+            return result
+        with patch.object(phase.journal, "read", side_effect=change_after_read), \
+             patch.object(phase, "helper", side_effect=AssertionError("unexpected phase publication")):
+            with self.assertRaisesRegex(ValueError, "changed during observation"):
+                phase.finish(self.project, self.contract, "review-agent-1", status="passed", require_existing=True)
+        self.assertTrue(changed)
+
+    def test_reviewer_dispatch_callback_precedes_worker_creation(self):
+        self.ready()
+        self.implement()
+        captured = []
+        def interrupted(identifier):
+            captured.append(identifier)
+            raise RuntimeError("simulated controller interruption")
+        with patch.object(autonomous_review.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            with self.assertRaisesRegex(RuntimeError, "controller interruption"):
+                autonomous_review.advance(self.project, self.contract, "api", "codex", str(self.executable),
+                                          before_dispatch=interrupted)
+        self.assertEqual(1, len(captured))
+        self.assertFalse((self.run / "operations" / (captured[0] + "-task.json")).exists())
+
+    def test_observe_reviewer_rejoins_original_worker_without_dispatch(self):
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                              "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                              "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                              "technical_retries": 3, "deadline_seconds": 86400}
+        self.save("contract.json", self.c)
+        started = datetime.now(timezone.utc) - timedelta(minutes=1)
+        run_path = self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix",
+            "repos": ["api"], "started_at": started.isoformat(), "description": "Fix the original scenario"})
+        self.save("operations/scheduler-start.json", {"schema_version": 1, "run_id": self.run.name,
+            "contract_path": self.contract, "contract_sha256": workflow.sha(self.contract),
+            "run_sha256": workflow.sha(run_path), "started_at": started.isoformat(),
+            "deadline_at": (started + timedelta(days=1)).isoformat()})
+        self.ready()
+        self.implement()
+        body = json.loads(Path(self.review()).read_text())
+        self.response.write_text(json.dumps({"review": body, "static_evidence": []}))
+        marker, release = self.root / "review-started", self.root / "review-release"
+        self.addCleanup(lambda: release.touch())
+        script = self.executable.read_text().replace('sys.stdin.read()\n',
+            'sys.stdin.read()\nimport time\npathlib.Path(' + repr(str(marker)) + ').touch()\n'
+            'while not pathlib.Path(' + repr(str(release)) + ').exists(): time.sleep(.02)\n')
+        self.executable.write_text(script)
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        binding = workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract))
+        with binding:
+            identifier = autonomous_review.advance(*args)["phase_id"]
+        limit = time.monotonic() + 60
+        while not marker.exists() and time.monotonic() < limit:
+            time.sleep(.05)
+        self.assertTrue(marker.exists())
+        binding = workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract))
+        with binding, patch.object(autonomous_review.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            with (self.run / "operations" / "review-step.lock").open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy = autonomous_review.advance(*args, enforce_deadline=True)
+                self.assertEqual("uncertain", busy["status"], busy)
+                self.assertTrue(busy["reconciliation_required"])
+                self.assertIn("busy", busy["reason"])
+            observed = autonomous_review.advance(*args, observe_phase_id=identifier)
+            self.assertEqual("running", observed["status"], observed)
+            with patch.object(autonomous_review.phase.agent_operation, "inspect", return_value={"status": "absent"}):
+                absent = autonomous_review.advance(*args, observe_phase_id=identifier)
+            self.assertEqual("uncertain", absent["status"], absent)
+            unverified = {"status": "running", "binding_status": "unverified", "binding_reason": "binding changed"}
+            with patch.object(autonomous_review.phase.agent_operation, "inspect", return_value=unverified):
+                refused = autonomous_review.advance(*args, observe_phase_id=identifier)
+            self.assertEqual("uncertain", refused["status"], refused)
+            self.assertTrue(refused["reconciliation_required"])
+            release.touch()
+            limit = time.monotonic() + 90
+            while time.monotonic() < limit:
+                operation = autonomous_review.phase.agent_operation.inspect(self.run / "operations", identifier)
+                if operation["status"] == "result":
+                    break
+                time.sleep(.05)
+            self.assertEqual("result", operation["status"], operation)
+            original_publish = autonomous_review.review.journal.publish
+            class ExpiredClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(days=2)
+            def expire_review(path, value, **kwargs):
+                if path.name == "review-draft.json":
+                    callback = kwargs["before_link"]
+                    def expire():
+                        with patch.object(autonomous_review, "datetime", ExpiredClock):
+                            callback()
+                    kwargs["before_link"] = expire
+                return original_publish(path, value, **kwargs)
+            with patch.object(autonomous_review.review.journal, "publish", side_effect=expire_review):
+                with self.assertRaisesRegex(TimeoutError, "deadline"):
+                    autonomous_review.advance(*args, enforce_deadline=True)
+            self.assertFalse((self.run / "reviews" / "api" / identifier / "review-draft.json").exists())
+            while time.monotonic() < limit:
+                observed = autonomous_review.advance(*args, observe_phase_id=identifier)
+                if observed["status"] not in {"running", "uncertain"}:
+                    break
+                time.sleep(.05)
+        self.assertEqual("reviewed", observed["status"], observed)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        self.assertEqual(1, len(list((self.run / "operations").glob("*-task.json"))))
+
+    def test_missing_reviewer_executable_after_preparation_does_not_record_dispatch(self):
+        self.ready()
+        self.implement()
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        with patch.object(autonomous_review.phase.agent_operation, "prepare", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                autonomous_review.advance(*args)
+        state = workflow.history(self.run / "api")[-1][1]
+        identifier = "auto-review-" + workflow.sha(state)
+        self.assertTrue((self.run / "operations" / (identifier + "-dispatch.json")).exists())
+        self.executable.unlink()
+        with self.assertRaises(FileNotFoundError):
+            autonomous_review.advance(*args, before_dispatch=lambda _: self.fail("dispatch recorded"))
 
     def dispatch(self, envelope):
         self.response.write_text(envelope if isinstance(envelope, str) else json.dumps(envelope))
@@ -286,6 +456,25 @@ class AgentReviewTests(LifecycleFixture, unittest.TestCase):
 
 
     def test_static_inspection_is_bound_to_disposition_and_source(self):
+        self.exercise_static_inspection(guarded=False)
+
+    def test_static_inspection_preserves_deadline_and_controller_binding(self):
+        self.exercise_static_inspection(guarded=True)
+
+    def exercise_static_inspection(self, *, guarded):
+        if guarded:
+            self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+                                  "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8,
+                                  "slice_review_fix_limit": 5, "gate_fix_limit": 3,
+                                  "technical_retries": 3, "deadline_seconds": 86400}
+            self.save("contract.json", self.c)
+            started = datetime.now(timezone.utc) - timedelta(minutes=1)
+            run_path = self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix",
+                "repos": ["api"], "started_at": started.isoformat(), "description": "Fix the original scenario"})
+            self.save("operations/scheduler-start.json", {"schema_version": 1, "run_id": self.run.name,
+                "contract_path": self.contract, "contract_sha256": workflow.sha(self.contract),
+                "run_sha256": workflow.sha(run_path), "started_at": started.isoformat(),
+                "deadline_at": (started + timedelta(days=1)).isoformat()})
         self.ready()
         self.implement()
         finding = {"id": "api-1", "file": "source.txt", "line": 1, "severity": "Warning", "status": "new",
@@ -306,11 +495,35 @@ class AgentReviewTests(LifecycleFixture, unittest.TestCase):
         disposition = {"id": "api-1", "status": "resolved", "reason": "source now handles the case",
                        "evidence_paths": ["evidence:inspection-1"]}
         body = json.loads(Path(self.review(dispositions=[disposition])).read_text())
-        self.dispatch({"review": body, "static_evidence": [{"id": "inspection-1", "finding_id": "api-1",
-                      "assertion": "source handles the original case", "sites": ["source.txt:1"],
-                      "environment": "source inspection", "data_scope": "original case"}]})
-        result = review.materialize(self.project, self.contract, "review-agent-1")
-        self.assertEqual(result, review.materialize(self.project, self.contract, "review-agent-1"))
+        binding = (workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract))
+                   if guarded else nullcontext())
+        with binding:
+            self.dispatch({"review": body, "static_evidence": [{"id": "inspection-1", "finding_id": "api-1",
+                          "assertion": "source handles the original case", "sites": ["source.txt:1"],
+                          "environment": "source inspection", "data_scope": "original case"}]})
+            options = ({"before_link": lambda: None, "lock_deadline": (started + timedelta(days=1)).isoformat()}
+                       if guarded else {})
+            if guarded:
+                run_file = self.run / "run.json"
+                scheduler_file = self.run / "operations" / "scheduler-start.json"
+                original_run, original_scheduler = run_file.read_bytes(), scheduler_file.read_bytes()
+                expired_start = started - timedelta(days=2)
+                run_data = json.loads(original_run)
+                scheduler_data = json.loads(original_scheduler)
+                try:
+                    run_data["started_at"] = expired_start.isoformat()
+                    run_file.write_text(json.dumps(run_data))
+                    scheduler_data.update(started_at=expired_start.isoformat(), run_sha256=workflow.sha(run_file),
+                                          deadline_at=(expired_start + timedelta(days=1)).isoformat())
+                    scheduler_file.write_text(json.dumps(scheduler_data))
+                    with self.assertRaisesRegex(ValueError, "deadline"):
+                        review.materialize(self.project, self.contract, "review-agent-1", **options)
+                    self.assertFalse((self.run / "reviews/api/review-agent-1/evidence-inspection-1.json").exists())
+                finally:
+                    run_file.write_bytes(original_run)
+                    scheduler_file.write_bytes(original_scheduler)
+            result = review.materialize(self.project, self.contract, "review-agent-1", **options)
+            self.assertEqual(result, review.materialize(self.project, self.contract, "review-agent-1", **options))
         saved = json.loads(Path(result["review_path"]).read_text())
         evidence = Path(saved["dispositions"][0]["evidence_paths"][0])
         self.assertTrue(evidence.is_file())

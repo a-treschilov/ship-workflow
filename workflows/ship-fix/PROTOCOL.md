@@ -125,6 +125,18 @@ A changed plan for the same request does not create another bootstrap; the origi
 `ship_run.py auto-status --bootstrap-dir DIR --repositories JSON --read-policy JSON` observes an existing
 bootstrap without rereading the plan or restarting work. The supplied repositories and read policy must match
 the original bootstrap. It reports an interrupted preparation distinctly from an active process.
+When the active host independently retained the selected contract path and SHA-256, it may also pass both
+`--target-contract CONTRACT_PATH` and `--target-sha256 CONTRACT_SHA256`. The receipt and observed controller
+must match that selection before the contract is opened for diagnosis. Supplying only one is invalid. These
+arguments do not establish the original policy or authorize recovery; the host must retain those inputs separately
+and apply the helper-loading limitations below.
+`start` also returns `controller_config_sha256` for the exact saved controller configuration. An active host must
+independently retain that value with the original contract path, contract hash, repositories and read policy. A
+verified bootstrap start response can expose the same value as `controller_config_sha256` with source
+`bootstrap-response`; the host must first validate its original target receipt and retain the value itself. Passing
+`--controller-config-sha256 CONFIG_SHA256` together with the original target fields lets `auto-status` reobserve a
+sealed failed empirical preflight or an unavailable dependency of a failed repository check under its original
+binding. Without all retained inputs it remains uncertain.
 If a detached bootstrap worker fails before recording an operation, a repeated identical `auto` request may
 retire that attempt under its operation lock and retry within the existing four-attempt and deadline limits.
 The retirement binds the frozen configuration, actual launch request and diagnostic; it cannot restart an
@@ -135,6 +147,35 @@ Status does not itself retire or retry the worker.
 A completed fix is revalidated against its certificate, current source and sealed history before reporting it.
 A bootstrap process that exits unsuccessfully after its operation started may already have launched a controller.
 It remains uncertain until its effects are reconciled; do not start another bootstrap attempt solely from that exit.
+New bootstraps record a request-bound target receipt in their captured output after preparing or adopting a run
+and before controller control. After a confirmed worker exit, a complete, authenticated receipt can identify the
+selected contract even when the final response is missing; the controller is then independently observed. The
+receipt itself does not prove a controller started or completed. Changed contracts, conflicting or incomplete
+evidence require reconciliation. Historical bootstraps without a receipt retain their original response format.
+An adopted contract must retain the bootstrap request's read exclusions before controller control is attempted.
+During autonomous setup, the supervising controller passes its selected contract hash and inherited read policy
+privately to lifecycle helpers. The helpers apply that policy to nested validation and recheck the selected hash
+before publishing setup or transition evidence. A failed binding does not authorize another run or operation.
+The controller also carries its binding through the current scheduler step, lifecycle and artifact helpers it
+invokes, and the request pipe of a newly dispatched operation worker. A new bound worker has an immutable
+`<operation>-worker-binding.json`, recording the contract path and hash and a digest of the complete binding.
+For a validated autonomous check or scenario task, the worker also passes the binding privately to the installed
+check runner. The runner closes that handoff before starting a declared command and forwards the binding to its
+evidence helper; the handoff does not change the command's stdin.
+The handoff is bounded. A new bound check intent requires a confirmation tied to that intent and the binding,
+published before the runner receives the end of the handoff stream. If transfer or confirmation fails, the worker
+stops the observed process group and leaves the operation for reconciliation, recording a diagnostic when possible.
+Neither a failed handoff nor a missing confirmation proves that the recipient performed no work.
+New bound requests and intents reference that record; historical requests and results retain their original format.
+A new bound empirical preflight also retains the original operation lock with a hard-link anchor and an immutable
+`<operation>-worker-lock.json`. The worker request and intent both bind that record's SHA-256. A missing, partial or
+replaced identity requires reconciliation; a free replacement lock does not prove that the original worker exited.
+Its terminal result and retirement are published only after the retained lock is revalidated. Historical workers
+are never retroactively assigned this identity and retain their original audit format. Bound preflight dispatch
+conservatively refuses excluded descendants of either helper tree until the full import graph can be guarded.
+A concurrent start waits for request publication and compares the recorded binding before joining. A historical
+worker without the record remains observable but cannot be assumed to have run under a later binding. A worker
+without a reliable result must still be reconciled before any retry.
 Confirmed pre-intent launch failures remain eligible for the bounded retry described above. The bootstrap does not
 yet cover every lifecycle stage.
 When a detached controller step raises an unexpected exception, it records a chained, immutable diagnostic under
@@ -207,6 +248,17 @@ validates and seals that binding. This mechanical preparation is not semantic pl
 For a prepared autonomy contract, `ship_run.py start --contract ABSOLUTE_CONTRACT --host codex|claude
 --executable ABSOLUTE_HOST` starts its detached controller. `status`, `stop` and `resume` take `--contract`;
 resume uses the original saved configuration. Invoke each as a standalone helper command from the project root.
+The saved configuration does not carry a separately supplied inherited read policy. Unbound `start`, `status`,
+`stop`, `resume`, `recover` and legacy `recover-preflight` can open the contract before checking its saved hash;
+if its path has been
+retargeted, this can read a file excluded by the original policy. When a separate inherited policy applies,
+do not use these direct commands until the original policy and contract identity can be enforced before reads;
+retain the same run and use only observations permitted by that policy. Bound `status`, `resume`, `recover` and `recover-preflight`
+accept the original `--contract-sha256`, `--controller-config-sha256`, `--repositories` and `--read-policy` together;
+partial bindings are rejected. `auto-status` and these bound commands guard their helper trees before loading them,
+but Python opens `ship_run.py` before those checks. The host must enforce the original policy before invoking the
+entry point itself. A guarded path does not prevent an uncooperative writer replacing it between syscalls; the host
+must provide a trusted operations namespace. These limitations do not authorize a new run.
 A stop request leaves separately guarded operations running for reconciliation. An independent supervisor guard
 terminates a stuck controller and its synchronous helper process group on stop, controller interruption or the
 bound autonomous deadline; a separate in-group anchor preserves the group identity and the guard lock remains held
@@ -278,10 +330,16 @@ Its `implemented` request supplies `implementation_phase_id`, `implementation_ta
 `implementation_capsule_path`. The transition binds the actual author response, ready-state source observation,
 matrix, artifact task, original run metadata, named capsule and operation evidence; the phase end seals an implementation checkpoint
 with the observed author and hashes of the matrix, capsule draft and artifact task. Historical audit rechecks those seals.
+If checkpoint publication fails, preserve the observed operation for reconciliation; do not record the publication
+failure as a blocked author handoff or start another author.
 For supported sequential slices, `agent_slice_implementation_required` additionally binds each slice author to the
 ready state, approved schedule, initial inventory, accepted predecessors, scoped task and recorded operation. The
 slice transition and historical audit verify its handoff, capsule and first-touch source. The controller runs each
 slice's pre-review checks and independent review, accepts clean slices and constructs a sealed integration gate.
+The same checkpoint publication rule applies to a slice author: reconcile its existing operation without closing
+its phase as a blocked handoff or starting another author.
+It also applies to repository and slice review-fix and gate-fix authors; an incomplete checkpoint
+publication cannot consume a new repair attempt or replace their observed operation.
 The derived whole-repository matrix marks criteria unverified until the independent checker verifies them.
 Technical failures, reported interruptions and a completed initial author's handoff with paths outside its
 assigned evidence location may be retried within `autonomy.technical_retries` after a locked
@@ -289,6 +347,10 @@ scope check and a source snapshot, including when the author left prepared parti
 the preceding recorded snapshot and binds that decision to its phase; audit checks the full attempt chain and
 seals it in the implemented state. Path classification uses the recorded response without opening its invalid
 paths; a prior scope-reconciliation decision retains its original category. An explicit author blocker is not silently retried.
+A completed handoff is classified as a scope-reconciliation failure only after a read-only observation confirms
+unregistered paths against the bound starting inventory. An invalid or unavailable scope observation remains a
+blocker rather than consuming or reporting exhaustion of that budget. Bound status rechecks the same evidence without
+creating or changing scope records and reports the confirmed paths and inventory.
 An initial author launch that failed before recording intent may consume a technical retry only after the operation
 is confirmed absent under its lock and the recorded source is rechecked under the repository locks. The retired
 launch, task, phase, role and diagnostic remain bound to the retry and sealed into the eventual implemented state;
@@ -327,7 +389,9 @@ For new non-Git inventory contracts, the controller can also record a full scope
 unregistered in-scope repair edits. It binds that report to the prior attempt, unchanged initial inventory and
 checkpoint, and rechecks the full source before the retry and after repository locks. The author inspects each
 change and uses `adopt-edit` only for recognized work; unfamiliar work remains untouched and is reported as a
-blocker. A successful handoff seals each required adoption and its original baseline. Completed handoffs requiring
+blocker. A failure while publishing the reconciliation observation preserves the existing operation and any
+already published report for reobservation; it is not evidence that the observation was invalid.
+A successful handoff seals each required adoption and its original baseline. Completed handoffs requiring
 scope reconciliation consume `scope_reconciliation_retries`; technical failures consume `technical_retries`,
 even when they also require reconciliation. Unknown check results, unresolved ownership, exhausted budgets and
 unavailable author sessions remain blockers; they do not justify inventing evidence or changing unrelated files.
@@ -383,6 +447,9 @@ sealed into the repair history; a live or uncertain worker cannot be replaced.
 An unstarted slice gate-repair launch follows the same locked retirement and technical-retry rule. Its replacement
 keeps the original gate reservation and failed-check evidence, original slice author and any partial or
 scope-reconciliation history; it does not consume another gate-fix attempt. Historical audit seals each launch.
+If the technical budget is exhausted after a retired pre-intent slice author, slice repair, slice gate repair or
+repository review-repair launch, the controller reports the worker diagnostic path, retirement record and
+supporting evidence paths with the used and remaining technical budget. These paths do not authorize a retry.
 An unstarted sliced plan-gap author is retired only after the scoped and full repository source still match its
 phase-start observations. Its replacement preserves the authorized checkpoint, assessment, original author and
 any earlier partial or scope-reconciliation attempts, and consumes a technical retry within the reserved pass.
@@ -444,8 +511,40 @@ including its stage, repository, slice, phase, reason, evidence references, reco
 and next action. Missing data remains null or absent. A running controller's diagnosis describes its last recorded
 result and recommends observation. A live or unconfirmed operation takes precedence over a recorded recovery hint;
 if its current record cannot be inspected, inspect the evidence before choosing recovery or resume. The original
-status fields remain available. An unavailable budget audit also requires evidence inspection before resuming;
-running operations still require observation and that error alone does not change a completed result's `none` action.
+status fields remain available. When a bootstrap response conflicts with an independently observed controller,
+diagnosis retains the conflict reason while projecting the controller's available stage, repository, operation,
+budgets and evidence. When several records carry partial context, the main scope and its recorded counters come
+from the most complete single record (ties favor the deeper record); `recorded_contexts` preserves the separate
+records, their counters and phase evidence, with layer zero identifying the outer result. `operation_source`
+distinguishes bootstrap and controller operations; a bootstrap ID is not inspected in the controller's operations
+directory. These counters are observations, not
+an independent budget audit. A recorded or audited review budget includes its reservation, historical use and
+cumulative use when those counters are available; a valid remaining count already accounts for a reservation.
+Inconsistent used, reserved and remaining counters are omitted; an inconsistent audited budget requires evidence
+inspection before choosing a new action.
+An active direct or dependency observation is also shown in `active_operations`
+with its originating layer and scope. Active unresolved bootstrap attempts and their observed controllers retain
+the originating bootstrap operation. A stopped or interrupted controller still requires observation while an
+operation is unconfirmed. A stale operation observation may be replaced by a current finished result only after
+the original controller binding is verified. Missing, unbound or uncertain-exit evidence requires inspection;
+separate bootstrap observations remain separately recorded until their controller identity is independently joined. If a
+recorded `completed` status conflicts with an unconfirmed operation, the result reports `uncertain`, retains
+`recorded_status: completed` and requires reconciliation. A bound, confirmed result may clear only its own stale
+observation; a different live or unverified operation keeps the result uncertain. An exited process with an
+unconfirmed result is retained in `uncertain_operations`; when a current inspection establishes that the process
+ended, `ended_operations` records that observation without presenting the outcome as settled.
+If completion revalidation instead reports an archive blocker, diagnosis keeps the archive as the current stage
+and separately observes the earlier phase. It clears that phase only against its original controller binding;
+when no safe observation is available, the earlier phase remains unverified. A fallback that cannot load the
+diagnosis helpers retains the recorded evidence and does not perform that observation. Current journal observations
+of live work are also retained in `inspected_live_operations`, so settling a different recorded operation cannot
+hide them.
+An unavailable budget or deadline audit requires evidence inspection; a recorded completion remains uncertain
+until that audit is available. Running operations still require observation. For `auto-status`, controller
+observation and budget diagnosis must use the same selected contract
+bytes and the caller's inherited read policy, including for historical bootstrap responses without a receipt.
+If the binding changes or a completed result's budget or deadline audit fails, report it as uncertain and require
+evidence inspection; do not select a replacement contract for diagnosis after an observation error.
 An expired or invalid recorded deadline requires evidence inspection instead of starting, resuming or requesting a
 new recovery. A live or unconfirmed operation remains an observation, and a completed result remains complete.
 The diagnosis identifies a deadline recovered from the original scheduler binding or, before binding, the run
@@ -457,6 +556,13 @@ requires inspection; a live or unconfirmed operation continues to require observ
 If any recovery request remains unresolved, the diagnosis identifies its request and after-observation operation.
 It recommends observation while that operation is live or unconfirmed. Otherwise it recommends inspecting the
 request before resuming or starting recovery for another blocker; a matching request can be rejoined with `recover`.
+While the recovery history lock is held by a writer, diagnosis reports that the recovery budget is being updated
+and recommends observation. A recorded completion is uncertain until that observation can be audited. Status
+does not create the lock when inspecting an older run. A before-observation from an older run can precede this
+lock. If an existing lock or anchor cannot be verified, or recorded recovery history has lost its lock, status makes
+a read-only attempt to identify pending probes, reports unknown exact budget usage and recommends observation while
+work might still be live.
+The unlocked scan cannot establish that an operation has stopped or that no request was published.
 Concurrent `auto` or `resume` requests that encounter the controller's control lock rejoin its live status. If the
 other request has not yet made a live status observable, the response is `uncertain` with the last result; inspect
 status again instead of starting another controller.
@@ -467,13 +573,21 @@ review's source state and original executable; a busy lock or changed source mak
 The live observation is diagnostic only: it is not itself an immutable recovery record, does not establish that the
 executable caused the launch failure and does not authorize a retry.
 If the bootstrap worker result is missing after its process group has exited, the controller validates the recorded
-stdout and stderr hashes and reads a complete JSON response. A recovered response that names a controller is
-reconciled against that controller. A response without a controller remains diagnostic when the process exit code
-is unavailable. An incomplete response is uncertain because the bootstrap may already have started a controller;
-inspect the evidence to reconcile it. This uncertainty cannot authorize another bootstrap operation.
+stdout and stderr hashes. A complete legacy response naming a controller or a complete request-bound target receipt
+is reconciled against that controller. A response without a controller remains diagnostic when the process exit code
+is unavailable. Without a valid locator, incomplete output is uncertain because the bootstrap may already have
+started a controller; inspect the evidence to reconcile it. This uncertainty cannot authorize another bootstrap operation.
 An existing controller may resume while its saved host executable is unavailable so that it can reconcile an
 already-dispatched operation. A new agent dispatch checks that executable before publishing its phase; if it is
 unavailable, the controller reports a blocker without consuming an exception retry.
+That blocker reports the selected executable path and its observed unavailable condition; it does not by itself
+authorize recovery or establish that a previously dispatched operation has stopped.
+If there is no recorded pre-intent retirement for that author or reviewer, the supported host-recovery path cannot
+bind the correction to an exhausted launch. Keep the existing run and require evidence reconciliation; correcting
+the executable alone does not authorize a new dispatch.
+Before dispatching an initial whole-repository author or reviewer, the supervisor records the selected phase, repository and
+original deadline as an uncertain observation. An interrupted dispatch keeps that record for reconciliation;
+it does not authorize another worker or reset a retry budget.
 
 Make a concrete correction within the user's request and existing permissions when one is available: for example,
 repair a local environment or configuration problem, or use the recorded author's supported lifecycle repair path
@@ -484,7 +598,21 @@ or modify the installed workflow during an active run. Existing permissions and 
 After a correction has actually changed the blocking condition, check the controller and worker status; while a
 worker is live or uncertain, rejoin it rather than dispatching a replacement. Once the controller is stopped, use
 `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract CONTRACT_PATH` as a standalone
-helper invocation and observe the same run. For a bootstrap interruption before the controller exists, repeat the
+helper invocation only when the diagnosed next action permits it and the direct-command limitations above do not
+apply. An orderly stopped integrated-slice attribution observation can be resumed with the bound `resume` inputs
+when the original policy has no read exclusions and the original deadline is valid. The controller re-observes the
+same operation without dispatching a replacement; an interrupted dispatch or ambiguous operation requires
+reconciliation.
+Bound `resume` can reobserve a stopped or interrupted initial whole-repository author or reviewer operation under the
+original selection and deadline. It observes the selected operation without dispatching a replacement, and
+revalidates a confirmed handoff before selecting another lifecycle step. Missing or unverified operation evidence
+remains uncertain and does not authorize another worker. A confirmed technical author or reviewer failure can advance
+to an authorized retry within the original technical budget; an author retry rechecks its source and original baseline.
+An exhausted budget is reported with the recorded evidence.
+A bound `recover` can also record a corrected initial-author or reviewer executable after an exhausted, verified
+pre-intent retirement; bound `resume` revalidates the original retirement and available correction before
+continuing the same implementation or review.
+Observe the same run. For a bootstrap interruption before the controller exists, repeat the
 identical `auto` request only when its recorded
 state permits rejoining. Follow every resulting review, gate and independent assessment; the correction is not proof.
 If the same blocker recurs without a new actionable cause or there is no permitted correction, stop retrying and
@@ -493,14 +621,23 @@ repeatedly merely to reset a timeout or spend an exhausted retry budget.
 
 When a preflight check still fails or its worker is confirmed unstarted after its technical retries, and the contract has a remaining
 `preflight_recovery_retries` allowance, an active host agent that has corrected the environment may first record
-the correction with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover-preflight --contract CONTRACT_PATH --repo REPO --reason CORRECTION`.
-Then resume the same controller. Each recovery consumes one separately authorized allowance and binds the failed
+the correction with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover-preflight --contract CONTRACT_PATH --repo REPO --reason CORRECTION --contract-sha256 CONTRACT_SHA256 --controller-config-sha256 CONFIG_SHA256 --repositories REPOSITORIES_JSON --read-policy READ_POLICY_JSON`.
+For a historical operation without controller evidence, the legacy form without the four binding options remains
+available. If controller evidence exists, that legacy form requires reconciliation instead of bypassing controller
+and stop checks. A bound request holds the original control, controller and guard locks, refuses a stop request or
+busy gate, and revalidates the selected operation, repository state and deadline at marker publication. Concurrent
+matching requests rejoin the existing marker while the subsequent recheck is confirmed absent; a live or unconfirmed
+recheck requires observation. Legacy requests also serialize against controller start. Lock identities are checked
+after publication while their original descriptors remain held; an uncertain publication must be inspected rather
+than repeated.
+Resume the same controller with `python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract CONTRACT_PATH --contract-sha256 CONTRACT_SHA256 --controller-config-sha256 CONFIG_SHA256 --repositories REPOSITORIES_JSON --read-policy READ_POLICY_JSON`. Bound resume revalidates the original operation and recorded correction before dispatch. Direct resume cannot revalidate a bound worker observation and requires reconciliation.
+Each recovery consumes one separately authorized allowance and binds the failed
 phase, operation or retired launch, and source state. Its reason records the agent's account, not proof that a check passed. A new
 actual passing preflight is required; the passing transition seals the recovery chain. Legacy contracts lacking the
 allowance cannot use it, and a running or unconfirmed prior check cannot authorize a new recovery attempt.
 If the check worker was lost after its process exited, the recorded process boundary and matching output hashes can
 establish the failed check without inventing a worker result; its check records and logs remain sealed.
-Repeating the command before the recorded recheck ends rejoins that recovery and retains its original reason.
+Repeating the command before the recorded recheck starts rejoins that recovery and retains its original reason.
 
 For an autonomous contract with a nonzero `autonomy.recovery_retries`, an empirical repository pre-review or
 required gate may declare `recovery_probe: {"argv": ["..."], "unavailable_exit_code": N}`. The direct-argv
@@ -509,9 +646,33 @@ Another exit, timeout or launch error does not prove availability. A failed chec
 observed under the repository locks before source repair. A confirmed unavailable dependency is a blocker and
 status identifies its observation and `blocker` ID. After the active supervising host has corrected that condition,
 record and observe the same run with the standalone command
-`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION`.
-Repeat it to rejoin a pending observation; a concurrent request joins the same reservation and retains its
-original reason. Each distinct completed unsuccessful correction consumes a run-wide recovery allowance; a
+`python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py recover --contract CONTRACT_PATH --blocker BLOCKER_ID --reason CORRECTION --contract-sha256 CONTRACT_SHA256 --controller-config-sha256 CONFIG_SHA256 --repositories REPOSITORIES_JSON --read-policy READ_POLICY_JSON`.
+The host supplies the original selection, guards the entry point and provides the trusted operations namespace
+described above. The saved controller status must name the same blocked dependency. The bound command holds the
+controller serialization locks, refuses a stop request and rechecks the deadline and binding during publication and
+probe dispatch. A busy recovery lock returns an uncertain observation rather than waiting while holding controller
+locks. A lost publication or dispatch response may mean the request or probe exists; observe it before retrying.
+The legacy form without the four binding options remains available for compatible unbound history without controller
+evidence, subject to the read-policy limitations above. If controller evidence exists, use the bound form.
+Repeat it to rejoin a pending observation; a request joins the reservation for the same blocker if its result is
+published after the request begins observing the ledger. An unbound request may wait for the recovery lock; a bound
+request reports uncertainty if the lock is busy. It retains the
+reservation's original reason. Waiting
+behind an unidentified lock holder when an unsuccessful result already exists reports that result as uncertain,
+without starting a new observation. Inspect the result and retry a new concrete correction after contention ends;
+an unresolved request for another blocker remains visible. The recovery lock is checked at the publication boundary;
+if its identity is lost after a request or result may have been published, the outcome is uncertain. Observe any
+possibly live operation before inspecting recorded history and budget. The first before-observation binds the lock
+to a hard-link identity anchor. A missing lock or anchor, including an unanchored lock from an earlier experimental
+version, requires reconciliation and is not recreated once recovery work may exist. Older observations remain available for read-only
+audit. For a
+repository pre-review or gate, starting or rejoining the correction observation and
+authorizing a fresh check require a confirmed result for the original failed check operation. A missing or
+unverified result requires reconciliation even if its process exit and phase artifacts were observed; historical
+audit of already recorded transitions remains available. A possible live or unconfirmed correction operation is
+reported as uncertain alongside its reservation, because a busy lock alone cannot establish its identity. No new
+probe is launched or result finalized until the failed check is reconciled. Each distinct completed unsuccessful
+correction consumes a run-wide recovery allowance; a
 later correction needs a new reason. A confirmed available observation authorizes one new attempt of the exact
 failed check phase, not a passing result. Resume the controller and require the actual checks, review and
 assessment to pass. The original state, failed operation, observations, request and result are sealed in the
@@ -541,32 +702,125 @@ scenario then observes that dependency under all participant locks. A confirmed 
 scenario operation against the same bound states; the initial selection or final selection seals the failed
 observation, recovery chain and new operation. The initial scenario must still reproduce the original symptom,
 and the final scenario must still observe the declared success before independent assessment.
+Bound status reobserves a completed scenario failure and its declared unavailable dependency against the original
+task, source, retry history and participant locks. Bound `recover` records or rejoins a correction, and bound
+`resume` revalidates the available observation before continuing. Unconfirmed or busy operations remain uncertain
+and are observed instead of repeated.
+The recovery ledger requires a confirmed finished scenario operation, or an authenticated exited process whose
+sealed output is revalidated by scenario preflight, before it records or admits a dependency correction.
 
 After accepted slices are integrated, a failed whole-repository pre-review or gate can be inspected by an
-independent plan-checker against the captured failure logs and source. Its attribution must cite the failed
+independent plan-checker against the captured failure logs and source. A new attribution requires a confirmed
+result for the failed check under its current controller binding; a process exit without a confirmed result requires
+reconciliation. The confirmed result is sealed into the attribution task and rechecked before worker execution; an
+existing task with different evidence requires reconciliation instead of a new worker. Historical attribution records
+retain their original audit rules. An unconfirmed attribution worker retains its operation observation, repository,
+check stage and next action in controller status. An inaccessible or missing operation observation, or one whose
+worker binding cannot be verified, does not establish that the original worker has stopped; status reports the
+operation as possibly live and recommends observation. An internal observation path can revalidate one selected
+failed check and its original bound attribution without dispatching another operation. For a confirmed terminal
+worker it can restore a missing phase end from the original task, dispatch and phase start, then publish attribution.
+Slice and whole-repository pre-review and gate status reports technical retries used and remaining from validated
+attempt history. Successful dependency recoveries are counted separately; their attempt numbers do not consume technical
+retries. When attribution follows a failure, the failed check's budget remains labelled as its evidence rather than
+being assigned to the attribution worker.
+It rechecks repository lock identities, the original deadline, source and sealed evidence at publication under the
+repository, gate-selection, applicable recovery-history and run locks. Phase-end publication also takes the
+failed-check boundary lock; both publications serialize with supervisor stop. An unavailable serialization lock
+requires reconciliation. While an existing supervisor is active, it can observe this exact
+attribution until it is confirmed, stopped or the original deadline expires; it must not select another scheduler
+action while the outcome is unresolved. The scheduler does not dispatch attribution when the effective read policy
+has exclusions, because the supervisor cannot yet reobserve that chain under exclusions. It reports uncertainty
+without importing the chain. Before dispatch or observation, the supervisor records the selected
+operation and requires reconciliation if interrupted. Before a guard restart it also checks for an attribution
+operation whose completion cannot be confirmed, even if its status record is unavailable. An excluded or unreadable
+operation remains possibly live. Direct start refuses an unreadable or invalid status, including an unknown status or
+invalid reconciliation fields, and a missing status when a saved controller configuration exists, unless the launch
+fence confirms that the first launch was cancelled or failed before dispatch. A saved running
+or uncertain attribution requires reconciliation even if its observation marker is missing.
+When status is missing, start and status check attribution names in operations and telemetry under the available
+read policy. Matching or inaccessible evidence remains possibly live; names alone cannot prove a worker has exited
+or recover a missing original policy. Direct status, resume and recovery reject an already-symlinked `contract.json`;
+stop retains its historical behavior.
+If the controller lock is missing while its status or configuration survives, direct start does not recreate the
+lock, and status retains any readable record for reconciliation. Start, status and stop likewise report uncertainty
+without recreating a missing guard lock for a saved run; stop does not recreate its missing controller lock. A replaced or
+unverifiable lock requires reconciliation. A saved historical controller without its original lock or guard binding
+cannot be declared inactive from a newly observed free lock alone.
+Start also refuses to recreate a missing control lock when other controller evidence survives.
+An existing controller lock without its guard requires reconciliation rather than recreating the guard or adopting
+the unbound controller as a fresh run.
+If the controller lock is missing but the guard is still held, stop records the stop request without replacing the
+controller lock and reports that reconciliation is required.
+When a guard is held but its historical binding is missing, stop likewise records the request and reports that the
+guard identity needs reconciliation; it must not claim that the controller is inactive.
+Stop rechecks available lock identities immediately before publishing its request. If publication or the subsequent
+verification fails, `stop_request_may_exist` reports whether a request could already exist, including from an earlier call.
+Before any controller evidence exists, stop reports that no controller is running without creating controller,
+control or guard locks, so a first start remains possible. If first-start validation currently holds the control
+lock, stop instead publishes a stop request; the starter rechecks that request before creating a controller lock
+or launching a process. When that first start confirms no controller was created, it records the cancellation and
+the existing deadline binding, if present; a later start still derives the deadline from the original run start.
+Status then permits starting the same run again. A request without that evidence requires
+reconciliation and is retained rather than silently removed.
+Start, status and stop retain and recheck an opened guard lock before launch or response. An uncooperative replacement
+can still occur immediately after the final check; this unresolved race prevents treating the experimental
+implementation as complete.
+Start also rechecks the saved status immediately before launch; changed or unreadable status requires reconciliation
+and preserves the earlier readable record in the response. This refusal is not yet durably recorded, so a later
+replacement of an invalid status can incorrectly permit another launch; this remains an unresolved implementation gap.
+A saved worker observation, including a terminal label, or a running operation with no observation requires
+reconciliation under its original binding; retain that evidence and do not start a replacement controller from
+the saved snapshot alone. A scenario or static-check worker with no published intent is also unconfirmed.
+It cannot yet perform that scan safely when the original policy and both status and configuration are unavailable;
+do not treat it as a safe continuation in that case. The supervisor stops
+observation when read exclusions apply because it cannot yet audit every dynamically loaded dependency. This does
+not provide a public recovery interface or
+automatic continuation after an uncertain controller restart.
+Its attribution must cite the failed
 check's log and each attributed source path. Routing derives owners only from the accepted slice histories and
 their approved write scopes; a missing, shared or unverified owner remains blocked. The status includes the
 attribution and affected dependent slices. Automatic author repair for this particular routing is not yet
 available; retain the run and its budgets until that capability is available. Internal failed-check repair
-authorization binds the original user authorization, exact attributed paths, authors and dependency order. A
-reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
-the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event. While such a
-reservation is current in a nonterminal repository state, the scheduler blocks rather than launching another check
-or author operation; direct lifecycle transitions, new phases and edit preparation also reject competing work.
+authorization binds the original user authorization, exact attributed paths, authors and dependency order. The
+scheduler publishes this authorization when its evidence can be safely verified, and reports its path and hash;
+an unverifiable authorization remains blocked. Publishing it does not reserve a repair attempt. A new
+authorization publication records a write-once boundary followed by an intent containing the hash of the exact
+authorization bytes. If the boundary exists but its intent is missing, neither record is recreated automatically;
+new autonomous contracts set `autonomy.failed_check_intent_binding` to true to record that version 2 intent binding
+is required. A version 1 intent remains available
+for diagnosis but cannot authorize publication without independently verified version provenance. Historical
+version 1 authorizations and their sealed reservations remain auditable; a contract requiring exact-payload intent
+must retain the matching intent even for an older authorization record.
+If an intent exists but the authorization
+cannot be confirmed, the controller reports an uncertain outcome and does not repeat the publication. An existing
+authorization with a missing intent also remains uncertain: absence cannot distinguish an old publication from
+lost evidence. A version 2 intent must match the actual authorization bytes. An existing authorization must be
+revalidated and its containing directory synchronized before it is treated as durable.
+A reservation is an append-only same-status repository event that consumes one existing gate-fix attempt and seals
+the authorization, underlying observation and settlement evidence. Repeated reservation requests join the same event.
+While such a reservation is current, the scheduler dispatches the selected original author in the recorded scope,
+rechecks affected slices in dependency order and repeats their review and assessment as required. Direct lifecycle
+transitions, new phases and edit preparation reject competing work.
 Reservation and edit preparation share a boundary lock, and reservation requires prior author phases to have
 settled or to have the corresponding confirmed pre-intent retirement proof. A terminal state remains available to
 the normal terminal lifecycle. Direct check execution publishes a run-local start and completion boundary. A
 missing completion boundary prevents reservation unless a bound enclosing operation's guardian independently
 confirms that its process group exited; an unbound or uncertain operation remains blocked. Process-group exit does
-not establish that a descendant which changed its group or session has exited. The current internal reservation
-proof does not cover that case. New reservations are therefore refused until descendant containment or equivalent
-independent evidence is available; they do not consume a repair attempt.
-Direct commands that actually start a subprocess currently leave this boundary open: a returned leader alone does
-not establish that descendants have stopped. Consequently an unbound direct check can prevent this reservation
-even after the command returns; retain the run until completion can be independently established.
+not by itself validate its output: before sealing that output into the reservation, compare it with the guardian's
+recorded hashes under the original read policy. Missing or changed output cannot be used as settlement evidence.
+The recorded process boundary covers the guarded process group; it does not establish that a descendant which
+changed its group or session has exited. The reservation seals its settlement evidence, and historical audit checks
+the observations against the recorded reservation rather than treating a later operation as an earlier result.
+When read exclusions apply, a nonterminal run with failed-check reservation history requires reconciliation before
+the reservation can be queried, including when a recovery record exists; the verifier cannot yet audit that history
+under the effective policy. The query refuses before loading the unsupported verifier.
+An unbound direct check can prevent this reservation even after its command returns; retain the run until completion
+can be independently established. A check within the same bound author operation must have returned before a
+different command can start; the same command is not repeated while that operation remains live.
 For a prepared failed-check reservation, the artifact helper can initialize the selected original author's task
-with the attributed paths as its write scope and the original first-touch files. This is task preparation only;
-the helper rejects author execution until the corresponding operation and verification path is implemented.
+with the attributed paths as its write scope and the original first-touch files. The scheduler rejoins the same
+reservation and dispatches that author; retries remain subject to the original deadline and technical limits.
 
 A contract may include `autonomy` with the user's explicit `user_authorization`, `approved_by: "user"`,
 `approved_at`, nonnegative integer `review_fix_limit`, `slice_review_fix_limit`, `gate_fix_limit`,
@@ -725,6 +979,14 @@ For an empirical addition, save the command as a JSON argv array and run
 The runner captures the relevant source and dependency states before and after execution, records the actual
 command, exit status and log, and binds its output to the phase. Feed its `evidence_input_path` to
 `record-evidence` with a unique output path. A failed or interrupted check cannot certify the requirement.
+For a controller-bound autonomous amendment check, the evidence selection also seals its worker task, intent,
+result, output and controller handoff. The checker receives those recorded paths along with the check evidence;
+the selection also retains earlier retry records and their protected baselines. Historical selections created
+before this binding retain their existing format. A bound check also records the binding requirement in its
+phase-end checkpoint; missing worker journal files do not turn that checkpoint into a historical unbound check.
+New autonomous proposals set `autonomy.amendment_operation_binding` to true in the approved contract before
+execution, requiring an operation reference for each autonomous amendment check even if its journal and phase
+checkpoint are later damaged. Contracts without this field retain their historical selection rules.
 
 For a static addition, dispatch an independent checker with the criterion, amendment and source manifest.
 Record a checker phase before dispatch. Save its returned inspection as run-local JSON containing the normal

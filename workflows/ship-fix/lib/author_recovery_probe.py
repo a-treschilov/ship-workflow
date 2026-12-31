@@ -29,7 +29,7 @@ def load(name):
 
 
 def declaration(contract, value, repo, state_path, phase_id, check_id, *, workflow, journal, runtime, live=True,
-                probe_argv=None):
+                probe_argv=None, counters=None):
     """Derive the exact probe from the frozen original author task and retry chain."""
     contract, state_path = Path(contract), Path(state_path)
     state_hash = workflow.guarded_sha(state_path, value)
@@ -107,6 +107,8 @@ def declaration(contract, value, repo, state_path, phase_id, check_id, *, workfl
         paths.extend([str(start), str(end), str(decision_path), *hashes])
     workflow.require(technical_used == limit and scope_used <= scope_limit,
                      "Host recovery requires exhausted technical retries within the scope budget")
+    if counters is not None:
+        counters.update(technical_retries_used=technical_used, scope_reconciliation_retries_used=scope_used)
     paths.extend(retired.validate(contract, value, repo, phase_id, state_path, workflow=workflow,
                                   journal=journal, agent=agent, live=live))
     task = agent.load_task(operations, phase_id, check_live_role=False)

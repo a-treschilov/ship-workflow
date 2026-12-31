@@ -30,8 +30,11 @@ class SliceGateCaptureTests(unittest.TestCase):
                 manifest=lambda value, repo, path: original, repo_read_excludes=lambda value, repo: [],
                 read_policy=lambda value: [])
             value = {"repo_paths": {"repo": str(repo)}}
-            result = gate.capture_repair_source(value, "repo", {"integration_path": "checkpoint"}, ["a.txt"], workflow=workflow)
-            self.assertEqual(original, result)
+            for kind in ("autonomous-slice-plan-gap-v1", "autonomous-slice-failed-check-v2"):
+                with self.subTest(kind=kind):
+                    records["authority"]["kind"] = kind
+                    result = gate.capture_repair_source(value, "repo", {"integration_path": "checkpoint"}, ["a.txt"], workflow=workflow)
+                    self.assertEqual(original, result)
             (repo / "b.txt").write_text("intervening edit\n")
             changed = state.capture(repo, ["a.txt", "b.txt"])
             with self.assertRaises(ValueError):

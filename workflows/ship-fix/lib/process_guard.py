@@ -12,7 +12,8 @@ import time
 from datetime import datetime, timezone
 
 
-def run(argv, cwd, stdin, out, err, lock_fds, operation_directory, identifier, intent_sha256, deadline=None):
+def run(argv, cwd, stdin, out, err, lock_fds, operation_directory, identifier, intent_sha256, deadline=None,
+        *, extra_fds=(), env=None, on_ready=None):
     """Start a guarded process and return its actual wrapper exit status."""
     gate_read, gate_write = os.pipe()
     ready_read, ready_write = os.pipe()
@@ -21,7 +22,8 @@ def run(argv, cwd, stdin, out, err, lock_fds, operation_directory, identifier, i
     try:
         wrapper = [sys.executable, "-I", "-B", __file__, "exec", str(gate_read), json.dumps(argv)]
         process = subprocess.Popen(wrapper, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                   stdout=out, stderr=err, start_new_session=True, pass_fds=(gate_read,))
+                                   stdout=out, stderr=err, start_new_session=True, pass_fds=(gate_read, *extra_fds),
+                                   env=env)
         os.close(gate_read)
         gate_read = None
         guard_args = {"group": process.pid, "ready_fd": ready_write, "directory_fd": operation_directory,
@@ -31,12 +33,47 @@ def run(argv, cwd, stdin, out, err, lock_fds, operation_directory, identifier, i
                                     start_new_session=True, pass_fds=(*lock_fds, ready_write, operation_directory))
         os.close(ready_write)
         ready_write = None
-        ready, _, _ = select.select([ready_read], [], [], 10)
+        ready_timeout = 10.0
+        if deadline is not None:
+            remaining = (datetime.fromisoformat(deadline.replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds()
+            ready_timeout = min(ready_timeout, max(0.0, remaining))
+        ready, _, _ = select.select([ready_read], [], [], ready_timeout)
         if not ready or os.read(ready_read, 1) != b"1":
+            # The wrapper cannot execute while the gate is closed. Reap it
+            # before terminating an unready guardian that could retain locks.
+            os.close(gate_write)
+            gate_write = None
+            process.communicate(input=stdin.encode() if stdin is not None else None)
+            if guardian.poll() is None:
+                guardian.kill()
+            guardian.wait()
+            if deadline is not None and datetime.now(timezone.utc) >= datetime.fromisoformat(deadline.replace("Z", "+00:00")):
+                return {"exit_code": None, "process_exit_code": process.returncode,
+                        "error": "Autonomous deadline reached before dispatch"}
             raise OSError("Repository lock guardian failed to start")
+        if deadline is not None and datetime.now(timezone.utc) >= datetime.fromisoformat(deadline.replace("Z", "+00:00")):
+            os.close(gate_write)
+            gate_write = None
+            process.communicate(input=stdin.encode() if stdin is not None else None)
+            if guardian.wait() != 0:
+                raise OSError("Repository lock guardian failed before confirming process-group exit")
+            return {"exit_code": None, "process_exit_code": process.returncode,
+                    "error": "Autonomous deadline reached before dispatch"}
         os.write(gate_write, b"1")
         os.close(gate_write)
         gate_write = None
+        if on_ready is not None:
+            try:
+                on_ready()
+            except BaseException:
+                # The recipient may have begun work without consuming the
+                # handoff. Stop its group, but leave the operation uncertain;
+                # a failed transfer alone cannot prove that nothing ran.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
         process.communicate(input=stdin.encode() if stdin is not None else None)
         if guardian.wait() != 0:
             raise OSError("Repository lock guardian failed before confirming process-group exit")

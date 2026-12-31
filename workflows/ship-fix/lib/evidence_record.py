@@ -135,11 +135,11 @@ def resolve_batch_record(entry, value=None, *, require, guarded_load, absolute_f
 
 
 def record_evidence_record(contract_path, repo, record, out, *, prepare_evidence_record, contract,
-                           guarded_resolve, require, state):
+                           guarded_resolve, require, state, before_link=None):
     prepared = prepare_evidence_record(contract_path, repo, record)
     value = contract(contract_path)
     output = guarded_resolve(out, value)
     require(output.is_relative_to(guarded_resolve(contract_path, value).parent),
             "Evidence must remain in run directory")
-    state.write_once(output, prepared, pinned=True)
+    state.write_once(output, prepared, pinned=True, before_link=before_link)
     return prepared

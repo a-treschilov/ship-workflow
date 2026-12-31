@@ -6,14 +6,17 @@ import os
 import re
 
 
-def inspect(contract_path, contract_hash, *, workflow, journal, runtime):
+def inspect(contract_path, contract_hash, *, workflow, journal, runtime, inherited_policy=()):
     contract = Path(contract_path)
-    value = workflow.contract(str(contract))
+    guarded = workflow.state.guard_excluded_paths(contract, inherited_policy, pinned=bool(inherited_policy))
+    workflow.require(journal.file_sha256(guarded if inherited_policy else guarded.resolve()) == contract_hash,
+                     "Supervisor contract changed")
+    value = workflow.contract(str(contract), inherited_policy=inherited_policy, expected_sha256=contract_hash)
     workflow.require(workflow.guarded_sha(contract, value) == contract_hash, "Supervisor contract changed")
     limit = value.get("autonomy", {}).get("technical_retries")
     workflow.require(type(limit) is int and limit >= 0, "Invalid supervisor guard recovery")
     directory = workflow.guarded_resolve(contract.parent.absolute(), value) / "operations/supervisor-guard-recovery"
-    runtime.guard(contract, [directory])
+    runtime.guard(contract, [directory], inherited_policy=inherited_policy, expected_sha256=contract_hash)
     if workflow.guarded_exists(directory, value):
         with workflow.state.open_directory(directory) as descriptor:
             names = sorted(os.listdir(descriptor))
@@ -31,7 +34,7 @@ def inspect(contract_path, contract_hash, *, workflow, journal, runtime):
                      "Supervisor guard recovery history has a gap")
     previous, previous_time = None, None
     for number, path in matches:
-        runtime.guard(contract, [path])
+        runtime.guard(contract, [path], inherited_policy=inherited_policy, expected_sha256=contract_hash)
         item, digest = journal.read(path)
         workflow.require(isinstance(item, dict) and set(item) == {"schema_version", "run_id", "contract_sha256", "attempt",
                          "previous_sha256", "exit_code", "at"} and item.get("schema_version") == 1
@@ -46,11 +49,15 @@ def inspect(contract_path, contract_hash, *, workflow, journal, runtime):
     return {"attempts": len(matches), "limit": limit, "previous_sha256": previous, "directory": str(directory)}
 
 
-def record(contract_path, contract_hash, exit_code, *, workflow, journal, runtime):
+def record(contract_path, contract_hash, exit_code, *, workflow, journal, runtime, inherited_policy=()):
     contract = Path(contract_path)
-    value = workflow.contract(str(contract))
+    guarded = workflow.state.guard_excluded_paths(contract, inherited_policy, pinned=bool(inherited_policy))
+    workflow.require(journal.file_sha256(guarded if inherited_policy else guarded.resolve()) == contract_hash,
+                     "Supervisor contract changed")
+    value = workflow.contract(str(contract), inherited_policy=inherited_policy, expected_sha256=contract_hash)
     workflow.require(type(exit_code) is int, "Invalid supervisor guard recovery exit code")
-    history = inspect(contract, contract_hash, workflow=workflow, journal=journal, runtime=runtime)
+    history = inspect(contract, contract_hash, workflow=workflow, journal=journal, runtime=runtime,
+                      inherited_policy=inherited_policy)
     directory = Path(history["directory"])
     with workflow.state.open_directory(directory, create=True):
         pass
@@ -60,7 +67,8 @@ def record(contract_path, contract_hash, exit_code, *, workflow, journal, runtim
             "attempt": number, "previous_sha256": previous, "exit_code": exit_code,
             "at": datetime.now(timezone.utc).isoformat()}
     workflow.require(workflow.guarded_sha(contract, value) == contract_hash, "Supervisor contract changed")
-    journal.publish(path, item, policy_contract=str(contract))
+    journal.publish(path, item, policy_contract=str(contract), inherited_policy=inherited_policy,
+                    expected_contract_sha256=contract_hash)
     workflow.require(workflow.guarded_sha(contract, value) == contract_hash, "Supervisor contract changed")
     return {"status": "running" if number <= limit else "blocked", "attempt": number, "limit": limit,
             "path": str(path), "sha256": workflow.guarded_sha(path, value)}

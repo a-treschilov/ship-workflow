@@ -183,7 +183,11 @@ def _advance(project, contract, value, repo, slice_id, schedule, host, executabl
                 raise
             return {"status": "running", "phase_id": identifier}
         if observed["status"] in {"running", "uncertain"}:
-            return {"status": observed["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observed.get("binding_status") == "unverified"
+                               and observed["status"] == "uncertain" else observed["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observed["binding_reason"], "observation": observed}
+                       if observed.get("binding_status") == "unverified" else {})}
         try:
             phase.agent_operation.require_phase_status(observed, "passed")
             outcome = "passed"

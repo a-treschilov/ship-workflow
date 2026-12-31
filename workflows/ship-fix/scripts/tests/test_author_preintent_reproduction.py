@@ -7,6 +7,8 @@ import fcntl
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import time
@@ -17,6 +19,169 @@ from test_autonomous_implementation import AutonomousImplementationTests, author
 
 
 class AuthorPreintentReproductionTests(AutonomousImplementationTests):
+    def test_bound_controller_recovers_exhausted_author_on_same_run(self):
+        self.c["autonomy"].update(technical_retries=0, recovery_retries=1, scope_reconciliation_retries=1)
+        self.c["telemetry_policy"]["agent_review_required"] = True
+        self.save("contract.json", self.c)
+        self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix", "repos": ["api"],
+                               "started_at": datetime.now(timezone.utc).isoformat(), "description": "Author recovery fixture"})
+        selected = workflow.sha(self.contract)
+        binding = workflow.state.controller_binding.scope(self.contract, (), selected)
+        binding.__enter__()
+        self.addCleanup(binding.__exit__, None, None, None)
+        supervisor = implementation.load("autonomous_supervisor")
+        (self.run / "operations").mkdir(exist_ok=True)
+        original_deadline = supervisor.schedule.binding(Path(self.contract), self.c, datetime.now(timezone.utc))
+        identifier, _ = self.prepare_failed_launch()
+        operations = self.run / "operations"
+        binding_record = implementation.journal.worker_binding_record(identifier, workflow.state.controller_binding.current())
+        implementation.journal.publish(operations / (identifier + "-worker-binding.json"), binding_record,
+                                       policy_contract=self.contract)
+        launch_path = operations / (identifier + "-worker-request.json")
+        launch = json.loads(launch_path.read_text())
+        launch["worker_binding_sha256"] = implementation.journal.worker_binding_record_hash(binding_record)
+        launch_path.write_text(json.dumps(launch))
+        self.assertEqual("blocked", self.finish()["status"])
+        self.executable.chmod(0o644)
+        self.addCleanup(lambda: self.executable.chmod(0o755) if self.executable.exists() else None)
+        until, saved = time.monotonic() + 120, None
+        while time.monotonic() < until:
+            saved = self.wait_for_unavailable_dependency()
+            if saved.get("dependency_observation", {}).get("status") == "unavailable":
+                break
+            time.sleep(.05)
+        self.assertEqual("unavailable", saved.get("dependency_observation", {}).get("status"), saved)
+        for name in ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock"):
+            (operations / name).touch(mode=0o600)
+        controller, control, guard = ((operations / name).stat() for name in
+            ("supervisor.lock", "supervisor-control.lock", "supervisor-guard.lock"))
+        config = {"schema_version": 1, "project_root": str(self.project), "contract_path": self.contract,
+                  "contract_sha256": selected, "host": "codex", "executable": str(self.executable),
+                  "lock_device": controller.st_dev, "lock_inode": controller.st_ino,
+                  "control_device": control.st_dev, "control_inode": control.st_ino,
+                  "guard_device": guard.st_dev, "guard_inode": guard.st_ino}
+        supervisor.journal.publish(operations / "supervisor-config.json", config)
+        supervisor.journal.publish(operations / "supervisor-guard-binding.json",
+                                   {"schema_version": 1, "device": guard.st_dev, "inode": guard.st_ino})
+        supervisor.journal.publish(operations / "supervisor-status.json",
+                                   {**saved, "repo": "api", "stage": "implementation", "deadline_at": original_deadline.isoformat()})
+        source = Path(__file__).resolve().parents[4]
+        shutil.copytree(source / "roles", self.project / ".agents/roles")
+        shutil.copytree(source / "platforms", self.project / ".agents/platforms")
+        shutil.copy(source / "install/templates/agent-models.yaml", self.project / ".agents/agent-models.yaml")
+        (self.project / ".codex/agents/implementer.toml").unlink()
+        synced = subprocess.run([sys.executable, "-I", "-B", supervisor.schedule.review.MODELS, "sync", "--host", "codex"],
+                                cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(0, synced.returncode, synced.stderr)
+        runner = self.project / ".agents/workflows/ship-fix/scripts/ship_run.py"
+        repositories = [{"id": name, "path": path} for name, path in self.c["repo_paths"].items()]
+        common = ["--contract", self.contract, "--contract-sha256", selected, "--controller-config-sha256",
+                  workflow.sha(operations / "supervisor-config.json"), "--repositories", json.dumps(repositories),
+                  "--read-policy", json.dumps({"read_excludes": {}, "inherited_read_policy": None})]
+        def invoke(action, extra=()):
+            completed = subprocess.run([sys.executable, "-I", "-B", str(runner), action, *common, *extra],
+                                       cwd=self.project, capture_output=True, text=True, timeout=90)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            return json.loads(completed.stdout)
+        for index, (cleanup, _, _) in enumerate(self._cleanups):
+            if cleanup == self.temp.cleanup:
+                del self._cleanups[index]
+                break
+        else:
+            self.fail("Temporary fixture cleanup is missing")
+        def cleanup_run():
+            supervisor.stop(self.contract)
+            until = time.monotonic() + 60
+            while time.monotonic() < until:
+                descriptors = []
+                try:
+                    for name in ("supervisor.lock", "supervisor-guard.lock"):
+                        descriptor = os.open(operations / name, os.O_RDWR | os.O_NOFOLLOW)
+                        descriptors.append(descriptor)
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.temp.cleanup()
+                    return
+                except OSError:
+                    time.sleep(.1)
+                finally:
+                    for descriptor in descriptors:
+                        os.close(descriptor)
+            self.temp._finalizer.detach()
+            self.fail("Controller did not stop; fixture retained at " + str(self.root))
+        self.addCleanup(cleanup_run)
+        status = invoke("status")
+        self.assertEqual("recover", status["diagnosis"]["next_action"], status)
+        self.executable.chmod(0o755)
+        extra = ("--blocker", saved["blocker"], "--reason", "Restored author executable")
+        status_path = operations / "supervisor-status.json"
+        original_status = status_path.read_bytes()
+        try:
+            altered = json.loads(original_status)
+            altered["technical_retries_limit"] = 1
+            status_path.write_text(json.dumps(altered))
+            refused = invoke("recover", extra)
+            self.assertEqual("uncertain", refused["status"], refused)
+            self.assertFalse(list(operations.glob("same-run-recovery-*-request.json")))
+        finally:
+            status_path.write_bytes(original_status)
+        for missing_limit, lower_bound in ((False, False), (True, False), (True, True)):
+            try:
+                altered = json.loads(original_status)
+                if lower_bound:
+                    altered["scope_reconciliation_retries_used"] = None
+                    altered["scope_reconciliation_retries_used_at_least"] = 1
+                else:
+                    altered["scope_reconciliation_retries_used"] = 1
+                if missing_limit:
+                    altered.pop("scope_reconciliation_retries_limit", None)
+                status_path.write_text(json.dumps(altered))
+                refused = invoke("recover", extra)
+                self.assertEqual("uncertain", refused["status"], refused)
+                self.assertFalse(list(operations.glob("same-run-recovery-*-request.json")))
+            finally:
+                status_path.write_bytes(original_status)
+        original_source = self.source.read_bytes()
+        try:
+            self.source.write_bytes(original_source + b"external change\n")
+            refused = invoke("recover", extra)
+            self.assertEqual("uncertain", refused["status"], refused)
+            self.assertFalse(list(operations.glob("same-run-recovery-*-request.json")))
+        finally:
+            self.source.write_bytes(original_source)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = list(pool.map(lambda _: invoke("recover", extra), range(2)))
+        recovered = next((item for item in requests if item.get("status") == "recorded"), requests[0])
+        while recovered["status"] in {"running", "uncertain"} and time.monotonic() < until:
+            time.sleep(.1)
+            recovered = invoke("recover", extra)
+        self.assertEqual("recorded", recovered["status"], recovered)
+        self.assertEqual(1, len(list(operations.glob("same-run-recovery-*-request.json"))))
+        status = invoke("status")
+        self.assertEqual("resume", status["diagnosis"]["next_action"], status)
+        history = workflow.history(self.run / "api")
+        history_before = [(path, path.read_bytes()) for _, path, _ in history]
+        baseline = Path(history[-1][2]["baseline_dir"])
+        baselines_before = {path: path.read_bytes() for path in baseline.rglob("*") if path.is_file()}
+        self.assertTrue(baselines_before)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            resumed = list(pool.map(lambda _: invoke("resume"), range(2)))
+        self.assertTrue(any(item.get("status") == "running" for item in resumed), resumed)
+        try:
+            while time.monotonic() < until:
+                rows = workflow.history(self.run / "api")
+                if any(row[2].get("status") == "implemented" for row in rows):
+                    break
+                time.sleep(.1)
+            else:
+                self.fail("Controller did not complete the original implementation")
+            self.assertEqual("after\n", self.source.read_text())
+            self.assertEqual(1, len(list(operations.glob(identifier + "-retry-*-task.json"))))
+            self.assertTrue(all(path.read_bytes() == content for path, content in history_before))
+            self.assertTrue(all(path.read_bytes() == content for path, content in baselines_before.items()))
+            self.assertEqual(original_deadline, implementation.journal.autonomous_deadline(self.contract))
+            self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+        finally:
+            supervisor.stop(self.contract)
     def wait_for_unavailable_dependency(self):
         deadline = time.monotonic() + 15
         while True:
@@ -436,8 +601,10 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
         with self.assertRaisesRegex(ValueError, "interpreter differs"):
             ledger.probe.preflight(self.contract, after_id, after["argv"], after["cwd"], None, after["locks"],
                                    after["deadline"], execution=True)
-        with self.assertRaisesRegex(ValueError, "interpreter differs"):
-            ledger.recover(self.contract, blocked["blocker"], reason)
+        unresolved = ledger.recover(self.contract, blocked["blocker"], reason)
+        self.assertEqual("uncertain", unresolved["status"], unresolved)
+        self.assertTrue(unresolved["reconciliation_required"], unresolved)
+        self.assertIn("interpreter differs", unresolved["reason"])
         self.assertFalse((operations / (after_id + "-worker-request.json")).exists())
         after["argv"] = before["argv"]
         (operations / (after_id + "-recovery-probe-task.json")).write_text(json.dumps(after))
@@ -587,7 +754,8 @@ class AuthorPreintentReproductionTests(AutonomousImplementationTests):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([AuthorPreintentReproductionTests("test_author_recovers_a_confirmed_preintent_failure"),
+    return unittest.TestSuite([AuthorPreintentReproductionTests("test_bound_controller_recovers_exhausted_author_on_same_run"),
+                               AuthorPreintentReproductionTests("test_author_recovers_a_confirmed_preintent_failure"),
                                AuthorPreintentReproductionTests("test_host_diagnostic_does_not_follow_swapped_parent"),
                                AuthorPreintentReproductionTests("test_unstarted_author_retirement_binds_task_and_original_source"),
                                AuthorPreintentReproductionTests("test_changed_user_source_is_not_replaced_or_retired"),

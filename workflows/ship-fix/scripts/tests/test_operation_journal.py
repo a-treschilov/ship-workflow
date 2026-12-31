@@ -1,6 +1,7 @@
 """Exercise durable operation records with real processes and concurrent callers."""
 
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -29,6 +30,51 @@ class OperationJournalTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
 
+    def test_interrupted_exit_observation_guards_only_files_it_reads(self):
+        identifier = "guarded-observation"
+        intent = self.root / (identifier + "-intent.json")
+        process = self.root / (identifier + "-process.json")
+        journal.publish(intent, {"schema_version": 1, "id": identifier})
+        intent_sha = journal.read(intent)[1]
+        journal.publish(process, {"schema_version": 1, "id": identifier, "group": 123,
+                                  "intent_sha256": intent_sha})
+        process_sha = journal.read(process)[1]
+        journal.publish(self.root / (identifier + "-process-end.json"),
+                        {"schema_version": 1, "id": identifier, "group": 123, "start_sha256": process_sha})
+        def guard(name):
+            if name.endswith("-stdout"):
+                raise ValueError("excluded output")
+        observed = journal.inspect(self.root, identifier, guard=guard)
+        self.assertEqual("exited", observed["process"]["status"])
+        stdout, stderr = self.root / (identifier + "-stdout"), self.root / (identifier + "-stderr")
+        stdout.write_bytes(b"output")
+        stderr.write_bytes(b"")
+        journal.publish(self.root / (identifier + "-result.json"),
+                        {"schema_version": 1, "id": identifier, "intent_sha256": intent_sha,
+                         "stdout_sha256": hashlib.sha256(b"output").hexdigest(),
+                         "stderr_sha256": hashlib.sha256(b"").hexdigest()})
+        with self.assertRaisesRegex(ValueError, "excluded output"):
+            journal.inspect(self.root, identifier, guard=guard)
+        with self.assertRaisesRegex(ValueError, "excluded result"):
+            journal.inspect(self.root, identifier, guard=lambda name: (_ for _ in ()).throw(ValueError("excluded result"))
+                            if name.endswith("-result.json") else None)
+
+    def test_publication_rechecks_deadline_after_temporary_file_is_synced(self):
+        destination = self.root / "authorization.json"
+        original_fsync = journal.os.fsync
+        synced = []
+        def remember_sync(fd):
+            original_fsync(fd)
+            synced.append(True)
+        def expired():
+            self.assertTrue(synced)
+            raise TimeoutError("deadline expired")
+        with patch.object(journal.os, "fsync", side_effect=remember_sync):
+            with self.assertRaisesRegex(TimeoutError, "deadline expired"):
+                journal.publish(destination, {"status": "authorized"}, before_link=expired)
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.root.glob(".operation-*.tmp")))
+
     def test_recovery_probe_execution_is_bounded_from_dispatch(self):
         run_deadline = datetime.now(timezone.utc) + timedelta(hours=1)
         modules = [Mock(), Mock()]
@@ -49,6 +95,22 @@ class OperationJournalTests(unittest.TestCase):
         self.assertLessEqual(before + timedelta(seconds=10), actual)
         self.assertLessEqual(actual, after + timedelta(seconds=10))
         modules[1].preflight.assert_called_once()
+
+    def test_attribution_preflight_failure_never_launches_the_agent(self):
+        agent, check = Mock(), Mock()
+        agent.load_task.return_value = {"argv": ["/bin/true"], "cwd": str(self.root), "prompt": "test", "locks": []}
+        check.preflight.side_effect = ValueError("Failed check result changed before attribution execution")
+        modules, spec = [agent, check], Mock()
+        with patch.object(journal, "autonomous_deadline", return_value=None), \
+             patch.object(journal, "validate_lock_fds"), \
+             patch.object(journal.importlib.util, "spec_from_file_location", return_value=spec), \
+             patch.object(journal.importlib.util, "module_from_spec", side_effect=modules), \
+             patch.object(journal.process_guard, "run") as run:
+            result = journal.run_process(["/bin/true"], str(self.root), "test", None, None, [], [], 5,
+                                         "auto-slice-check-attribution-test", "a" * 64, "/run/contract.json")
+        self.assertIn("Failed check result changed", result["error"])
+        run.assert_not_called()
+        check.preflight.assert_called_once()
 
     def test_completed_operation_is_not_executed_twice(self):
         counter = self.root / "counter"
@@ -78,6 +140,92 @@ class OperationJournalTests(unittest.TestCase):
         ended = json.loads((self.root / "deadline-process-end.json").read_text())
         self.assertTrue(ended["deadline_expired"])
         self.assertFalse(ended["forced_kill"])
+
+    def test_guard_handoff_streams_large_payload_after_start_without_exposing_writer(self):
+        read_fd, write_fd = os.pipe()
+        descriptors = [read_fd, write_fd]
+        payload = b"x" * (256 * 1024)
+        def send():
+            os.close(descriptors[0])
+            descriptors[0] = None
+            try:
+                remaining = memoryview(payload)
+                while remaining:
+                    remaining = remaining[os.write(descriptors[1], remaining):]
+            finally:
+                os.close(descriptors[1])
+                descriptors[1] = None
+        code = ("import os,sys; f=int(sys.argv[1]); data=b''\n"
+                "while chunk:=os.read(f,65536): data+=chunk\n"
+                "os.close(f); sys.exit(0 if len(data)==262144 else 1)")
+        try:
+            with journal.open_directory(self.root) as directory, \
+                 (self.root / "out").open("wb") as out, (self.root / "err").open("wb") as err:
+                result = journal.process_guard.run([sys.executable, "-c", code, str(read_fd)], self.root, None,
+                    out, err, [], directory, "binding-stream", "a" * 64, extra_fds=(read_fd,), on_ready=send)
+            self.assertEqual(0, result["exit_code"])
+        finally:
+            for descriptor in descriptors:
+                if descriptor is not None:
+                    os.close(descriptor)
+
+    def test_handoff_times_out_if_the_reader_does_not_consume_data(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            start = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "did not consume"):
+                journal.write_handoff(write_fd, b"x" * (256 * 1024), timeout=.1)
+            self.assertLess(time.monotonic() - start, 3)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_guard_terminates_process_when_handoff_fails(self):
+        def fail():
+            raise BrokenPipeError("handoff closed")
+        start = time.monotonic()
+        with journal.open_directory(self.root) as directory, \
+             (self.root / "out").open("wb") as out, (self.root / "err").open("wb") as err:
+            with self.assertRaisesRegex(BrokenPipeError, "handoff closed"):
+                journal.process_guard.run([sys.executable, "-c", "import time; time.sleep(60)"],
+                    self.root, None, out, err, [], directory, "handoff-failed", "a" * 64, on_ready=fail)
+        self.assertLess(time.monotonic() - start, 5)
+        end = json.loads((self.root / "handoff-failed-process-end.json").read_text())
+        self.assertEqual("handoff-failed", end["id"])
+
+    def test_guard_does_not_dispatch_if_deadline_expires_during_startup(self):
+        marker = self.root / "must-not-start"
+        deadline = (datetime.now(timezone.utc) + timedelta(seconds=.25)).isoformat()
+        original_select = journal.process_guard.select.select
+        def delayed(*args):
+            result = original_select(*args)
+            time.sleep(.35)
+            return result
+        code = "from pathlib import Path; Path(%r).touch()" % str(marker)
+        with journal.open_directory(self.root) as directory, \
+             (self.root / "out").open("wb") as out, (self.root / "err").open("wb") as err, \
+             patch.object(journal.process_guard.select, "select", side_effect=delayed):
+            result = journal.process_guard.run([sys.executable, "-c", code], self.root, None,
+                out, err, [], directory, "deadline-startup", "a" * 64, deadline=deadline)
+        self.assertIn("deadline reached before dispatch", result["error"])
+        self.assertFalse(marker.exists())
+
+    def test_guard_readiness_wait_is_bounded_by_remaining_deadline(self):
+        marker = self.root / "must-not-start"
+        deadline = (datetime.now(timezone.utc) + timedelta(seconds=.3)).isoformat()
+        def stalled(read, write, error, timeout):
+            time.sleep(timeout)
+            return [], [], []
+        code = "from pathlib import Path; Path(%r).touch()" % str(marker)
+        start = time.monotonic()
+        with journal.open_directory(self.root) as directory, \
+             (self.root / "out").open("wb") as out, (self.root / "err").open("wb") as err, \
+             patch.object(journal.process_guard.select, "select", side_effect=stalled):
+            result = journal.process_guard.run([sys.executable, "-c", code], self.root, None,
+                out, err, [], directory, "deadline-readiness", "a" * 64, deadline=deadline)
+        self.assertIn("deadline reached before dispatch", result["error"])
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertFalse(marker.exists())
 
     def test_journal_binds_deadline_and_does_not_restart_expired_operation(self):
         marker = self.root / "started"

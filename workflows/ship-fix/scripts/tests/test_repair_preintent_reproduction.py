@@ -61,6 +61,10 @@ class RepairPreintentTests(AutonomousRepairTests):
         result = self.finish_step(repair)
         self.assertEqual("blocked", result["status"], result)
         self.assertEqual("Review repair technical retries exhausted", result["reason"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-worker-stderr")), result["diagnostic_path"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-repair-retired.json")),
+                         result["evidence_paths"]["retirement"])
+        self.assertIn(result["diagnostic_path"], result["evidence_paths"]["supporting"])
         self.assertFalse(list((self.run / "operations").glob(identifier + "-retry-*-task.json")))
 
     def test_source_changed_after_retirement_prevents_retry(self):

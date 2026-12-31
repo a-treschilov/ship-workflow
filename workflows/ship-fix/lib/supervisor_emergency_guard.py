@@ -45,6 +45,10 @@ def run(args):
     directory, lock, ready = args["directory_fd"], args["lock_fd"], args["ready_fd"]
     anchor, anchor_fd = args["anchor"], args["anchor_fd"]
     contract = Path(args["contract"])
+    inherited_policy = runtime.normalize_policy(args.get("inherited_policy", ()))
+    expected_hash = args.get("contract_sha256")
+    if inherited_policy and expected_hash is None:
+        raise ValueError("Inherited guard policy requires a bound contract hash")
     reason = args.get("reason")
     if reason not in {"Supervisor deadline guard recovery failed", "Autonomous deadline reached", "Stop requested"}:
         raise ValueError("Invalid emergency guard reason")
@@ -57,7 +61,8 @@ def run(args):
     operations = contract.parent / "operations"
     runtime.guard(contract, [contract, operations, operations / "supervisor.lock", operations / "supervisor-guard.lock",
                              operations / "supervisor-guard-binding.json", operations / "supervisor-config.json",
-                             operations / "supervisor-stop.json"])
+                             operations / "supervisor-stop.json"], inherited_policy=inherited_policy,
+                  expected_sha256=expected_hash)
     with journal.open_directory(operations) as current:
         if not os.path.samestat(os.fstat(current), os.fstat(directory)):
             raise ValueError("Emergency supervisor directory changed")
@@ -66,11 +71,13 @@ def run(args):
     config, _ = journal.read_at(directory, "supervisor-config.json")
     if (not stat.S_ISREG(named.st_mode) or not os.path.samestat(info, named) or not isinstance(config, dict)
             or config.get("lock_device") != info.st_dev or config.get("lock_inode") != info.st_ino
+            or (expected_hash is not None and config.get("contract_sha256") != expected_hash)
             or config.get("contract_path") != str(contract) or config.get("contract_sha256") != journal.file_sha256(contract)):
         raise ValueError("Emergency supervisor binding changed")
     deadline = None
     if reason == "Autonomous deadline reached":
-        deadline = journal.autonomous_deadline(str(contract))
+        deadline = journal.autonomous_deadline(str(contract), inherited_policy=inherited_policy,
+                                               expected_contract_sha256=config["contract_sha256"])
         if deadline is None or datetime.now(timezone.utc) < deadline:
             raise ValueError("Emergency deadline is not reached")
     if reason == "Stop requested" and not journal.exists_at(directory, "supervisor-stop.json"):
@@ -114,7 +121,8 @@ def run(args):
         except ValueError:
             pass
     name = ".supervisor-emergency-" + os.urandom(16).hex() + ".tmp"
-    runtime.guard(contract, [operations / name, operations / "supervisor-status.json"])
+    runtime.guard(contract, [operations / name, operations / "supervisor-status.json"],
+                  inherited_policy=inherited_policy, expected_sha256=config["contract_sha256"])
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

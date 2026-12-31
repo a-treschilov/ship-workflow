@@ -108,6 +108,26 @@ class ContractPolicyUnitTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "recovery_retries"):
                 self.validate()
 
+    def test_amendment_operation_binding_is_optional_true_only(self):
+        self.assertEqual(["api"], self.validate())
+        self.value["autonomy"]["amendment_operation_binding"] = True
+        self.assertEqual(["api"], self.validate())
+        for invalid in (False, 1, None, "true"):
+            with self.subTest(invalid=invalid):
+                self.value["autonomy"]["amendment_operation_binding"] = invalid
+                with self.assertRaisesRegex(ValueError, "amendment_operation_binding"):
+                    self.validate()
+
+    def test_failed_check_intent_binding_is_optional_true_only(self):
+        self.assertEqual(["api"], self.validate())
+        self.value["autonomy"]["failed_check_intent_binding"] = True
+        self.assertEqual(["api"], self.validate())
+        for invalid in (False, 1, None, "true"):
+            with self.subTest(invalid=invalid):
+                self.value["autonomy"]["failed_check_intent_binding"] = invalid
+                with self.assertRaisesRegex(ValueError, "failed_check_intent_binding"):
+                    self.validate()
+
     def test_check_recovery_probe_is_validated_only_for_opted_in_contracts(self):
         def check(identifier):
             return {"id": identifier, "kind": "empirical", "verification": "check", "argv": ["check"]}

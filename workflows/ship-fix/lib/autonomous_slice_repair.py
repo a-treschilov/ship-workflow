@@ -79,13 +79,15 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
         runtime.guard(contract, [end_path, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, slice_id, identifier, previous_path, workflow=workflow,
-                                   journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, slice_id, identifier, previous_path,
+                                                         workflow=workflow, journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return {"status": "running", "phase_id": identifier}
             if attempt == limit:
                 return {"status": "blocked", "phase_id": identifier, "reason": "Slice repair technical retries exhausted",
-                        "failure": "pre-intent", "technical_retries_used": attempt, "technical_retries_limit": limit}
+                        "failure": "pre-intent", "diagnostic_path": str(preintent.paths(contract, identifier)[1]),
+                        "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
+                        "technical_retries_used": attempt, "technical_retries_limit": limit}
             continue
         if not phase.artifact_exists(end_path):
             if workflow.guarded_exists(operations, value):
@@ -270,7 +272,11 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observed["status"] in {"running", "uncertain"}:
-            return {"status": observed["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observed.get("binding_status") == "unverified"
+                               and observed["status"] == "uncertain" else observed["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observed["binding_reason"], "observation": observed}
+                       if observed.get("binding_status") == "unverified" else {})}
         scope_ok = False
         try:
             implementation.artifact_helper(project, "--task", task_path, "scope-check")
@@ -292,11 +298,13 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                 repo_findings.validate(value, repo, slice_id, refresh_auth, repo_applied, observed_source, workflow=workflow,
                                        final_refresh=refresh_context.get("refresh_all", False))
             checkpoint = author_dir / "checkpoint.json"
-            implementation.publish_once(contract, checkpoint, response.checkpoint(identifier, observed["agent"]["session_id"],
-                applied, draft, task_path, matrix, hash_file=journal.file_sha256, repo_applied=repo_applied))
-            outcome = "passed"
+            checkpoint_value = response.checkpoint(identifier, observed["agent"]["session_id"],
+                applied, draft, task_path, matrix, hash_file=journal.file_sha256, repo_applied=repo_applied)
         except (ValueError, KeyError, TypeError, OSError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         partial_checkpoint = None
         failure = retry.observed_failure(observed, operations, identifier, agent_operation=phase.agent_operation)
         if outcome != "passed" and failure is not None and scope_ok:

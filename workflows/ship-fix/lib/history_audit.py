@@ -1,5 +1,7 @@
 """Audit recorded lifecycle histories."""
 
+import hashlib
+import json
 from typing import Any, NamedTuple
 
 
@@ -49,6 +51,7 @@ class HistoryAuditAccess(NamedTuple):
     scope_amendment: Any
     slice_repair_recovery: Any
     slice_plan_gap_recovery: Any
+    slice_failed_check_recovery: Any
     slicer: Any
     state: Any
     validate_repo_finding_freshness: Any
@@ -58,7 +61,7 @@ class HistoryAuditAccess(NamedTuple):
     with_read_policy: Any
 
 
-def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, _snapshot=None, access):
+def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, _snapshot=None, expected_sha256=None, access):
     """Audit immutable lifecycle state and grant chains without recapturing today's source."""
     GateFixLineage = access.GateFixLineage
     REVIEW_FIX_BUDGET = access.REVIEW_FIX_BUDGET
@@ -109,7 +112,16 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
     require(identity not in visited,
             "Historical budget reference cycle/current-run ancestry detected")
     visited.add(identity)
-    value = guarded_load(contract_file, {"_read_policy": inherited_policy})
+    if expected_sha256 is not None:
+        path = state.guard_excluded_paths(contract_file, inherited_policy, pinned=bool(inherited_policy))
+        if not inherited_policy:
+            path = path.resolve()
+        with state.capture_open(path) as handle:
+            content = handle.read()
+        require(hashlib.sha256(content).hexdigest() == expected_sha256, "Historical contract changed before audit")
+        value = json.loads(content)
+    else:
+        value = guarded_load(contract_file, {"_read_policy": inherited_policy})
     require(isinstance(value, dict) and value.get("schema_version") == VERSION
             and value.get("workflow") in {"ship", "fix"}, "Invalid historical workflow contract")
     require(contract_file.parent.name == value.get("run_id"), "Contract/run directory mismatch")
@@ -118,6 +130,8 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
     if read_excludes:
         inherited_policy = (*inherited_policy, (value["repo_paths"][repo], read_excludes))
     value = with_read_policy(value, inherited_policy)
+    if expected_sha256 is not None:
+        value["_expected_contract_sha256"] = expected_sha256
     guard_path(contract_file, value)
     fix_registrations = fix_amendment_records(contract_file, value)
     registration_states = {item["state_path"] for item in fix_registrations}
@@ -178,6 +192,7 @@ def validate_history(contract_path, repo, visited_contracts=None, read_excludes=
         require=require,
         slice_repair_recovery=slice_repair_recovery,
         slice_plan_gap_recovery=slice_plan_gap_recovery,
+        slice_failed_check_recovery=access.slice_failed_check_recovery,
         validate_repo_finding_freshness=validate_repo_finding_freshness,
         validate_repo_partial_retry=validate_repo_partial_retry)
     verified_seals = repo_history.audit_recovery_seals(contract_file, value, repo, events, access=recovery_audit,

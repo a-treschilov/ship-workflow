@@ -58,6 +58,30 @@ class SliceGatePreintentTests(AutonomousSliceImplementationTests):
         self.assertEqual("running", result["status"], result)
         self.assertEqual(identifier + "-retry-1", result["phase_id"])
 
+    def test_retired_bound_gate_author_audits_under_stricter_policy(self):
+        args, identifier = self.failed_launch()
+        contract = Path(self.contract)
+        selected = workflow.sha(contract)
+        operations = self.run / "operations"
+        launch_path = operations / (identifier + "-worker-request.json")
+        launch = json.loads(launch_path.read_text())
+        with gate.runtime.state.controller_binding.scope(contract, (), selected):
+            binding = gate.journal.worker_binding_record(identifier, gate.runtime.state.controller_binding.current())
+            binding_path = operations / (identifier + "-worker-binding.json")
+            gate.journal.publish(binding_path, binding, policy_contract=str(contract))
+            launch["worker_binding_sha256"] = workflow.sha(binding_path)
+            launch_path.write_text(json.dumps(launch))
+            retired = gate.advance(*args, verify_models=False)
+        self.assertEqual("running", retired["status"], retired)
+        start = json.loads((self.run / "telemetry" / (identifier + "-start.json")).read_text())
+        stricter = ((str(self.repo.resolve()), ("private",)),)
+        with gate.runtime.state.controller_binding.scope(contract, stricter, selected):
+            value = workflow.contract(str(contract))
+            paths = gate.load("slice_gate_preintent").validate(contract, value, "api", "a", identifier,
+                start["previous_state_path"], start["gate_reservation_state_path"], workflow=workflow,
+                journal=gate.journal, agent=gate.phase.agent_operation, live=False)
+        self.assertIn(str(binding_path), paths)
+
     def test_changed_source_is_preserved_before_retirement(self):
         args, identifier = self.failed_launch()
         path = self.repo / "a.txt"
@@ -74,6 +98,10 @@ class SliceGatePreintentTests(AutonomousSliceImplementationTests):
         result = gate.advance(*args, verify_models=False)
         self.assertEqual("blocked", result["status"], result)
         self.assertEqual("Slice gate repair technical retries exhausted", result["reason"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-worker-stderr")), result["diagnostic_path"])
+        self.assertEqual(str(self.run / "operations" / (identifier + "-slice-gate-retired.json")),
+                         result["evidence_paths"]["retirement"])
+        self.assertIn(result["diagnostic_path"], result["evidence_paths"]["supporting"])
         self.assertFalse(list((self.run / "operations").glob(identifier + "-retry-*-task.json")))
 
     def test_changed_source_after_retirement_prevents_dispatch(self):
@@ -176,7 +204,8 @@ for event in [{{"type":"thread.started","thread_id":"author-a"}},{{"type":"item.
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(SliceGatePreintentTests(name) for name in (
-        "test_unstarted_gate_repair_is_retried", "test_unstarted_gate_repair_completes_and_audits",
+        "test_unstarted_gate_repair_is_retried", "test_retired_bound_gate_author_audits_under_stricter_policy",
+        "test_unstarted_gate_repair_completes_and_audits",
         "test_unstarted_then_partial_gate_repair_preserves_lineage",
         "test_partial_then_unstarted_gate_repair_preserves_lineage",
         "test_two_unstarted_gate_repairs_preserve_lineage",

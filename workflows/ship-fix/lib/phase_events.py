@@ -51,7 +51,71 @@ class PhaseRecorder:
         self.handoffs = handoffs
         self.boundary = boundary
 
-    def phase_from_record(self, contract_path, record, out):
+    def require_reserved_slice_phase(self, contract_path, value, repo, record, reserved):
+        """Permit only phases bound to the current failed-check checkpoint."""
+        slice_id = record.get("slice_id")
+        phase, action = record.get("phase"), record.get("action")
+        allowed = (phase in {"static-check", "pre-review", "review"}
+                   or phase == "review-fix" and action in {"integration-fix", "review-fix"}
+                   or phase == "gate-fix" and action == "gate-fix")
+        self.state.require(record.get("repo") == repo and allowed
+                           and slice_id in reserved["authorization"].get("execution_order", []),
+                           "A failed-check repair reserves this repository")
+        # The checkpoint's historical verifier still imports transitive helpers
+        # without propagating read exclusions. Do not bypass that boundary.
+        effective = self.access.contract(str(contract_path))
+        self.state.require(not self.artifacts.read_policy(value) and not self.artifacts.read_policy(effective),
+                           "Failed-check phase with read exclusions requires reconciliation")
+        rows = self.access.history(Path(contract_path).parent / repo / "slices" / slice_id, value)
+        self.state.require(bool(rows), "Reserved failed-check slice has no state")
+        latest = rows[-1][2]
+        checkpoint = record.get("integration_checkpoint_path")
+        if checkpoint is None:
+            checkpoint = str(Path(contract_path).parent / repo / "failed-check-checkpoints" /
+                             reserved["authorization"]["previous_state_sha256"] / (slice_id + ".json"))
+        checkpoint_sha = self.access.guarded_sha(checkpoint, value)
+        if record.get("integration_checkpoint_path") is not None:
+            self.state.require(checkpoint_sha == record.get("integration_checkpoint_sha256"),
+                               "Failed-check phase checkpoint changed")
+        workflow_path = Path(__file__).resolve().parent.parent / "scripts/ship_workflow.py"
+        checkpoint_path = Path(__file__).with_name("slice_failed_check_checkpoint.py")
+        for path in (workflow_path, checkpoint_path):
+            self.artifacts.guard_path(path, value)
+        spec = importlib.util.spec_from_file_location("ship_reserved_phase_workflow", workflow_path)
+        workflow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(workflow)
+        spec = importlib.util.spec_from_file_location("ship_reserved_phase_checkpoint", checkpoint_path)
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        bound = verifier.verify_historical(contract_path, repo, slice_id, checkpoint, checkpoint_sha, workflow=workflow)
+        self.state.require(bound.get("reservation_path") == reserved["path"]
+                           and bound.get("reservation_sha256") == reserved["sha256"]
+                           and bound.get("authorization_path") == reserved["reference"]["path"]
+                           and bound.get("authorization_sha256") == reserved["reference"]["sha256"],
+                           "Integration phase differs from the reserved failed check")
+        if phase == "review-fix":
+            self.state.require((action != "integration-fix" or bound.get("mode") == "repair")
+                               and bound.get("author_agent_id") == record.get("agent_id")
+                               and (action != "review-fix" or latest.get("status") == "needs-fix"),
+                               "Failed-check repair phase differs from its original author")
+        if phase == "gate-fix":
+            repo_rows = self.access.history(Path(contract_path).parent / repo, value)
+            current = repo_rows[-1] if repo_rows else None
+            gate = current[2].get("slice_gate_reservation") if current else None
+            self.state.require(current is not None and str(current[1]) == record.get("gate_reservation_state_path")
+                               and self.access.guarded_sha(current[1], value) == record.get("gate_reservation_state_sha256")
+                               and isinstance(gate, dict) and gate.get("slice_id") == slice_id
+                               and gate.get("slice_state_path") == record.get("previous_state_path") == str(rows[-1][1])
+                               and gate.get("slice_state_sha256") == record.get("previous_state_sha256")
+                               and self.access.guarded_sha(rows[-1][1], value) == record.get("previous_state_sha256")
+                               and latest.get("status") in {"accepted", "edited-unverified"}
+                               and latest.get("author_agent_id") == record.get("agent_id") == bound.get("author_agent_id")
+                               and (latest.get("status") != "accepted" or bound.get("mode") == "dependency-recheck")
+                               and (latest.get("status") == "accepted" or latest.get("integration_path") == checkpoint),
+                               "Failed-check gate repair differs from its reserved author or state")
+
+    def phase_from_record(self, contract_path, record, out, *, before_link=None, lock_deadline=None,
+                          use_environment_session=True):
         value = self.access.contract(contract_path)
         state_hash = record.get("previous_state_sha256") if isinstance(record, dict) else None
         identifier = record.get("phase_id") if isinstance(record, dict) else None
@@ -61,8 +125,11 @@ class PhaseRecorder:
                      and record.get("slice_id") is None and record.get("repo") in value.get("repos", [])
                      and int(match.group(1)) > (value.get("autonomy") or {}).get("technical_retries", 0))
         if not recovered:
-            with self.boundary(contract_path):
-                return self._phase_from_record(contract_path, record, out)
+            options = {"deadline": lock_deadline} if lock_deadline is not None else {}
+            with self.boundary(contract_path, **options):
+                return self._phase_from_record(contract_path, record, out, before_link=before_link,
+                                               publication_deadline=lock_deadline,
+                                               use_environment_session=use_environment_session)
         self.state.require(record.get("review_source_policy") == "bound",
                            "Recovered reviewer phase requires a bound source")
         contract_hash = self.access.guarded_sha(contract_path, value)
@@ -78,6 +145,8 @@ class PhaseRecorder:
         wait_until = datetime.now(timezone.utc) + timedelta(seconds=1)
         if deadline is not None:
             wait_until = min(wait_until, deadline)
+        if lock_deadline is not None:
+            wait_until = min(wait_until, lock_deadline)
         descriptors = self.journal.acquire_repository_locks(locks, deadline=wait_until.isoformat())
         try:
             # Authors hold repository locks before entering the failed-check
@@ -85,12 +154,15 @@ class PhaseRecorder:
             with self.boundary(contract_path, deadline=wait_until):
                 self.state.require(self.access.guarded_sha(contract_path, value) == contract_hash,
                                    "Contract changed while acquiring recovered reviewer locks")
-                return self._phase_from_record(contract_path, record, out, recovery_deadline=deadline)
+                return self._phase_from_record(contract_path, record, out, recovery_deadline=deadline,
+                                               before_link=before_link, publication_deadline=lock_deadline,
+                                               use_environment_session=use_environment_session)
         finally:
             for descriptor in reversed(descriptors):
                 os.close(descriptor)
 
-    def _phase_from_record(self, contract_path, record, out, *, recovery_deadline=None):
+    def _phase_from_record(self, contract_path, record, out, *, recovery_deadline=None, before_link=None,
+                           publication_deadline=None, use_environment_session=True):
         value = self.access.contract(contract_path)
         self.slicer.require_setup(self.state, Path(contract_path), value, self.artifacts.read_policy(value))
         self.state.require(isinstance(record, dict), "Telemetry request must be an object")
@@ -140,6 +212,8 @@ class PhaseRecorder:
                            "Slice plan-gap journal observations are generated by the helper")
         self.state.require("slice_plan_gap_end_inventory" not in record,
                            "Slice plan-gap end inventory is generated by the helper")
+        self.state.require("slice_failed_check_journal" not in record and "slice_failed_check_end_inventory" not in record,
+                           "Failed-check observations are generated by the helper")
         self.state.require("slice_integration_inventory" not in record,
                            "Slice integration inventory is generated by the helper")
         self.state.require("slice_git_integration_inventory" not in record,
@@ -185,8 +259,10 @@ class PhaseRecorder:
         if record.get("event") == "phase-start":
             repos = value.get("repos", []) if record.get("repo") is None else [record.get("repo")]
             if all(repo in value.get("repos", []) for repo in repos):
-                self.state.require(not any(self.access.pending_slice_failed_check(contract_path, repo) for repo in repos),
-                                   "A failed-check repair reserves this repository")
+                for repo in repos:
+                    reserved = self.access.pending_slice_failed_check(contract_path, repo)
+                    if reserved:
+                        self.require_reserved_slice_phase(contract_path, value, repo, record, reserved)
         self.state.require(
             record.get("phase")
             in {
@@ -234,7 +310,7 @@ class PhaseRecorder:
             self.state.require(re.fullmatch(r"[A-Za-z0-9_-]+", explicit_session), "Invalid phase session_id")
             record["session_id"] = explicit_session
         else:
-            env_session = os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+            env_session = (os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")) if use_environment_session else None
             record["session_id"] = (
                 env_session
                 if isinstance(env_session, str) and re.fullmatch(r"[A-Za-z0-9_-]+", env_session)
@@ -680,14 +756,16 @@ class PhaseRecorder:
             checkpoint_record = workflow.guarded_load(checkpoint_path, value)
             authority = workflow.guarded_load(checkpoint_record["authorization_path"], value)
             plan_gap = authority.get("kind") == "autonomous-slice-plan-gap-v1"
-            source = Path(__file__).with_name("slice_plan_gap_phase.py" if plan_gap else "slice_repo_repair_phase.py")
+            failed_check = authority.get("kind") == "autonomous-slice-failed-check-v2"
+            source = Path(__file__).with_name("slice_plan_gap_phase.py" if plan_gap else
+                                               "slice_failed_check_phase.py" if failed_check else "slice_repo_repair_phase.py")
             spec = importlib.util.spec_from_file_location("ship_integration_phase_binding", source)
             binding = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(binding)
             if record["event"] == "phase-start":
                 integration_details = {}
                 record["slice_integration_source"] = (binding.validate_start(contract_path, record, workflow=workflow)
-                    if plan_gap else binding.validate(contract_path, record, workflow=workflow, details=integration_details))
+                    if plan_gap or failed_check else binding.validate(contract_path, record, workflow=workflow, details=integration_details))
                 repo_events = self.access.history(Path(contract_path).parent / record["repo"], value)
                 if repo_events and repo_events[0][2].get("non_git_inventory_path") is not None:
                     self.state.require(value.get("telemetry_policy", {}).get("non_git_inventory_required") is True,
@@ -727,19 +805,21 @@ class PhaseRecorder:
                     "action", "previous_state_path", "previous_state_sha256", "round",
                     "integration_checkpoint_path", "integration_checkpoint_sha256")),
                     "Integration phase end differs from its start")
-                observation = (binding.validate_end(contract_path, record, workflow=workflow) if plan_gap else
+                observation = (binding.validate_end(contract_path, record, workflow=workflow) if plan_gap or failed_check else
                     binding.validate(contract_path, record, workflow=workflow, pending_edits=True,
                         allow_unknown_author=record.get("status") != "passed"))
                 self.state.require(observation == start.get("slice_integration_source"),
                                    "Integration phase source binding changed")
                 record["slice_integration_source"] = observation
-                if plan_gap:
+                if plan_gap or failed_check:
                     task_path = Path(contract_path).parent / "tasks" / (record["phase_id"] + ".json")
                     journal_source = Path(__file__).with_name("slice_plan_gap_journal.py")
                     journal_spec = importlib.util.spec_from_file_location("ship_plan_gap_phase_journal", journal_source)
                     journal_binding = importlib.util.module_from_spec(journal_spec)
                     journal_spec.loader.exec_module(journal_binding)
-                    record["slice_plan_gap_journal"] = journal_binding.snapshot(contract_path, value, record["repo"],
+                    journal_field = "slice_plan_gap_journal" if plan_gap else "slice_failed_check_journal"
+                    inventory_field = "slice_plan_gap_end_inventory" if plan_gap else "slice_failed_check_end_inventory"
+                    record[journal_field] = journal_binding.snapshot(contract_path, value, record["repo"],
                         record["slice_id"], record["phase_id"], task_path, workflow=workflow)
                     task = workflow.guarded_load(task_path, value)
                     registered = workflow.scope_input(task["touched"], value)
@@ -752,7 +832,7 @@ class PhaseRecorder:
                         observed = module.observation(value, record["repo"], record["slice_id"], record["phase_id"],
                             workflow.guarded_sha(contract_path, value), record["integration_checkpoint_sha256"], snapshot,
                             workflow=workflow, registered=registered)
-                        record["slice_plan_gap_end_inventory"] = {"kind": "non-git", "observation": observed}
+                        record[inventory_field] = {"kind": "non-git", "observation": observed}
                     else:
                         self.state.require(start.get("slice_git_integration_inventory") is not None,
                                            "Slice plan-gap has no full source inventory")
@@ -765,7 +845,7 @@ class PhaseRecorder:
                         observed = module.observation(value, record["repo"], record["slice_id"], record["phase_id"],
                             workflow.guarded_sha(contract_path, value), record["integration_checkpoint_sha256"],
                             {"path": initial["path"], "sha256": initial["sha256"]}, snapshot, registered, workflow=workflow)
-                        record["slice_plan_gap_end_inventory"] = {"kind": "git", "observation": observed}
+                        record[inventory_field] = {"kind": "git", "observation": observed}
                 if start.get("slice_integration_inventory") is not None:
                     record["slice_integration_inventory"] = start["slice_integration_inventory"]
                 if start.get("slice_git_integration_inventory") is not None:
@@ -1354,7 +1434,19 @@ class PhaseRecorder:
         if recovery_deadline is not None:
             self.state.require(datetime.now(timezone.utc) < recovery_deadline,
                                "Autonomous deadline expired before recovered review phase publication")
-        self.state.write_once(output, record, pinned=True)
+        def verify_before_link():
+            if before_link is not None:
+                before_link()
+            if recovery_deadline is not None:
+                self.state.require(datetime.now(timezone.utc) < recovery_deadline,
+                                   "Autonomous deadline expired before recovered review phase publication")
+            if publication_deadline is not None and datetime.now(timezone.utc) >= publication_deadline:
+                raise TimeoutError("Phase publication deadline expired")
+
+        if before_link is None and recovery_deadline is None and publication_deadline is None:
+            self.state.write_once(output, record, pinned=True)
+        else:
+            self.state.write_once(output, record, pinned=True, before_link=verify_before_link)
         return record
 
     def bind_review_source(self, contract_path, value, record, start):

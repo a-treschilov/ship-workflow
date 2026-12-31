@@ -58,6 +58,7 @@ class SliceTransitionAccess(NamedTuple):
     slice_pre_review_retry_proof: Any
     slice_repo_repair_proof: Any
     slice_plan_gap_proof: Any
+    slice_failed_check_proof: Any
     slice_only_review_base: Any
     slicer: Any
     source_names: Any
@@ -263,7 +264,8 @@ def validate_transition_evidence(context, *, access):
                 if previous.get("integration_path"):
                     checkpoint = guarded_load(absolute_file(previous["integration_path"], value), value)
                     authority = guarded_load(absolute_file(checkpoint.get("authorization_path"), value), value)
-                    if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+                    if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1",
+                                                 "autonomous-slice-failed-check-v2"}:
                         compared = set(source_files)
                 require(all(source_files.get(key, state.MISSING) == final_files.get(key, state.MISSING) for key in compared)
                         and finding_source.get("head") == final.get("head"), "Slice repair verification source differs")
@@ -298,6 +300,9 @@ def validate_transition_evidence(context, *, access):
                 elif authorization.get("kind") == "autonomous-slice-plan-gap-v1":
                     sealed += access.slice_plan_gap_proof(contract_path, value, repo, slice_id, events[-1][1], previous,
                                                          {**request, "at": data["at"]}, final)
+                elif authorization.get("kind") == "autonomous-slice-failed-check-v2":
+                    sealed += access.slice_failed_check_proof(contract_path, value, repo, slice_id, events[-1][1], previous,
+                                                              {**request, "at": data["at"]}, final)
         for key in ("accepted_files", "dependency_states", "review_fingerprint"):
             data.pop(key, None)
     delivery = None
@@ -327,7 +332,8 @@ def validate_transition_evidence(context, *, access):
             if integration_path:
                 checkpoint = guarded_load(absolute_file(integration_path, value), value)
                 authority = guarded_load(absolute_file(checkpoint.get("authorization_path"), value), value)
-                if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+                if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1",
+                                             "autonomous-slice-failed-check-v2"}:
                     compared = names.keys(check_scope)
             require(check_source.get("repo_path") == final.get("repo_path") and check_source.get("head") == final.get("head")
                     and all(source_files.get(key, state.MISSING) == final_files_for_check.get(key, state.MISSING)
@@ -473,8 +479,16 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
         inherited_seals = event.get("artifact_hashes", {})
     request = guarded_load(absolute_file(request_path, value), value)
     require(isinstance(request, dict), "Slice request must be an object")
-    require(not access.pending_slice_failed_check(contract_path, repo),
-            "A failed-check repair reserves this repository")
+    failed_reserved = access.pending_slice_failed_check(contract_path, repo)
+    if failed_reserved:
+        candidate_path = request.get("integration_path") or previous.get("integration_path")
+        require(isinstance(candidate_path, str), "A failed-check repair reserves this repository")
+        candidate = guarded_load(absolute_file(candidate_path, value), value)
+        require(candidate.get("slice_id") == slice_id
+                and candidate.get("authorization_path") == failed_reserved["reference"]["path"]
+                and candidate.get("authorization_sha256") == failed_reserved["reference"]["sha256"]
+                and slice_id in failed_reserved["authorization"]["execution_order"],
+                "Slice transition differs from the reserved failed check")
     reserved = access.pending_slice_repo_recovery(contract_path, repo)
     if reserved:
         candidate_path = request.get("integration_path") or previous.get("integration_path")
@@ -602,7 +616,8 @@ def slice_transition(contract_path, repo, slice_id, schedule_path, request_path,
     if candidate_checkpoint:
         candidate = guarded_load(absolute_file(candidate_checkpoint, value), value)
         authority = guarded_load(absolute_file(candidate.get("authorization_path"), value), value)
-        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1",
+                                     "autonomous-slice-failed-check-v2"}:
             start_source = manifest(value, repo, candidate.get("start_manifest"))
             capture_scope.update(start_source["files"])
     final = fresh(value, repo, request.get("source_manifest"), sorted(capture_scope))

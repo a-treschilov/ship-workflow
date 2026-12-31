@@ -33,7 +33,14 @@ def prepare_plan(project, contract, value, repo, previous_path, previous, path, 
         argv = [sys.executable, "-I", "-B", review.HELPER, "review-fix-next", "--contract", str(contract), "--repo", repo]
         if prior_capsule:
             argv += ["--capsule-path", prior_capsule]
-        completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace")
+        options = {}
+        binding = runtime.state.controller_binding.current()
+        if binding is not None:
+            if binding["contract_sha256"] is None:
+                raise ValueError("Review repair precheck needs a selected contract hash")
+            argv.append("--access-binding-stdin")
+            options["input"] = json.dumps(binding)
+        completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace", **options)
         try:
             plan = json.loads(completed.stdout)
         except ValueError as error:
@@ -189,13 +196,15 @@ def select_attempt(project, contract, value, repo, previous_path, previous):
         runtime.guard(contract, [end_path, decision_path, next_task, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, identifier, previous_path, workflow=workflow,
-                                   journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, identifier, previous_path,
+                                                         workflow=workflow, journal=journal, agent=phase.agent_operation)
             except BlockingIOError:
                 return identifier, number, {"status": "running", "phase_id": identifier}
             if number == limit:
                 return identifier, number, {"status": "blocked", "phase_id": identifier,
                     "reason": "Review repair technical retries exhausted", "failure": "pre-intent",
+                    "diagnostic_path": str(preintent.paths(contract, repo, identifier)[1]),
+                    "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
                     "technical_retries_used": number, "technical_retries_limit": limit}
             continue
         if not phase.artifact_exists(end_path):
@@ -391,7 +400,11 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observation["status"] in {"running", "uncertain"}:
-            return {"status": observation["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observation.get("binding_status") == "unverified"
+                               and observation["status"] == "uncertain" else observation["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observation["binding_reason"], "observation": observation}
+                       if observation.get("binding_status") == "unverified" else {})}
         try:
             implementation.artifact_helper(project, "--task", task_path, "scope-check")
         except ValueError as error:
@@ -405,11 +418,13 @@ def _advance(project, contract, value, repo, host, executable, verify_models):
             applied, draft, matrix = handoff_paths(contract, evidence, round_dir, previous, handoff)
             checkpoint = author_dir / "checkpoint.json"
             runtime.guard(contract, [checkpoint])
-            implementation.publish_once(contract, checkpoint, response.checkpoint(identifier, observation["agent"]["session_id"],
-                applied, draft, task_path, matrix, hash_file=journal.file_sha256))
-            outcome = "passed"
-        except (ValueError, KeyError, TypeError):
+            checkpoint_value = response.checkpoint(identifier, observation["agent"]["session_id"],
+                applied, draft, task_path, matrix, hash_file=journal.file_sha256)
+        except (ValueError, KeyError, TypeError, FileNotFoundError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         recorded = phase.finish(project, contract, identifier, status=outcome,
                                 checkpoint_path=str(checkpoint) if outcome == "passed" else None)
         if recorded["status"] != "recorded":

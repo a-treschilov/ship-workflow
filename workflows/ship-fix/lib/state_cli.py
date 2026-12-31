@@ -161,6 +161,7 @@ def build_parser(description, end_reasons):
             sub.add_argument("--repo", required=True)
         if name == "transition":
             sub.add_argument("--file", required=True)
+            sub.add_argument("--autonomous-deadline", action="store_true", help=argparse.SUPPRESS)
         if name in ("review-budget", "validate-history"):
             sub.add_argument("--slice")
         if name == "packet":
@@ -169,6 +170,7 @@ def build_parser(description, end_reasons):
         if name not in ("validate-contract", "validate-history", "review-budget"):
             sub.add_argument("--out", required=True)
     sub = commands.add_parser("phase")
+    sub.add_argument("--autonomous-deadline", action="store_true", help=argparse.SUPPRESS)
     sub.add_argument("--contract", required=True)
     sub.add_argument("--file")
     sub.add_argument("--repo")
@@ -201,6 +203,7 @@ def build_parser(description, end_reasons):
     sub.add_argument("--slice-id")
     sub.add_argument("--out", required=True)
     sub = commands.add_parser("record-evidence")
+    sub.add_argument("--autonomous-deadline", action="store_true", help=argparse.SUPPRESS)
     sub.add_argument("--contract", required=True)
     sub.add_argument("--repo")
     sub.add_argument("--batch")
@@ -227,4 +230,7 @@ def build_parser(description, end_reasons):
     mode.add_argument("--repo")
     mode.add_argument("--all-repos", action="store_true")
     sub.add_argument("--verbose", action="store_true")
+    for name in ("validate-run", "validate-submission", "record-evidence", "review-fix-next", "phase", "transition", "slice-transition", "slice-gate",
+                 "snapshot-deliverables", "packet", "review-budget", "complete"):
+        commands.choices[name].add_argument("--access-binding-stdin", action="store_true", help=argparse.SUPPRESS)
     return parser

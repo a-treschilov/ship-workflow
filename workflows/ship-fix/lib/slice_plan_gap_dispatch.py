@@ -86,7 +86,8 @@ def bound_prompt(value, repo, slice_id, task_path, checkpoint_path, checkpoint_s
     return "Bound slice plan-gap repair inputs (JSON):\n" + json.dumps(context, sort_keys=True, ensure_ascii=True) + "\n\n"
 
 
-def finalize(project, contract, value, repo, slice_id, identifier, checkpoint_path, checkpoint_sha, *, implementation):
+def finalize(project, contract, value, repo, slice_id, identifier, checkpoint_path, checkpoint_sha, *, implementation,
+             failed_check=False):
     """Publish the observed author result as unverified slice work."""
     workflow, phase, journal = implementation.workflow, implementation.phase, implementation.journal
     rows = workflow.history(contract.parent / repo / "slices" / slice_id, value)
@@ -124,10 +125,11 @@ def finalize(project, contract, value, repo, slice_id, identifier, checkpoint_pa
                                        workflow.repo_read_excludes(value, repo), policies=workflow.read_policy(value))
     source, request_path = directory / "source.json", directory / "transition-request.json"
     implementation.publish_once(contract, source, captured)
+    task_field = "slice_failed_check_task_path" if failed_check else "slice_plan_gap_task_path"
+    capsule_field = "slice_failed_check_capsule_path" if failed_check else "slice_plan_gap_capsule_path"
     request = {"status": "edited-unverified", "action": "integration-fix", "source_manifest": str(source),
                "base_manifest": previous["base_manifest"], "touched": touched, "repair_phase_id": identifier,
-               "integration_path": str(checkpoint_path), "slice_plan_gap_task_path": str(task_path),
-               "slice_plan_gap_capsule_path": str(capsule)}
+               "integration_path": str(checkpoint_path), task_field: str(task_path), capsule_field: str(capsule)}
     if matrix is not None:
         request["matrix_path"] = str(matrix)
     implementation.publish_once(contract, request_path, request)

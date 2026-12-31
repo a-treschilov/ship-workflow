@@ -300,6 +300,7 @@ def start(directory, identifier):
             error.phase_id = identifier
             phase, _ = operation_journal.read(Path(task["phase_start_path"]))
             error.repo, error.phase = phase.get("repo"), phase.get("phase")
+            error.slice_id = phase.get("slice_id")
             raise error
     return operation_journal.start_worker(directory, identifier, task["argv"], task["cwd"], task["prompt"],
                                           task["locks"], policy_contract=task["contract_path"])
@@ -367,6 +368,9 @@ def artifact_paths(directory, identifier, observation):
         names += ["-process.json", "-process-end.json"]
     else:
         names.append("-result.json")
+    intent, _ = operation_journal.read(directory / (identifier + "-intent.json"))
+    if isinstance(intent, dict) and "worker_binding_sha256" in intent:
+        names += ["-worker-request.json", "-worker-binding.json"]
     paths = [directory / (identifier + name) for name in names]
     return [str(path) for path in paths]
 
@@ -539,6 +543,37 @@ def verify_repair_source(task, *, inherited_value=None):
                     pending = sorted(names.keys(result["chain"]["reconciled"]) - names.keys(result["chain"]["recognized"]))
                     if pending and task["prompt"].splitlines().count(retry.reconciliation_marker(pending)) != 1:
                         raise ValueError("Slice plan-gap retry lacks its reconciliation")
+            elif authority.get("kind") == "autonomous-slice-failed-check-v2":
+                observation = load("slice_failed_check_phase").validate_start(contract_path, phase, workflow=workflow)
+                retry = load("slice_failed_check_retry")
+                checkpoint_sha = phase["integration_checkpoint_sha256"]
+                attempt = retry.attempt_number(phase["phase_id"], checkpoint_sha)
+                if attempt:
+                    prior = retry.validate_prior(contract_path, value, phase["repo"], phase["slice_id"],
+                        Path(phase["integration_checkpoint_path"]), checkpoint_sha, checkpoint, attempt,
+                        workflow=workflow, journal=operation_journal, agent=load("agent_operation"))
+                    retry.verify_retry_start(contract_path, value, phase["repo"], phase["slice_id"], phase["phase_id"],
+                                             checkpoint_sha, phase, prior, workflow=workflow, live=True)
+                    marker, *_ = load("slice_plan_gap_preintent").paths(contract_path, retry.identifier(checkpoint_sha, attempt - 1))
+                    reference = load("agent_repair_retry").reference_marker(
+                        {"path": str(marker), "sha256": workflow.guarded_sha(marker, value)})
+                    if task.get("prompt", "").splitlines().count(reference) != 1:
+                        raise ValueError("Failed-check retry lacks its recorded predecessor")
+                attribution = workflow.guarded_load(authority["attribution_path"], value)
+                task_path = contract_path.parent / "tasks" / (phase["phase_id"] + ".json")
+                prefix = load("slice_failed_check_dispatch").bound_prompt(value, phase["repo"], phase["slice_id"],
+                    task_path, phase["integration_checkpoint_path"], phase["integration_checkpoint_sha256"],
+                    checkpoint, authority, attribution, workflow=workflow)
+                history = workflow.history(contract_path.parent / phase["repo"] / "slices" / phase["slice_id"], value)
+                if not history or not isinstance(history[0][2].get("implementation_phase_id"), str):
+                    raise ValueError("Failed-check original author operation is missing")
+                original = load_task(contract_path.parent / "operations", history[0][2]["implementation_phase_id"],
+                                     check_live_role=False)
+                if (task.get("role") != original.get("role") or task.get("host") != original.get("host")
+                        or task.get("role_sha256") != original.get("role_sha256")
+                        or task.get("session_id") != checkpoint["author_agent_id"]
+                        or not task.get("prompt", "").startswith(prefix)):
+                    raise ValueError("Failed-check task differs from the original author or attribution")
             else:
                 observation = load("slice_repo_repair_phase").validate(contract_path, phase, workflow=workflow)
             if observation != phase.get("slice_integration_source"):
@@ -836,7 +871,10 @@ def inspect(directory, identifier, *, recorded_end=None, read_policy=None, expec
     runtime_access.guard(task["contract_path"], [*operation_journal.operation_paths(directory, identifier),
                          Path(directory) / (identifier + "-process.json"),
                          Path(directory) / (identifier + "-process-end.json")])
-    record = operation_journal.inspect(directory, identifier)
+    record = (operation_journal.inspect(directory, identifier) if recorded_end is not None
+              else operation_journal.inspect_current(directory, identifier))
+    if record.get("binding_status") == "unverified":
+        return record
     if record.get("status") == "running" and recorded_end is not None:
         contract_path = Path(task["contract_path"])
         end_path = contract_path.parent / "telemetry" / (identifier + "-end.json")

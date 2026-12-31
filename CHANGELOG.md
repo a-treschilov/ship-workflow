@@ -4,31 +4,143 @@
 
 ### Improvements
 
+- Reobserve a confirmed scenario failure in bound status and continue after a recorded dependency correction,
+  preserving its original task, participant locks, retry history and deadline.
+- Clarify CLI help for bound resume and recovery, including the original selection, deadline and budgets.
+- Preserve implementation and repair author operations for reobservation when checkpoint publication fails instead of recording a false blocker.
+- Preserve a slice gate-repair reconciliation report and operation if publication is interrupted.
+- Identify the selected executable, operation role and available slice in a pre-dispatch host blocker.
+- Reobserve a stopped or interrupted initial author or reviewer with bound `resume`, preserving its operation and deadline and
+  reconciling its confirmed handoff before continuing.
+- Continue a confirmed author or reviewer technical failure only within its original retry budget, and revalidate
+  exhausted operation evidence before reporting that budget in bound status.
+- Confirm unregistered paths against the starting inventory without changing scope history before reporting or
+  retrying an author's scope-reconciliation failure.
+- Record the selected initial-author or reviewer operation before dispatch so interrupted starts retain its identity.
+- Preserve an original slice author's confirmed deletion when checking a later repair's narrower scope.
+- Recheck guardian output hashes before sealing an interrupted direct check into a failed-check reservation, and
+  apply the read policy before inspecting operation output.
+- Recognize the original pre-intent retirement proof for a failed-check slice author during later settlement.
+- Preserve the selected worker binding while applying additional read restrictions during settlement inspection.
+- Omit inconsistent repair-budget counters from status and require evidence inspection when an audited budget
+  contradicts its used, reserved or remaining values.
+- Report technical retry usage for slice and whole-repository pre-review checks and gates, keeping the failed check's
+  budget separate from a subsequent attribution operation and its dependency recovery budget.
+- Refuse integrated-slice attribution dispatch when read exclusions prevent the supervisor from safely reobserving it;
+  report the operation as uncertain without importing its helpers.
+- Report matching or inaccessible attribution evidence as uncertain when controller status is missing, without
+  opening unbound operations. Direct status, resume and recovery reject an already-symlinked contract file; stop
+  retains its existing behavior.
+- Document proportional design and verification so changes focus on requested behavior and concrete risks.
+- Permit bound recovery and continuation of an exhausted initial-author or reviewer host launch after independently observing its
+  correction, preserving the original retirement evidence and recovery budget.
+- Preserve the original inherited-policy sequence in nested controller bindings so existing worker evidence can be
+  reobserved without weakening its read restrictions.
+- Charge a confirmed controller spawn failure to the existing state-specific controller retry budget; preserve an
+  unconfirmed launch for reconciliation rather than starting it again.
+- Record a stop during first-start validation so the same run can later start with its original deadline.
+- Retain the original lock identity for new bound preflight workers, seal it into their requests and intents,
+  and require verification before reporting their results, retiring an unstarted worker or recording recovery.
+- Return the original controller configuration hash at start. Bound `status`, `auto-status`, `recover` and `recover-preflight`
+  accept host-retained selection and policy inputs; a confirmed empirical preflight failure or unavailable check
+  dependency can be reobserved, and a correction can be recorded without resetting the run. Bound resume revalidates a
+  recorded preflight or unavailable pre-review/gates dependency correction and continues the same controller,
+  including a historical preflight worker when the original controller selection is available.
+- Recheck the controller deadline immediately before launch and the preflight recovery deadline at publication;
+  retain all affected worker locks across recovery publication, including mixed historical attempts.
+- Observe an existing integrated-slice attribution in the active controller without dispatching another check or
+  worker, within its original deadline. Observation stops for read exclusions until helper imports are auditable.
+  A confirmed worker result can restore a missing phase end under the original binding. Bound resume can rejoin an
+  orderly stopped observation without read exclusions; uncertain dispatch and recovery remain unavailable.
+- Preserve an attribution dispatch or observation across interruption, and prevent guard restart while its operation
+  is unconfirmed or inaccessible. Keep the failed check's observation separate from the attribution worker's
+  observation. Direct start still requires a trusted original policy to handle a missing status safely.
+- Recheck repository lock identities immediately before publishing an observed attribution; a replaced lock
+  requires reconciliation instead of publishing under an unverified lock.
+- Refuse a direct controller start when saved configuration exists but status is missing, except after a confirmed
+  pre-dispatch cancellation or spawn failure, or when status is unreadable or invalid; report the prior operation as potentially live without opening unbound operation artifacts.
+- Preserve uncertainty when starting, observing or stopping a saved run whose controller or guard lock is missing or
+  unverifiable, without recreating the missing lock.
+- Refuse to recreate a missing control lock for a saved controller.
+- Request a graceful stop from a still-held guard without recreating a missing controller lock, and retain the need
+  for reconciliation.
+- Recheck available lock identities at stop-request publication and report when a failed request may already exist.
+- Permit a stop request during first-start validation and recheck it before creating controller locks or launching;
+  leave a rejected first start unstarted when validation fails.
+- Revalidate a concurrently changed controller status before accepting it, retaining the earlier status when the
+  newer one contains an unconfirmed worker observation.
+- Preserve saved worker observations and require current verification under the original binding before restarting
+  the controller. Direct resume cannot yet perform that verification, including after a finished preflight.
+- Keep an inaccessible, missing or unbound failed-check observation visible as a possibly live operation; a
+  terminal result from an unverified worker does not prove that the original worker has exited.
+- Join a recovery reservation after lock contention even when an unsuccessful observation completes during the wait,
+  avoiding an extra recovery attempt for a concurrent request. Ambiguous lock ownership is reported without spending
+  another attempt; a missing lock or possible publication after lock replacement requires reconciliation.
+- Bind the recovery lock to a filesystem hard-link identity anchor. If that identity is unavailable, preserve
+  potentially live operations and unknown budget usage for reconciliation instead of recreating the lock.
+- Require a confirmed, bound failed-check result before starting new independent attribution after slice integration;
+  keep historical attribution auditable.
+- Audit pre-intent check evidence through the guarded artifact reader when validating a gate repair.
+- Refuse new repository-check recovery observations and fresh retries while the failed check operation lacks a
+  confirmed result; report possible active correction work as uncertain and preserve historical recovery audit.
+- Report recovery history as being updated while its writer holds the lock, including before a request is published;
+  a recorded completion remains uncertain until its recovery budget can be audited.
 - Diagnose declared unavailable dependencies in failed repository checks and fix scenarios and support bounded same-run recovery
   after a confirmed correction, retaining the observations and check retry history.
 - Rejoin an unstarted recovery observation after a controller restart while bounding its execution and preserving
   the original autonomous deadline.
+- Verify the original worker binding when a live recovery rejoins a previously recorded dependency observation.
 - Report an unconfirmed or missing recovery operation without restarting it, including after an observation was recorded.
 - Independently attribute failed checks after slice integration and report confirmed owners and affected dependencies.
-- Explain when scoped slice repair is unavailable because descendants of earlier writers and checks cannot be verified as exited.
+- Bind new scoped failed-check authorization intents to the exact published bytes and record that requirement in
+  new contracts. Record an earlier publication boundary and report missing, mismatched or unproven legacy
+  publication evidence as uncertain.
+- Route independently attributed failures after slice integration to the original author, recheck affected slices,
+  and preserve the existing gate-fix budget and evidence.
 - Preserve the lifecycle stage and available operation observations in controller status; require observation or
   evidence inspection before suggesting recovery when an operation is live, uncertain or inaccessible.
+- Retain recorded review-budget reservations and historical and cumulative usage in status diagnostics, including
+  budgets nested in repair prechecks and when auto-status cannot audit the controller; include cumulative usage in
+  audited repository and slice budgets.
+- Preserve the observed controller stage, operation, budgets and evidence in a conflicting bootstrap response,
+  while retaining the conflict reason and reconciliation guidance.
+- Reconcile stale operation activity only against its currently verified controller binding; retain separate
+  bootstrap observations and require evidence inspection for missing or unbound operation records.
+- Report recorded completion as uncertain while it conflicts with unconfirmed operations, preserving the original
+  status and restoring completion only after the conflicting observation is bound and confirmed.
+- Preserve and inspect a prior phase when completion revalidation reports an archive blocker, without replacing
+  the archive stage or clearing unrelated operation evidence.
+- Bind auto-status observation and budget diagnosis to the same contract and inherited read policy; report a
+  failed binding or an unauditable completed result as uncertain.
+- Allow an active host to bind auto-status to its independently retained contract path and SHA-256, rejecting
+  a mismatched bootstrap receipt before controller diagnosis.
+- Check the caller's exclusions before loading bootstrap for auto-status, conservatively rejecting ambiguous
+  helper paths and aliases that cannot be checked at that point.
+- Include retirement and worker-diagnostic evidence when pre-intent slice author or repair launches exhaust
+  their technical retry budget.
 - Require evidence inspection before resuming or recovering when status cannot audit recovery, repository or
-  slice repair budgets, while preserving active observation and completed-run guidance.
+  slice repair budgets; keep observing active work and report an unauditable completion as uncertain.
 - Require evidence inspection instead of suggesting new work after an expired or invalid recorded deadline.
 - Reconcile bootstrap attempt history before reporting completion or restarting, and expose unresolved recovery
   requests and unconfirmed workers in status guidance.
-- Report an incomplete response from an exited bootstrap as uncertain, since its controller may already have started.
+- Report an incomplete response without a verified target receipt as uncertain, since its controller may already have started.
 - Preserve uncertainty after a bootstrap process failure recorded after intent, instead of automatically starting a
   second attempt that could race a controller already launched by the first.
 - Report a live, retirement-bound host-executable diagnostic after an exhausted initial-author pre-intent launch.
 - Report the same diagnostic for an exhausted repository reviewer's retired pre-intent launch.
+- Recommend recovery for a retired reviewer only after confirming its bound launch and host observation; keep
+  observing when the necessary locks are busy and respect the original deadline.
 - Permit a separately observed reviewer host correction to resume the same independent review within the shared
   recovery allowance and retain its evidence in the resulting review history.
 - Permit a separately observed host-executable correction to resume that initial author within the shared recovery
   allowance, retaining prior retry categories and the original run evidence. Bind each observation's interpreter
   to the current helper or the recorded recovery request before execution.
 - Reconcile a recorded controller after a confirmed bootstrap worker exit and preserve its response for diagnosis.
+- Record the selected run before controller control so authenticated output can locate it after a bootstrap worker
+  exits without its final response, while retaining historical output compatibility and unresolved evidence.
+- Seal controller-bound amendment checks, their handoffs, retry history and protected baselines alongside the
+  selected evidence. New autonomous contracts require their operation binding; historical contracts retain
+  their prior selection format.
 - Reconcile active operations on controller resume when the saved host executable is temporarily unavailable.
 - Report a concurrent controller start as uncertain while its status is being published, instead of failing a
   simultaneous resume or starting another controller.

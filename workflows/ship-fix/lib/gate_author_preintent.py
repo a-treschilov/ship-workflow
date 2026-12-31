@@ -27,7 +27,7 @@ def paths(contract, repo, identifier, kind):
             root / repo / "author" / identifier / plan)
 
 
-def decision(contract, value, repo, identifier, state_path, kind, *, workflow, journal, agent):
+def decision(contract, value, repo, identifier, state_path, kind, *, workflow, journal, agent, live=True):
     marker, diagnostic, task_path, dispatch_path, launch_path, start_path, artifact_path, role_path, plan_path = paths(contract, repo, identifier, kind)
     for path in (*paths(contract, repo, identifier, kind), Path(state_path)):
         workflow.guard_path(path, value)
@@ -53,7 +53,7 @@ def decision(contract, value, repo, identifier, state_path, kind, *, workflow, j
     expected = {"schema_version": 1, "id": identifier, "argv": task["argv"], "cwd": task["cwd"],
                 "stdin_sha256": hashlib.sha256(task["prompt"].encode()).hexdigest(), "locks": task["locks"],
                 "policy_contract": str(contract)}
-    if launch != expected:
+    if not journal.worker_launch_matches(launch, expected, launch_path, inherited_policy=value.get("_read_policy", ()), expected_sha256=value.get("_expected_contract_sha256"), live=live):
         raise ValueError("Gate author launch differs from its task")
     with journal.open_regular(diagnostic) as handle:
         if not handle.read():
@@ -117,7 +117,7 @@ def validate(contract, value, repo, identifier, state_path, kind, *, workflow, j
     marker, *_ = paths(contract, repo, identifier, kind)
     workflow.guard_path(marker, value)
     saved, _ = journal.read(marker)
-    expected = decision(contract, value, repo, identifier, state_path, kind, workflow=workflow, journal=journal, agent=agent)
+    expected = decision(contract, value, repo, identifier, state_path, kind, workflow=workflow, journal=journal, agent=agent, live=live)
     if isinstance(saved, dict) and "scope" not in saved and "source_scope" not in saved:
         expected = {key: item for key, item in expected.items() if key not in {"scope", "source_scope"}}
     if saved != expected:
@@ -128,4 +128,4 @@ def validate(contract, value, repo, identifier, state_path, kind, *, workflow, j
             raise BlockingIOError("Gate author worker lock is busy")
         if status != "absent":
             raise ValueError("Gate author worker is not confirmed absent")
-    return list(map(str, paths(contract, repo, identifier, kind)))
+    return list(map(str, paths(contract, repo, identifier, kind))) + retirement.binding_paths(contract, value, identifier, workflow=workflow, journal=journal)

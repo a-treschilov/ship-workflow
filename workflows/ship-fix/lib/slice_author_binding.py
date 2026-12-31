@@ -17,6 +17,10 @@ def gate_components():
 
 def integration_context(contract, value, repo, slice_id, repair_event, ready_path, *, workflow, recorded=None):
     """Bind a slice-review repair to the in-progress repo integration reservation."""
+    policies, _ = workflow.helper_contract_binding(str(contract), workflow.read_policy(value),
+                                                    value.get("_expected_contract_sha256"))
+    if policies:
+        value = workflow.with_read_policy(value, policies)
     checkpoint_path = repair_event.get("integration_path")
     workflow.require(isinstance(checkpoint_path, str), "Slice review repair lacks its integration checkpoint")
     workflow.guard_path(checkpoint_path, value)
@@ -27,6 +31,35 @@ def integration_context(contract, value, repo, slice_id, repair_event, ready_pat
     workflow.require(checkpoint.get("slice_id") == slice_id, "Slice review repair has another checkpoint")
     authority = workflow.guarded_load(checkpoint["authorization_path"], value)
     plan_gap = authority.get("kind") == "autonomous-slice-plan-gap-v1"
+    failed_check = authority.get("kind") == "autonomous-slice-failed-check-v2"
+    if failed_check:
+        workflow.require(not policies, "Failed-check review repair requires unrestricted read policy")
+        checked = workflow.verify_failed_check_checkpoint(str(contract), repo, slice_id, checkpoint_path, checkpoint_sha)
+        if recorded is None:
+            reserved = workflow.pending_slice_failed_check(str(contract), repo)
+        else:
+            workflow.require(isinstance(recorded, dict) and set(recorded) == {"checkpoint", "reservation"}
+                             and isinstance(recorded["reservation"], dict)
+                             and set(recorded["reservation"]) == {"path", "sha256"},
+                             "Invalid integration repair observation")
+            reference = recorded["reservation"]
+            reserved = workflow.verify_failed_check_reservation_historical(str(contract), repo, reference["path"], reference["sha256"])
+        workflow.require(reserved is not None and checked["reservation_path"] == reserved["path"]
+                         and checked["reservation_sha256"] == reserved["sha256"]
+                         and reserved["reference"] == {"path": checked["authorization_path"], "sha256": checked["authorization_sha256"]}
+                         and slice_id in reserved["authorization"]["execution_order"]
+                         and checked["author_agent_id"] == repair_event.get("author_agent_id"),
+                         "Slice review repair differs from the reserved failed check")
+        rows = workflow.history(Path(contract).parent / repo, value)
+        indexes = [index for index, row in enumerate(rows) if row[1] == Path(ready_path)]
+        workflow.require(len(indexes) == 1 and rows[indexes[0]][2].get("slice_failed_check_reservation") == reserved["reference"]
+                         and not any(row[2].get("slice_failed_check_reservation") == reserved["reference"]
+                                     and row[2].get("slice_failed_check_recovery_path") for row in rows[:indexes[0] + 1]),
+                         "Slice review repair failed-check reservation is no longer current")
+        result = {"checkpoint": {"path": checkpoint_path, "sha256": checkpoint_sha},
+                  "reservation": {"path": reserved["path"], "sha256": reserved["sha256"]}}
+        workflow.require(recorded is None or recorded == result, "Integration repair observation changed")
+        return result
     if recorded is None:
         reserved = (workflow.pending_slice_plan_gap(str(contract), repo) if plan_gap else
                     workflow.pending_slice_repo_recovery(str(contract), repo))
@@ -97,11 +130,17 @@ def observe(contract_path, value, repo, slice_id, *, workflow, allowed_touched=(
     repo_events = workflow.history(directory, value)
     workflow.require(repo_events, "Slice author requires repository history")
     repo_status = repo_events[-1][2].get("status")
-    integration = repo_status in {"needs-fix", "gates-passed"} and repair_state is not None and gate_failure is None
+    failed_review = (repo_status in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                     and repair_state is not None and gate_failure is None
+                     and isinstance(repo_events[-1][2].get("slice_failed_check_reservation"), dict))
+    integration = (repo_status in {"needs-fix", "gates-passed"} or failed_review) and repair_state is not None and gate_failure is None
     gap_gate = repo_status == "gates-passed" and repair_state is not None and gate_failure is not None
-    workflow.require(repo_status == "ready" or integration or gap_gate, "Slice author requires ready repository")
+    failed_gate = (repo_status in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                   and repair_state is not None and gate_failure is not None
+                   and isinstance(repo_events[-1][2].get("slice_failed_check_reservation"), dict))
+    workflow.require(repo_status == "ready" or integration or gap_gate or failed_gate, "Slice author requires ready repository")
     workflow.validate_history(str(contract), repo)
-    if gap_gate:
+    if gap_gate or failed_gate:
         reference = repo_events[-1][2].get("slice_gate_reservation", {})
         workflow.require(reference.get("slice_id") == slice_id and reference.get("slice_state_path") == str(repair_state)
                          and reference.get("path") == gate_failure.get("path")
@@ -115,7 +154,7 @@ def observe(contract_path, value, repo, slice_id, *, workflow, allowed_touched=(
         workflow.require(not target_history, "Slice implementation already started")
     else:
         expected_statuses = ({"needs-fix"} if gate_failure is None else
-                             {"implemented", "edited-unverified", "accepted"} if gap_gate else {"implemented", "edited-unverified"})
+                             {"implemented", "edited-unverified", "accepted"} if gap_gate or failed_gate else {"implemented", "edited-unverified"})
         workflow.require(target_history and target_history[-1][2].get("status") in expected_statuses
                          and str(target_history[-1][1]) == str(repair_state), "Slice repair state changed")
         target_sha = workflow.guarded_sha(repair_state, value)
@@ -261,9 +300,12 @@ def verify_historical(contract_path, value, repo, slice_id, observation, at, *, 
                       partial_source=None):
     """Replay the recorded starting source against the histories current at dispatch."""
     ready_ref = observation.get("ready_state") if isinstance(observation, dict) else None
-    gate_integration = (isinstance(observation, dict) and observation.get("gate_failure") is not None
-                        and isinstance(ready_ref, dict) and isinstance(ready_ref.get("path"), str)
-                        and workflow.guarded_load(ready_ref["path"], value).get("status") == "gates-passed")
+    ready = (workflow.guarded_load(ready_ref["path"], value)
+             if isinstance(observation, dict) and observation.get("gate_failure") is not None
+             and isinstance(ready_ref, dict) and isinstance(ready_ref.get("path"), str) else {})
+    gate_integration = (isinstance(ready, dict) and (ready.get("status") == "gates-passed" or
+                        (ready.get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                         and isinstance(ready.get("slice_failed_check_reservation"), dict))))
     if isinstance(observation, dict) and (observation.get("integration_context") is not None or gate_integration):
         with workflow.historical_gate_boundary(slice_cache):
             return _verify_historical(contract_path, value, repo, slice_id, observation, at, workflow=workflow,
@@ -300,18 +342,34 @@ def _verify_historical(contract_path, value, repo, slice_id, observation, at, *,
     repo_events = workflow.history(directory, value)
     before = [(path, event) for _, path, event in repo_events if workflow.timestamp(event["at"]) <= when]
     expected_repo_status = {"ready", "gates-passed"} if gate_failure is not None else {"ready"}
+    failed_gate = (gate_failure is not None and before and isinstance(before[-1][1].get("slice_failed_check_reservation"), dict)
+                   and before[-1][1].get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"})
+    if failed_gate:
+        expected_repo_status = {before[-1][1]["status"]}
     if integration_ref is not None:
         checkpoint = workflow.guarded_load(integration_ref["checkpoint"]["path"], value)
         authority = workflow.guarded_load(checkpoint["authorization_path"], value)
-        expected_repo_status = {"gates-passed"} if authority.get("kind") == "autonomous-slice-plan-gap-v1" else {"needs-fix"}
+        if authority.get("kind") == "autonomous-slice-failed-check-v2":
+            expected_repo_status = {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+        else:
+            expected_repo_status = {"gates-passed"} if authority.get("kind") == "autonomous-slice-plan-gap-v1" else {"needs-fix"}
     workflow.require(before and before[-1][1].get("status") in expected_repo_status, "Slice author did not start at a valid repository state")
     ready_path, ready = before[-1]
+    if failed_gate:
+        gate = ready.get("slice_gate_reservation", {})
+        workflow.require(isinstance(gate, dict) and isinstance(repair, dict) and isinstance(gate_failure, dict)
+                         and gate.get("slice_id") == slice_id
+                         and gate.get("slice_state_path") == repair.get("path")
+                         and gate.get("slice_state_sha256") == repair.get("sha256")
+                         and gate.get("path") == gate_failure.get("path")
+                         and gate.get("sha256") == gate_failure.get("sha256"),
+                         "Slice gate repair differs from the reserved failed-check failure")
     reference = {"path": str(ready_path), "sha256": workflow.guarded_sha(ready_path, value)}
     workflow.require(observation.get("ready_state") == reference, "Slice author ready state differs")
     snapshot = [row for row in workflow.history_snapshot(directory, value) if workflow.timestamp(row[2]["at"]) <= when]
     workflow.require(snapshot and snapshot[-1][1] == ready_path and snapshot[-1][3] == reference["sha256"],
                      "Slice author ready history changed")
-    if integration_ref is not None or (gate_failure is not None and ready.get("status") == "gates-passed"):
+    if integration_ref is not None or (gate_failure is not None and (ready.get("status") == "gates-passed" or failed_gate)):
         workflow.validate_history_historical(str(contract), repo, snapshot)
     else:
         workflow.validate_history(str(contract), repo, _snapshot=snapshot)
@@ -334,7 +392,7 @@ def _verify_historical(contract_path, value, repo, slice_id, observation, at, *,
         workflow.require(not prior_target, "Slice author started after its slice history")
     else:
         expected_statuses = ({"needs-fix"} if gate_failure is None else
-                             {"implemented", "edited-unverified", "accepted"} if ready.get("status") == "gates-passed"
+                             {"implemented", "edited-unverified", "accepted"} if ready.get("status") == "gates-passed" or failed_gate
                              else {"implemented", "edited-unverified"})
         workflow.require(prior_target and prior_target[-1][1].get("status") in expected_statuses
                          and repair == {"path": str(prior_target[-1][0]),
@@ -354,7 +412,18 @@ def _verify_historical(contract_path, value, repo, slice_id, observation, at, *,
             partial_keys = set(partial_files)
             workflow.require(all(source_files.get(key, workflow.state.MISSING) == content
                                  for key, content in partial_files.items()), "Partial repair source differs")
+        integration_files = {}
+        if failed_gate:
+            gate_record = workflow.guarded_load(gate_failure["path"], value)
+            dependency = gate_record.get("dependency_checkpoint")
+            checkpoint_path = dependency["path"] if dependency else target.get("integration_path")
+            workflow.require(isinstance(checkpoint_path, str), "Failed-check gate source lacks its checkpoint")
+            checkpoint = workflow.guarded_load(checkpoint_path, value)
+            integration_files = names.files(workflow.manifest(value, repo, checkpoint["start_manifest"])["files"])
+        target_keys = names.keys(target.get("touched", []))
         workflow.require(all(key in partial_keys or source_files.get(key, workflow.state.MISSING) == content
+                             or (key not in target_keys and key in integration_files
+                                 and source_files.get(key, workflow.state.MISSING) == integration_files[key])
                              for key, content in recorded_files.items()), "Slice repair source differs from review")
         if gate_failure is None and target.get("pre_review_source_manifest"):
             checked = workflow.guarded_load(target["pre_review_source_manifest"], value)

@@ -28,6 +28,7 @@ class Access(NamedTuple):
     gap_assessment_proof: Any
     guard_path: Any
     in_scope: Any
+    guarded_load: Any
     guarded_resolve: Any
     guarded_sha: Any
     repo_read_excludes: Any

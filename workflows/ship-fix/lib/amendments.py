@@ -479,16 +479,21 @@ def bind_amended_dependencies(value, repo, record, criterion, *, access):
     return amended_dependency_bindings(value, repo, record, criterion)
 
 
-def amended_execution_binding(value, repo, record, criterion, *, historical=False, access):
+def amended_execution_binding(value, repo, record, criterion, *, historical=False, access, snapshots=None):
     """Validate an added empirical requirement against the runner's sealed phase and result."""
     absolute_file = access.absolute_file
     amended_dependency_bindings = access.amended_dependency_bindings
     bound = access.bound
     check_seals = access.check_seals
     event_manifest = access.event_manifest
-    guarded_load = access.guarded_load
+    snapshots = {} if snapshots is None else snapshots
+    def guarded_load(path, current):
+        key = str(Path(path))
+        return snapshots[key]["value"] if key in snapshots else access.guarded_load(path, current)
     guarded_resolve = access.guarded_resolve
-    guarded_sha = access.guarded_sha
+    def guarded_sha(path, current):
+        key = str(Path(path))
+        return snapshots[key]["sha256"] if key in snapshots else access.guarded_sha(path, current)
     history = access.history
     manifest = access.manifest
     repo_read_excludes = access.repo_read_excludes

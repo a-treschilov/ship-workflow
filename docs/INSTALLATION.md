@@ -18,10 +18,20 @@ run. `propose` dispatches the read-only plan-checker and returns an untrusted pr
 read policy; it does not extract a proposal from a plan. New `/ship` and `/fix` requests use the autonomous
 `auto` controller by default; existing historical runs retain their recorded lifecycle. See [Development](DEVELOPMENT.md) for the proposal contract and [README](../README.md)
 for controller commands.
-For a new run with an exhausted preflight retry budget, an active supervising agent can record an environment
-correction with `recover-preflight` and resume the controller for a bounded recheck; the check must actually pass
-before work continues. Historical contracts without the separate recovery allowance retain their original limits. See the
+For a run with an exhausted preflight retry budget, an active supervising agent can record an environment
+correction with bound `recover-preflight`, supplying the independently retained contract and controller configuration
+hashes, original repositories and read policy. `start` returns `controller_config_sha256`; a verified bootstrap
+start response may expose it as well. If controller evidence exists, the legacy unbound command requires
+reconciliation. After the correction is recorded, bound `resume` with the same four inputs revalidates the original
+preflight operation and continues the same run. The same bound resume interface supports a confirmed unavailable
+pre-review or gates dependency correction and an exhausted initial-author or reviewer host launch after a confirmed correction. It can also rejoin an orderly stopped integrated-slice attribution
+observation without read exclusions; it does not dispatch a replacement worker. Direct resume cannot revalidate a
+bound worker observation. The check must actually pass before work continues. Historical contracts without the separate recovery
+allowance retain their original limits. See the
 [recovery procedure](../workflows/ship-fix/PROTOCOL.md#autonomous-blocker-diagnosis-and-recovery).
+For a diagnosed unavailable dependency, bound `recover` accepts the same four original selection inputs and the
+reported blocker ID. It records the correction and independently observes the dependency within its existing
+recovery budget; a running or uncertain observation must be observed before any retry.
 For an opted-in contract with a declared dependency probe, `recover` records a concrete correction and rechecks
 the observed condition within the run-wide recovery budget. Resume the same controller after it reports `recorded`.
 If concurrent controller requests return `uncertain` while the control operation is being published, inspect status

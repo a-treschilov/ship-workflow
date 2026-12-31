@@ -345,7 +345,7 @@ def retired_author_lineage(contract_path, value, repo, previous_path, previous, 
     return sealed, expected_source
 
 
-def validate(contract_path, value, repo, previous_path, previous, request, final, *, access):
+def validate(contract_path, value, repo, previous_path, previous, request, final, *, access, historical=False):
     is_gap = request.get("action") == "plan-gap"
     identifier = request.get("repair_phase_id")
     access.require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]+", identifier),
@@ -438,7 +438,8 @@ def validate(contract_path, value, repo, previous_path, previous, request, final
                        and budget["remaining_passes"] > 0, "Plan-gap precheck does not bind the checker and budget")
         failure_paths = [str(gap_path), *access.gap_assessment_proof(contract_path, value, repo, str(gap_path), gap,
                                                                       previous_path, previous,
-                                                                      access.event_manifest(value, repo, previous))]
+                                                                      access.event_manifest(value, repo, previous),
+                                                                      live=not historical)]
         failures = None
     else:
         failures, failure_paths, runner_paths, gate_boundary_paths = gate_failure_inputs(

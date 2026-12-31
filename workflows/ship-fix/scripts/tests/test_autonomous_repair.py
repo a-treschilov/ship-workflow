@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import unittest
@@ -81,6 +82,21 @@ class AutonomousRepairTests(LifecycleFixture, unittest.TestCase):
         self.save("contract.json", self.c)
         self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix", "repos": ["api"],
                                "started_at": "2026-01-01T00:00:00Z", "description": "Fix the original scenario"})
+
+    def test_review_repair_precheck_rejects_replaced_controller_contract(self):
+        contract = Path(self.contract)
+        expected = workflow.sha(contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        output = self.run / "repair-plan.json"
+        real_run = subprocess.run
+        def replace_before_child(*args, **kwargs):
+            contract.write_bytes(contract.read_bytes() + b" ")
+            return real_run(*args, **kwargs)
+        with repair.runtime.state.controller_binding.scope(contract, policy, expected), \
+             patch.object(repair.subprocess, "run", side_effect=replace_before_child):
+            with self.assertRaisesRegex(ValueError, "Helper contract changed"):
+                repair.prepare_plan(self.project, contract, self.c, "api", self.run / "state.json", {}, output, None)
+        self.assertFalse(output.exists())
 
     def finish_step(self, module):
         args = (self.project, self.contract, "api", "codex", str(self.executable))
@@ -565,6 +581,43 @@ class AutonomousRepairTests(LifecycleFixture, unittest.TestCase):
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             os.close(lock)
+
+    def test_interruption_after_checkpoint_publication_reuses_the_same_repair(self):
+        self.needs_fix()
+        self.executable.write_text(repair_script("repair-id"))
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        initial = repair.advance(*args, verify_models=False)
+        identifier = initial["phase_id"]
+        publish = repair.implementation.publish_once
+
+        def interrupt(contract, destination, value, **kwargs):
+            result = publish(contract, destination, value, **kwargs)
+            if destination.name == "checkpoint.json":
+                raise TypeError("controller interrupted after checkpoint")
+            return result
+
+        with patch.object(repair.implementation, "publish_once", side_effect=interrupt):
+            with self.assertRaisesRegex(TypeError, "controller interrupted"):
+                self.finish_step(repair)
+        self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
+        checkpoint = self.run / "api/author" / identifier / "checkpoint.json"
+        saved = checkpoint.read_bytes()
+        result = self.finish_step(repair)
+        self.assertEqual("edited-unverified", result["status"], result)
+        self.assertEqual(identifier, result["phase_id"])
+        self.assertEqual(saved, checkpoint.read_bytes())
+        self.assertEqual(1, workflow.history(self.run / "api")[-1][2]["review_fix_count"])
+        self.assertEqual(1, len(list((self.run / "operations").glob("auto-repair-*-task.json"))))
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_missing_repair_handoff_file_is_blocked(self):
+        self.needs_fix()
+        script = repair_script("repair-id").replace('answer = json.dumps(', 'draft.unlink()\nanswer = json.dumps(', 1)
+        self.executable.write_text(script)
+        result = self.finish_step(repair)
+        self.assertEqual("blocked", result["status"], result)
+        end = self.run / "telemetry" / (result["phase_id"] + "-end.json")
+        self.assertEqual("blocked", json.loads(end.read_text())["status"])
 
     def test_interruption_after_capsule_sealing_reuses_the_same_repair(self):
         self.needs_fix()

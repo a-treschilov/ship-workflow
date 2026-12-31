@@ -31,7 +31,8 @@ def capture_repair_source(value, repo, previous, touched, *, workflow):
     if previous.get("integration_path"):
         integration = workflow.guarded_load(previous["integration_path"], value)
         authority = workflow.guarded_load(integration["authorization_path"], value)
-        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1"}:
+        if authority.get("kind") in {"autonomous-slice-repo-review-v1", "autonomous-slice-plan-gap-v1",
+                                     "autonomous-slice-failed-check-v2"}:
             scope.update(workflow.manifest(value, repo, integration["start_manifest"])["files"])
     return workflow.state.capture(value["repo_paths"][repo], sorted(scope), previous.get("excludes", []),
                                   workflow.repo_read_excludes(value, repo), policies=workflow.read_policy(value))
@@ -95,13 +96,16 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
         runtime.guard(contract, [end_path, marker])
         if phase.artifact_exists(marker):
             try:
-                preintent.validate(contract, value, repo, slice_id, identifier, previous_path, reservation_path,
-                                   workflow=workflow, journal=journal, agent=phase.agent_operation)
+                retirement_evidence = preintent.validate(contract, value, repo, slice_id, identifier, previous_path,
+                                                         reservation_path, workflow=workflow, journal=journal,
+                                                         agent=phase.agent_operation)
             except BlockingIOError:
                 return {"status": "running", "phase_id": identifier}
             if technical_used >= limit:
                 return {"status": "blocked", "phase_id": identifier, "reason": "Slice gate repair technical retries exhausted",
-                        "failure": "pre-intent", "technical_retries_used": technical_used, "technical_retries_limit": limit,
+                        "failure": "pre-intent", "diagnostic_path": str(preintent.paths(contract, identifier)[1]),
+                        "evidence_paths": {"retirement": str(marker), "supporting": retirement_evidence},
+                        "technical_retries_used": technical_used, "technical_retries_limit": limit,
                         "scope_reconciliation_retries_used": scope_used, "scope_reconciliation_retries_limit": scope_limit}
             technical_used += 1
             continue
@@ -286,7 +290,11 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                 raise
             return {"status": "running", "phase_id": identifier, "worker_pid": worker["worker_pid"]}
         if observed["status"] in {"running", "uncertain"}:
-            return {"status": observed["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observed.get("binding_status") == "unverified"
+                               and observed["status"] == "uncertain" else observed["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observed["binding_reason"], "observation": observed}
+                       if observed.get("binding_status") == "unverified" else {})}
         scope_ok = False
         reconciliation_ref = None
         try:
@@ -304,6 +312,9 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                     record = {"schema_version": 1, "phase_id": identifier, "start_sha256": workflow.guarded_sha(start_path, value),
                               "task_sha256": workflow.guarded_sha(task_path, value), "at": datetime.now(timezone.utc).isoformat(),
                               "touched": workflow.scope_input(original_task["touched"], value), "report": report}
+                except (ValueError, KeyError, TypeError, OSError):
+                    reconciliation_ref = None
+                else:
                     with workflow.state.open_directory(author_dir, create=True):
                         pass
                     if phase.artifact_exists(report_path):
@@ -311,8 +322,6 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
                         record["at"] = saved.get("at") if isinstance(saved, dict) else None
                     implementation.publish_once(contract, report_path, record)
                     reconciliation_ref = {"path": str(report_path), "sha256": workflow.guarded_sha(report_path, value)}
-                except (ValueError, KeyError, TypeError, OSError):
-                    reconciliation_ref = None
         try:
             if not scope_ok:
                 raise ValueError("Slice gate repair scope needs reconciliation")
@@ -323,11 +332,13 @@ def _advance(project, contract, value, repo, slice_id, host, executable, verify_
             draft, matrix = response.handoff_paths(handoff, evidence)
             runtime.guard(contract, [draft, *([matrix] if matrix else [])])
             checkpoint = author_dir / "checkpoint.json"
-            implementation.publish_once(contract, checkpoint, response.checkpoint(identifier, observed["agent"]["session_id"],
-                draft, task_path, matrix, hash_file=journal.file_sha256))
-            outcome = "passed"
+            checkpoint_value = response.checkpoint(identifier, observed["agent"]["session_id"],
+                draft, task_path, matrix, hash_file=journal.file_sha256)
         except (ValueError, KeyError, TypeError, OSError):
             outcome = "blocked"
+        else:
+            implementation.publish_once(contract, checkpoint, checkpoint_value)
+            outcome = "passed"
         partial_checkpoint = None
         category, error = retry.failure_category(observed, operations, identifier, evidence, reconciliation_ref)
         if outcome != "passed" and category is not None and (scope_ok or reconciliation_ref is not None):

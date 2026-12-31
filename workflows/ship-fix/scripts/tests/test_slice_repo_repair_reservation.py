@@ -20,8 +20,19 @@ spec.loader.exec_module(reservation)
 
 class SliceRepoRepairReservationTests(SliceRecoveryTests):
 
-
-
+    def test_digest_preserves_inherited_exclusion_for_repo_reservation(self):
+        self.start_repo_recovery(finding_names=("a",), autonomous=True)
+        protected = self.run / "api/review-reservations"
+        policy = ((str(self.run), ("api/review-reservations",)),)
+        opened = workflow.state.capture_open
+        def guarded_open(path, *args, **kwargs):
+            self.assertFalse(Path(path).is_relative_to(protected), "read of excluded reservation")
+            return opened(path, *args, **kwargs)
+        with patch.object(workflow.state, "capture_open", side_effect=guarded_open):
+            summary = workflow.digest(self.contract, "api", inherited_policy=policy,
+                                      expected_sha256=workflow.sha(self.contract))
+        self.assertEqual("failed", summary["status"], summary)
+        self.assertIn("read_excludes", str(summary["errors"]))
 
     def test_reservation_never_reads_an_excluded_repo_path(self):
         secret = self.repo / "private"
@@ -91,4 +102,5 @@ class SliceRepoRepairReservationTests(SliceRecoveryTests):
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(SliceRepoRepairReservationTests(name) for name in (
         "test_concurrent_reservations_rejoin_and_preserve_budget_after_edits",
-        "test_reservation_never_reads_an_excluded_repo_path"))
+        "test_reservation_never_reads_an_excluded_repo_path",
+        "test_digest_preserves_inherited_exclusion_for_repo_reservation"))

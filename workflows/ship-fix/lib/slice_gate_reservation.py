@@ -23,16 +23,41 @@ def reserve(project, contract, repo, slice_id, *, workflow, checks, failure):
             value = workflow.contract(str(contract))
             events = workflow.history(contract.parent / repo, value)
             workflow.require(events, "Slice gate reservation requires repository history")
-            if events[-1][2].get("status") == "gates-passed":
+            workflow.check_related_budgets(value, repo, str(contract))
+            audited = workflow.validate_history(str(contract), repo)
+            record = failure.verify_historical(contract, value, repo, slice_id, published["path"], published["sha256"],
+                                               published["record"]["state_path"], workflow=workflow, checks=checks)
+            dependency = record.get("dependency_checkpoint")
+            previous_slice = workflow.guarded_load(record["state_path"], value)
+            integration_path = dependency["path"] if dependency else previous_slice.get("integration_path")
+            checkpoint = workflow.guarded_load(integration_path, value) if integration_path else None
+            failed_check = isinstance(checkpoint, dict) and checkpoint.get("kind") == "autonomous-slice-failed-check-checkpoint-v1"
+            if failed_check:
+                if dependency:
+                    active = failure.dependency_module().active_checkpoint(contract, value, repo, slice_id,
+                                                                             record["state_path"], workflow=workflow)
+                    workflow.require(dependency == {"path": active["path"], "sha256": active["sha256"]},
+                                     "Slice gate failure belongs to another dependency checkpoint")
+                else:
+                    workflow.require(not workflow.read_policy(value), "Failed-check gate repair requires unrestricted read policy")
+                    digest = previous_slice.get("artifact_hashes", {}).get(integration_path)
+                    workflow.require(isinstance(digest, str) and workflow.guarded_sha(integration_path, value) == digest,
+                                     "Slice gate predecessor does not seal its integration checkpoint")
+                    checkpoint = workflow.verify_failed_check_checkpoint(str(contract), repo, slice_id, integration_path, digest)
+                    active = workflow.pending_slice_failed_check(str(contract), repo)
+                    workflow.require(active is not None and checkpoint["reservation_path"] == active["path"]
+                                     and checkpoint["reservation_sha256"] == active["sha256"]
+                                     and {"path": checkpoint["authorization_path"], "sha256": checkpoint["authorization_sha256"]}
+                                     == active["reference"], "Slice gate failure lacks its current failed-check authority")
+                    workflow.audit_slice_history(str(contract), repo, slice_id, strict=True)
+                workflow.require(events[-1][2].get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"},
+                                 "Failed-check slice gate reservation has an invalid repository state")
+            elif events[-1][2].get("status") == "gates-passed":
                 gap = workflow.pending_slice_plan_gap(str(contract), repo)
                 workflow.require(gap is not None and slice_id in gap["authorization"]["execution_order"],
                                  "Slice gate reservation lacks plan-gap authority")
             else:
                 workflow.require(events[-1][2].get("status") == "ready", "Slice gate reservation requires ready repo")
-            workflow.check_related_budgets(value, repo, str(contract))
-            audited = workflow.validate_history(str(contract), repo)
-            record = failure.verify_historical(contract, value, repo, slice_id, published["path"], published["sha256"],
-                                               published["record"]["state_path"], workflow=workflow, checks=checks)
             slice_events = workflow.history(contract.parent / repo / "slices" / slice_id, value)
             workflow.require(slice_events and str(slice_events[-1][1]) == record["state_path"]
                              and workflow.guarded_sha(slice_events[-1][1], value) == record["state_sha256"],

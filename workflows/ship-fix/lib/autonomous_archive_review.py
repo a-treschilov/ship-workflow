@@ -60,7 +60,7 @@ def coverage_path(contract, identifier, record):
 
 def scope_marker(contract, value):
     path = Path(contract).parent / "run.json"
-    runtime.guard(contract, [path])
+    workflow.guard_path(path, value)
     metadata, digest = journal.read(path)
     if (not isinstance(metadata, dict) or metadata.get("run_id") != value["run_id"]
             or metadata.get("workflow") != "ship" or not isinstance(metadata.get("description"), str)
@@ -95,12 +95,13 @@ def prompt_for(contract, value, certificate_hash, criteria, identifier):
                                          ensure_ascii=True, separators=(",", ":")) + "\n")
 
 
-def inputs(contract, verify_completion):
-    value = workflow.contract(str(contract))
+def inputs(contract, verify_completion, *, inherited_policy=(), expected_contract_sha256=None):
+    value = workflow.contract(str(contract), inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     if value.get("workflow") != "ship" or value.get("autonomy") is None:
         raise ValueError("Whole-plan review requires an autonomous ship contract")
     certificate_path = contract.parent / "completion.json"
-    runtime.guard(contract, [certificate_path, Path(value["approved_snapshot"])])
+    runtime.guard(contract, [certificate_path, Path(value["approved_snapshot"])], inherited_policy=inherited_policy,
+                  expected_sha256=expected_contract_sha256)
     verified = verify_completion(contract, value)
     valid_status = (isinstance(verified, dict) and (verified.get("status") == "blocked" and verified.get("stage") == "archive"
                     or verified.get("status") == "completed" and verified.get("archive_status") == "not-archived"))
@@ -118,7 +119,7 @@ def scope_status(contract, value, certificate_hash):
     contract = Path(contract)
     root = contract.parent
     pointer_path = root / "archive/scope-completion.json"
-    runtime.guard(contract, [pointer_path])
+    workflow.guard_path(pointer_path, value)
     if not phase.artifact_exists(pointer_path):
         return None
     pointer, _ = journal.read(pointer_path)
@@ -131,7 +132,7 @@ def scope_status(contract, value, certificate_hash):
     report_path = Path(pointer["report_path"])
     if report_path.parent != root / "archive" or not report_path.name.startswith("auto-archive-check-"):
         raise ValueError("Scoped completion report must be run-local")
-    runtime.guard(contract, [report_path])
+    workflow.guard_path(report_path, value)
     record, report_hash = journal.read(report_path)
     if (report_hash != pointer.get("report_sha256") or not isinstance(record, dict)
             or type(record.get("schema_version")) is not int or record["schema_version"] != 1
@@ -143,7 +144,8 @@ def scope_status(contract, value, certificate_hash):
     start_path, end_path = (root / "telemetry" / (identifier + suffix) for suffix in ("-start.json", "-end.json"))
     operations = root / "operations"
     declaration_path, task_path = (operations / (identifier + suffix) for suffix in ("-dispatch.json", "-task.json"))
-    runtime.guard(contract, [start_path, end_path, declaration_path, task_path, root / "run.json"])
+    for path in (start_path, end_path, declaration_path, task_path, root / "run.json"):
+        workflow.guard_path(path, value)
     start, start_hash = journal.read(start_path)
     end, _ = journal.read(end_path)
     if (not isinstance(start, dict) or not isinstance(end, dict) or start.get("event") != "phase-start"
@@ -209,17 +211,20 @@ def scope_status(contract, value, certificate_hash):
             "assessment_path": str(report_path), "pending_requirements": result["pending_requirements"]}
 
 
-def advance(project_root, contract_path, host, executable, *, verify_models=True, verify_completion):
+def advance(project_root, contract_path, host, executable, *, verify_models=True, verify_completion,
+            inherited_policy=(), expected_contract_sha256=None):
     project, contract = Path(project_root), Path(contract_path)
     if not project.is_absolute() or not contract.is_absolute() or contract.name != "contract.json":
         raise ValueError("Whole-plan review requires absolute project and contract paths")
     operations = contract.parent / "operations"
-    runtime.guard(contract, [project, Path(executable), operations, operations / "archive-review-step.lock"])
+    runtime.guard(contract, [project, Path(executable), operations, operations / "archive-review-step.lock"],
+                  inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
     with workflow.state.open_directory(operations, create=True) as directory:
         fd = journal.descriptor_paths.open_shared_file("archive-review-step.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                                                        0o600, dir_fd=directory)
         try:
-            deadline = journal.autonomous_deadline(str(contract))
+            deadline = journal.autonomous_deadline(str(contract), inherited_policy=inherited_policy,
+                                                   expected_contract_sha256=expected_contract_sha256)
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -229,13 +234,17 @@ def advance(project_root, contract_path, host, executable, *, verify_models=True
                         return {"status": "blocked", "stage": "archive-coverage",
                                 "reason": "Autonomous deadline reached while waiting for whole-plan review"}
                     time.sleep(.05)
-            return _advance(project, contract, host, executable, verify_models, verify_completion)
+            return _advance(project, contract, host, executable, verify_models, verify_completion,
+                            inherited_policy=inherited_policy, expected_contract_sha256=expected_contract_sha256)
         finally:
             os.close(fd)
 
 
-def _advance(project, contract, host, executable, verify_models, verify_completion):
-    value, certificate_hash, criteria, plan = inputs(contract, verify_completion)
+def _advance(project, contract, host, executable, verify_models, verify_completion, *, inherited_policy=(), expected_contract_sha256=None):
+    def read_inputs():
+        return inputs(contract, verify_completion, inherited_policy=inherited_policy,
+                      expected_contract_sha256=expected_contract_sha256)
+    value, certificate_hash, criteria, plan = read_inputs()
     operations = contract.parent / "operations"
     limit = value.get("autonomy", {}).get("technical_retries", 0)
     attempt_paths = []
@@ -244,7 +253,8 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
         end_path = contract.parent / "telemetry" / (identifier + "-end.json")
         task_path = operations / (identifier + "-task.json")
         declaration_path = operations / (identifier + "-dispatch.json")
-        runtime.guard(contract, [project, Path(executable), operations, end_path, task_path, declaration_path])
+        runtime.guard(contract, [project, Path(executable), operations, end_path, task_path, declaration_path],
+                      inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
         prompt = prompt_for(contract, value, certificate_hash, criteria, identifier)
         if phase.artifact_exists(declaration_path):
             declaration, _ = journal.read(declaration_path)
@@ -263,7 +273,9 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
                         "worker_pid": worker["worker_pid"]}
             observed = phase.agent_operation.inspect(operations, identifier)
             if observed["status"] in {"running", "uncertain"}:
-                return {"status": observed["status"], "stage": "archive-coverage", "phase_id": identifier}
+                return {"status": ("blocked" if observed.get("binding_status") == "unverified" and observed["status"] == "uncertain" else observed["status"]), "stage": "archive-coverage", "phase_id": identifier,
+                        **({"reason": observed["binding_reason"], "observation": observed}
+                           if observed.get("binding_status") == "unverified" else {})}
             if observed["status"] == "absent":
                 if verify_models:
                     review.ensure_models(project, contract, host)
@@ -306,7 +318,7 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
                 if actual.get("status") != "completed" or actual.get("session_id") != boundary.get("agent_id"):
                     raise ValueError("Whole-plan checker identity differs from its operation")
                 workflow.require_independent_checker(value, actual["session_id"])
-                current, current_hash, current_criteria, current_plan = inputs(contract, verify_completion)
+                current, current_hash, current_criteria, current_plan = read_inputs()
                 if current_hash != certificate_hash or current_criteria != criteria or current_plan != plan:
                     raise ValueError("Whole-plan inputs changed during checker operation")
                 try:
@@ -329,8 +341,8 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
                           "artifact_hashes": workflow.seal_files([str(contract), str(contract.parent / "completion.json"),
                               str(contract.parent / "run.json"), current["approved_snapshot"], *attempt_paths], current)}
                 output = coverage_path(contract, identifier, record)
-                runtime.guard(contract, [output])
-                final, final_hash, final_criteria, final_plan = inputs(contract, verify_completion)
+                runtime.guard(contract, [output], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
+                final, final_hash, final_criteria, final_plan = read_inputs()
                 if final_hash != certificate_hash or final_criteria != criteria or final_plan != plan:
                     raise ValueError("Whole-plan inputs changed during publication")
                 workflow.check_seals(record["artifact_hashes"], final)
@@ -339,11 +351,12 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
                 review.review.publish_once(output, record)
                 if result["status"] == "scope-complete":
                     pointer_path = contract.parent / "archive/scope-completion.json"
-                    runtime.guard(contract, [pointer_path])
+                    runtime.guard(contract, [pointer_path], inherited_policy=inherited_policy, expected_sha256=expected_contract_sha256)
                     pointer = {"schema_version": 1, "run_id": value["run_id"], "certificate_sha256": certificate_hash,
                                "report_path": str(output), "report_sha256": workflow.guarded_sha(output, final)}
                     try:
-                        journal.publish(pointer_path, pointer, policy_contract=str(contract))
+                        journal.publish(pointer_path, pointer, policy_contract=str(contract), inherited_policy=inherited_policy,
+                                        expected_contract_sha256=expected_contract_sha256)
                     except FileExistsError:
                         existing, _ = journal.read(pointer_path)
                         if existing != pointer:
@@ -361,7 +374,7 @@ def _advance(project, contract, host, executable, verify_models, verify_completi
                         staged.update(indexes.stage(project, contract, final, staged["preparation_path"],
                                                     workflow=workflow, journal=journal))
                         def verify_ready():
-                            _, digest, accepted, approved = inputs(contract, verify_completion)
+                            _, digest, accepted, approved = read_inputs()
                             if digest != certificate_hash or accepted != criteria or approved != plan:
                                 raise ValueError("Whole-plan inputs changed during index review")
                         selected = index_review.advance(project, contract, final, certificate_hash,

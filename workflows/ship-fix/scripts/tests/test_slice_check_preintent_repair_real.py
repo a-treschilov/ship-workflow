@@ -14,13 +14,24 @@ class SliceCheckPreintentRepairTests(AutonomousSliceImplementationTests):
         first = {}
         def prepare(*args, **kwargs):
             kwargs["technical_retries"] = 2 if after_real_failure else 1
-            return original_prepare(*args, **kwargs)
+            prepared = original_prepare(*args, **kwargs)
+            # Start both the failed launch and its retry under the same
+            # controller identity that later observes the failed check.
+            self.enterContext(workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)))
+            return prepared
         def fail_once(directory, identifier, argv, cwd, stdin=None, locks=None, *, policy_contract=None, deadline=None):
             if (not first and identifier.startswith("auto-slice-pre-review-")
                     and (not after_real_failure or identifier.endswith("-retry-1"))):
                 first["id"] = identifier
                 launch = {"schema_version": 1, "id": identifier, "argv": argv, "cwd": str(cwd),
                           "stdin_sha256": None, "locks": locks, "policy_contract": policy_contract}
+                binding = workflow.state.controller_binding.current()
+                if binding is not None:
+                    record = slice_checks.journal.worker_binding_record(identifier, binding)
+                    slice_checks.journal.publish(directory / (identifier + "-worker-binding.json"), record)
+                    launch["worker_binding_sha256"] = slice_checks.journal.worker_binding_record_hash(record)
+                if deadline is not None:
+                    launch["deadline"] = deadline
                 (directory / (identifier + "-worker-request.json")).write_text(json.dumps(launch))
                 (directory / (identifier + "-worker-stderr")).write_text("slice worker failed before intent")
                 return None

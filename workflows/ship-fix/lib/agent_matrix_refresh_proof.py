@@ -29,7 +29,7 @@ def context(contract, value, repo, previous_path, previous, base_path, base, *, 
             "missing_criteria": criteria, "read_excludes": workflow.repo_read_excludes(value, repo)}
 
 
-def validate(contract, value, repo, previous_path, previous, matrix_path, identifier, final, *, workflow, event_at=None):
+def validate(contract, value, repo, previous_path, previous, matrix_path, identifier, final, *, workflow, event_at=None, live=True):
     """Validate exact source, approved additions, agent dispatch and resulting matrix."""
     workflow.require(isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]+", identifier),
                      "Invalid matrix refresh phase ID")
@@ -72,7 +72,7 @@ def validate(contract, value, repo, previous_path, previous, matrix_path, identi
         workflow.guard_path(marker, value)
         if workflow.guarded_exists(marker, value):
             prior_paths += retry.validate(contract, value, prior_id, expected["state_sha256"], workflow=workflow,
-                                          journal=agent.operation_journal, agent=agent)
+                                          journal=agent.operation_journal, agent=agent, live=live)
             prior_start = workflow.guarded_load(workflow.absolute_file(prior_start_path, value), value)
             prior_task = agent.load_task(operations, prior_id, check_live_role=False)
             prior_declaration, _ = agent.operation_journal.read(operations / (prior_id + "-dispatch.json"))

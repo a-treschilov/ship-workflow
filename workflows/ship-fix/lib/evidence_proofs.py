@@ -43,8 +43,14 @@ class EvidenceProofs:
         *,
         historical_seals=None,
         delivery=UNSPECIFIED_DELIVERY,
+        record_snapshot=None,
+        execution_snapshots=None,
     ):
-        record = self.artifacts.guarded_load(self.artifacts.absolute_file(path, value), value)
+        if record_snapshot is None:
+            record = self.artifacts.guarded_load(self.artifacts.absolute_file(path, value), value)
+        else:
+            self.artifacts.absolute_file(path, value)
+            record = record_snapshot
         self.access.bound(value, repo, record)
         claims = record.get("claims")
         self.state.require(isinstance(claims, list) and claims, "Evidence needs explicit claims/assertions")
@@ -105,7 +111,11 @@ class EvidenceProofs:
                 if expected["kind"] == "empirical"
                 else self.access.amended_static_binding
             )
-            paths += validate_added(value, repo, record, expected, historical=historical_seals is not None)
+            if expected["kind"] == "empirical" and execution_snapshots is not None:
+                paths += validate_added(value, repo, record, expected, historical=historical_seals is not None,
+                                        snapshots=execution_snapshots)
+            else:
+                paths += validate_added(value, repo, record, expected, historical=historical_seals is not None)
         self.bindings.validate_input_binding(value, repo, record, historical=historical_seals is not None)
         if delivery is not UNSPECIFIED_DELIVERY:
             self.bindings.match_delivery_reference(record, delivery)

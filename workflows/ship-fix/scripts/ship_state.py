@@ -14,10 +14,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 
 
 import importlib.util
+import _imp
+
+_binding_path = Path(__file__).resolve().parent.parent / "lib" / "controller_binding.py"
+_binding_key = "ship_controller_binding:" + str(_binding_path)
+_imp.acquire_lock()
+try:
+    controller_binding = sys.modules.get(_binding_key)
+    if controller_binding is None:
+        _binding_spec = importlib.util.spec_from_file_location(_binding_key, _binding_path)
+        controller_binding = importlib.util.module_from_spec(_binding_spec)
+        _binding_spec.loader.exec_module(controller_binding)
+        sys.modules[_binding_key] = controller_binding
+finally:
+    _imp.release_lock()
 
 _git_spec = importlib.util.spec_from_file_location("ship_git_index", Path(__file__).resolve().parent.parent / "lib" / "git_index.py")
 git_index = importlib.util.module_from_spec(_git_spec)
@@ -90,8 +105,51 @@ def digest(value):
                                      ensure_ascii=True).encode()).hexdigest()
 
 
+_helper_access_binding = None
+
+
+def configure_helper_binding(binding):
+    """Install the enclosing controller's immutable policy for one helper process."""
+    global _helper_access_binding
+    require(isinstance(binding, dict) and set(binding) == {"contract_path", "contract_sha256", "inherited_policy"}
+            and isinstance(binding["contract_path"], str) and Path(binding["contract_path"]).is_absolute()
+            and isinstance(binding["contract_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", binding["contract_sha256"])
+            and isinstance(binding["inherited_policy"], (list, tuple)), "Invalid helper access binding")
+    policies = []
+    for item in binding["inherited_policy"]:
+        require(isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str)
+                and Path(item[0]).is_absolute() and isinstance(item[1], (list, tuple)), "Invalid helper access policy")
+        for path in item[1]:
+            relative_path(path)
+        policies.append((item[0], tuple(item[1])))
+    normalized = {**binding, "inherited_policy": tuple(policies)}
+    require(_helper_access_binding is None or _helper_access_binding == normalized,
+            "Helper access binding cannot change")
+    _helper_access_binding = normalized
+
+
 def contract_read_policy(path):
     """Read the declared exclusions or refuse a policy that cannot be enforced."""
+    binding = _helper_access_binding or controller_binding.current()
+    if binding is not None:
+        inherited = binding["inherited_policy"]
+        selected = Path(path).absolute() == Path(binding["contract_path"])
+        guarded = guard_excluded_paths(Path(path).absolute(), inherited, pinned=bool(inherited))
+        if not inherited:
+            guarded = guarded.resolve()
+        try:
+            with capture_open(guarded) as handle:
+                content = handle.read()
+            if selected and binding["contract_sha256"] is not None:
+                require(hashlib.sha256(content).hexdigest() == binding["contract_sha256"],
+                        "Helper contract changed")
+            value = json.loads(content)
+        except (json.JSONDecodeError, FileNotFoundError):
+            if selected:
+                raise
+            return inherited
+        return (*inherited, *read_policy_input(value)) if isinstance(value, dict) else inherited
     try:
         contract = load(path)
     except (json.JSONDecodeError, FileNotFoundError):
@@ -129,7 +187,10 @@ def read_policy_input(contract):
     return tuple(sorted((root, tuple(sorted(paths))) for root, paths in merged.items()))
 
 
-def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False, mode=0o666):
+def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False, mode=0o666, before_link=None):
+    binding = _helper_access_binding or controller_binding.current()
+    if binding is not None:
+        contract_read_policy(binding["contract_path"])
     path = Path(path)
     if not pinned:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +207,10 @@ def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False,
                 if sync:
                     handle.flush()
                     os.fsync(handle.fileno())
+            if binding is not None:
+                contract_read_policy(binding["contract_path"])
+            if before_link is not None:
+                before_link()
             os.link(temporary.name, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
             if sync:
                 os.fsync(parent)
@@ -154,9 +219,10 @@ def publish_once(path, writer, *, pinned=False, temporary_path=None, sync=False,
                 os.unlink(temporary.name, dir_fd=parent)
 
 
-def write_once(path, value, *, pinned=False):
+def write_once(path, value, *, pinned=False, before_link=None):
     payload = (json.dumps(value, indent=2, ensure_ascii=True) + "\n").encode()
-    publish_once(path, lambda handle: handle.write(payload), pinned=pinned)
+    options = {"before_link": before_link} if before_link is not None else {}
+    publish_once(path, lambda handle: handle.write(payload), pinned=pinned, **options)
 
 
 def write_text_exclusive(path, text):
@@ -267,6 +333,8 @@ def validate_run(contract_path, attempt_id, workflow):
         opener = capture_open(contract_source) if policies else open(contract_source, "rb")
         with opener as contract_input:
             contract_hash = hashlib.file_digest(contract_input, "sha256").hexdigest()
+        if _helper_access_binding is not None:
+            require(contract_hash == _helper_access_binding["contract_sha256"], "Helper contract changed")
         seal = guard(root / "setup-seals" / (identifier + ".json"))
         write_once(seal, {"schema_version": 2, "run_id": meta["run_id"], "phase_id": identifier,
                           "contract_sha256": contract_hash}, pinned=bool(policies))
@@ -352,13 +420,13 @@ def guarded_exists(path, policies):
     path = Path(path).absolute()
     if not policies:
         return path.exists() or path.is_symlink()
-    guard_excluded_paths(path, policies, pinned=True)
-    parent = guard_excluded_paths(path.parent, policies, pinned=True)
     try:
+        guard_excluded_paths(path, policies, pinned=True)
+        parent = guard_excluded_paths(path.parent, policies, pinned=True)
         with open_directory(parent) as fd:
             os.stat(path.name, dir_fd=fd, follow_symlinks=False)
         return True
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
@@ -1056,6 +1124,21 @@ def evidence(value, final, read_excludes=(), *, historical=False, guard=Path, lo
     return artifact_validation.evidence(value, final, read_excludes, historical=historical, guard=guard, loader=loader, file_check=file_check, require=require, text=text, checked_manifest=checked_manifest, match=match, match_source=match_source)
 
 
+def autonomous_publication_guard(workflow, contract):
+    binding = controller_binding.current()
+    if (not isinstance(binding, dict) or binding.get("contract_path") != contract
+            or not binding.get("contract_sha256")):
+        raise ValueError("Autonomous publication requires the selected controller binding")
+    journal = workflow.agent_implementation_proof_module.agent.operation_journal
+    deadline = journal.autonomous_deadline(contract)
+    if deadline is None:
+        raise ValueError("Original autonomous deadline is unavailable")
+    def before_link():
+        if journal.autonomous_deadline(contract) != deadline or datetime.now(timezone.utc) >= deadline:
+            raise TimeoutError("Original autonomous deadline reached or changed")
+    return before_link, deadline
+
+
 def main():
     import importlib.util
     spec = importlib.util.spec_from_file_location("ship_state_cli", Path(__file__).resolve().parent.parent / "lib" / "state_cli.py")
@@ -1063,7 +1146,24 @@ def main():
     spec.loader.exec_module(cli)
     parser = cli.build_parser(__doc__, END_REASONS)
     args = parser.parse_args()
+    if getattr(args, "access_binding_stdin", False):
+        require(args.command != "record-evidence" or args.batch != "-",
+                "Evidence batch stdin cannot share the helper binding stream")
+        raw_binding = sys.stdin.read(1048577)
+        require(len(raw_binding) <= 1048576, "Helper access binding is too large")
+        configure_helper_binding(json.loads(raw_binding))
+        require(Path(args.contract).absolute() == Path(_helper_access_binding["contract_path"]),
+                "Helper access binding names a different contract")
+        with controller_binding.scope(args.contract, _helper_access_binding["inherited_policy"],
+                                      _helper_access_binding["contract_sha256"]):
+            return main_dispatch(args)
+    return main_dispatch(args)
+
+
+def main_dispatch(args):
     if args.command != "replace-setup" and getattr(args, "contract", None):
+        publication_guard, lock_deadline = (autonomous_publication_guard(load_workflow(), args.contract)
+                                            if getattr(args, "autonomous_deadline", False) else (None, None))
         policies = contract_read_policy(args.contract)
         source = guard_excluded_paths(Path(args.contract).absolute(), policies, pinned=bool(policies))
         if not policies:
@@ -1072,12 +1172,32 @@ def main():
         guard_excluded_paths(root, policies, pinned=bool(policies))
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if lock_deadline is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    publication_guard()
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(.05)
             try:
-                return dispatch(args)
+                if publication_guard is not None:
+                    publication_guard()
+                result = dispatch(args)
+                if _helper_access_binding is not None:
+                    contract_read_policy(args.contract)
+                return result
             finally:
                 if args.command in {"validate-run", "phase", "transition", "complete", "amend-requirements"}:
-                    capture_usage_locked(root, policies)
+                    try:
+                        if _helper_access_binding is not None:
+                            contract_read_policy(args.contract)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        capture_usage_locked(root, policies)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
@@ -1136,6 +1256,8 @@ def load_workflow():
     spec = importlib.util.spec_from_file_location("ship_workflow", path)
     workflow = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(workflow)
+    if _helper_access_binding is not None:
+        workflow.configure_helper_binding(_helper_access_binding)
     return workflow
 
 
@@ -1368,12 +1490,20 @@ def dispatch(args):
                 sys.exit(1)
             return
         elif args.command == "transition":
-            workflow.transition(args.contract, args.repo, args.file, args.out)
+            before_link, lock_deadline = None, None
+            if args.autonomous_deadline:
+                before_link, lock_deadline = autonomous_publication_guard(workflow, args.contract)
+            workflow.transition(args.contract, args.repo, args.file, args.out, before_link=before_link,
+                                lock_deadline=lock_deadline)
         elif args.command == "complete":
             workflow.complete(args.contract, args.out)
         elif args.command == "packet":
             workflow.packet(args.contract, args.repo, args.scope, args.baseline, args.out)
         elif args.command == "record-evidence":
+            if args.autonomous_deadline and args.batch:
+                raise ValueError("Autonomous evidence publication does not support batch mode")
+            before_link = (autonomous_publication_guard(workflow, args.contract)[0]
+                           if args.autonomous_deadline else None)
             if args.batch:
                 if args.batch == "-":
                     raw = sys.stdin.read()
@@ -1396,7 +1526,7 @@ def dispatch(args):
             elif args.from_file:
                 if not args.repo or not args.out:
                     raise ValueError("record-evidence needs --repo and --out (or --batch)")
-                workflow.record_evidence(args.contract, args.repo, args.from_file, args.out)
+                workflow.record_evidence(args.contract, args.repo, args.from_file, args.out, before_link=before_link)
             else:
                 if not args.repo or not args.out:
                     raise ValueError("record-evidence needs --repo and --out (or --batch)")
@@ -1411,13 +1541,16 @@ def dispatch(args):
                 record.update({key: value for key, value in values.items() if value is not None})
                 if args.artifact:
                     record["artifact_paths"] = args.artifact
-                workflow.record_evidence_record(args.contract, args.repo, record, args.out)
+                workflow.record_evidence_record(args.contract, args.repo, record, args.out, before_link=before_link)
         elif args.command == "phase":
+            before_link, lock_deadline = (autonomous_publication_guard(workflow, args.contract)
+                                          if args.autonomous_deadline else (None, None))
             if args.file:
                 value = workflow.contract(args.contract)
                 request = workflow.guarded_load(workflow.absolute_file(args.file, value), value)
                 require(request.get("phase") != "requirement-check", "Requirement checks must run through the runner")
-                workflow.phase_from_record(args.contract, request, args.out)
+                workflow.phase_from_record(args.contract, request, args.out, before_link=before_link,
+                                           lock_deadline=lock_deadline)
             else:
                 if not args.phase_id:
                     raise ValueError("phase needs --file or --phase-id")
@@ -1439,7 +1572,7 @@ def dispatch(args):
                     checker_evidence_paths=args.checker_evidence_paths,
                     repair_recovery_path=args.repair_recovery_path,
                     recovery_phase_id=args.recovery_phase_id, finding_id=args.finding_id,
-                    tool_use_id=args.tool_use_id)
+                    tool_use_id=args.tool_use_id, before_link=before_link, lock_deadline=lock_deadline)
         elif args.command == "digest":
             result = (workflow.digest_all_repos(args.contract, args.verbose) if args.all_repos
                       else workflow.digest(args.contract, args.repo, args.verbose))

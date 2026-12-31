@@ -59,8 +59,15 @@ class AutonomousFixAmendmentTests(AgentAssessmentTests):
         self.assertEqual(selection_path, selection.publish(self.contract, value, "api", state_path,
                           {"fix.extra-runtime": str(runtime_proof)}, workflow=workflow, journal=auto.journal))
         selected = json.loads(Path(selection_path).read_text())
-        self.assertEqual([str(runtime_proof)], selection.validate(
-            self.contract, value, "api", state_path, selected, workflow=workflow))
+        candidate_paths = selection.validate(self.contract, value, "api", state_path, selected, workflow=workflow)
+        self.assertIn(str(runtime_proof), candidate_paths)
+        self.assertTrue(any(path.endswith("-intent.json") for path in candidate_paths))
+        self.assertTrue(any(path.endswith("-result.json") for path in candidate_paths))
+        # A controller resumed after a historical unbound selection must not
+        # reinterpret the selection as bound merely because it is active now.
+        with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
+            self.assertEqual(candidate_paths, selection.validate(
+                self.contract, workflow.contract(self.contract), "api", state_path, selected, workflow=workflow))
         for field, replacement in (("criterion_id", "fix.ac-1"), ("sha256", "0" * 64)):
             forged = copy.deepcopy(selected)
             forged["evidence"][0][field] = replacement
@@ -85,7 +92,8 @@ class AutonomousFixAmendmentTests(AgentAssessmentTests):
                               "environment": "fixture", "data_scope": "null"}]})
         result = {"status": "running"}
         while result["status"] in {"running", "uncertain"} and time.monotonic() < deadline:
-            result = auto.advance(*args, verify_models=False)
+            with workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract)):
+                result = auto.advance(*args, verify_models=False)
             time.sleep(.02)
         self.assertEqual("verified", result["status"], result)
         self.assertEqual("verified", workflow.history(self.run / "api")[-1][2]["status"])

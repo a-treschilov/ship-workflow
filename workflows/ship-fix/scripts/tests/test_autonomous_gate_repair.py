@@ -90,6 +90,42 @@ class AutonomousGateRepairTests(AutonomousGateRepairFixture, unittest.TestCase):
         self.assertFalse(list((self.run / "operations").glob("auto-plan-gap-*-task.json")))
 
 
+    def test_gate_repair_resumes_after_checkpoint_publication(self):
+        self.reviewed()
+        self.executable.write_text(gate_repair_script("gate-repair-id"))
+        publish = gate_repair.implementation.publish_once
+
+        def interrupt(contract, destination, value, **kwargs):
+            result = publish(contract, destination, value, **kwargs)
+            if destination.name == "checkpoint.json":
+                raise TypeError("controller interrupted after checkpoint")
+            return result
+
+        with patch.object(gate_repair.implementation, "publish_once", side_effect=interrupt):
+            with self.assertRaisesRegex(TypeError, "controller interrupted"):
+                self.finish_step(gate_repair)
+        tasks = list((self.run / "operations").glob("auto-gate-repair-*-task.json"))
+        self.assertEqual(1, len(tasks))
+        identifier = tasks[0].name.removesuffix("-task.json")
+        self.assertFalse((self.run / "telemetry" / (identifier + "-end.json")).exists())
+        checkpoint = self.run / "api/author" / identifier / "checkpoint.json"
+        saved = checkpoint.read_bytes()
+        result = self.finish_step(gate_repair)
+        self.assertEqual("edited-unverified", result["status"], result)
+        self.assertEqual(identifier, result["phase_id"])
+        self.assertEqual(saved, checkpoint.read_bytes())
+        self.assertEqual(1, workflow.history(self.run / "api")[-1][2]["gate_fix_count"])
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_missing_gate_repair_handoff_file_is_blocked(self):
+        self.reviewed()
+        script = gate_repair_script("gate-repair-id").replace('answer = json.dumps(', 'draft.unlink()\nanswer = json.dumps(', 1)
+        self.executable.write_text(script)
+        result = self.finish_step(gate_repair)
+        self.assertEqual("blocked", result["status"], result)
+        end = self.run / "telemetry" / (result["phase_id"] + "-end.json")
+        self.assertEqual("blocked", json.loads(end.read_text())["status"])
+
     def test_failed_gate_is_repaired_and_charged_to_gate_budget(self):
         self.reviewed()
         self.executable.write_text(gate_repair_script("gate-repair-id"))

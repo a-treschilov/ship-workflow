@@ -41,6 +41,8 @@ def retirement_decision(project, contract, value, saved, *, historical=False, de
     identifier = saved["id"]
     marker, task_path, request_path, diagnostic = retirement_paths(contract, identifier)
     runtime.guard(contract, [marker, task_path, request_path, diagnostic])
+    for path in (marker, task_path, request_path, diagnostic):
+        workflow.guard_path(path, value)
     expected = task(project, contract, value, saved["repo"], saved["boundary"], saved["attempt"],
                     historical=historical, bound_states=saved.get("states") if historical and saved["boundary"] == "after" else None)
     stored, _ = journal.read(task_path)
@@ -50,7 +52,10 @@ def retirement_decision(project, contract, value, saved, *, historical=False, de
     expected_request = {"schema_version": 1, "id": identifier, "argv": saved["argv"], "cwd": str(project),
                         "stdin_sha256": None, "locks": saved["locks"], "policy_contract": str(contract),
                         "deadline": request.get("deadline")}
-    if request != expected_request or not isinstance(request.get("deadline"), str):
+    if not journal.worker_launch_matches(request, expected_request, request_path,
+                                         inherited_policy=value.get("_read_policy", ()),
+                                         expected_sha256=value.get("_expected_contract_sha256"),
+                                         live=not historical) or not isinstance(request.get("deadline"), str):
         raise ValueError("Scenario retirement launch differs from its task")
     journal.validate_deadline(request["deadline"], saved["locks"])
     if deadline is not None and request["deadline"] != deadline.isoformat():
@@ -66,6 +71,8 @@ def retirement_decision(project, contract, value, saved, *, historical=False, de
 def validate_retirement(project, contract, value, saved, *, historical=False, deadline=None):
     paths = retirement_paths(contract, saved["id"])
     runtime.guard(contract, paths)
+    for path in paths:
+        workflow.guard_path(path, value)
     recorded, _ = journal.read(paths[0])
     if recorded != retirement_decision(project, contract, value, saved, historical=historical, deadline=deadline):
         raise ValueError("Scenario retirement evidence changed")
@@ -73,13 +80,23 @@ def validate_retirement(project, contract, value, saved, *, historical=False, de
     runtime.guard(contract, [operations, project, *(operations / (saved["id"] + suffix) for suffix in
         (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr",
          "-worker-stderr", "-worker-request.json", "-scenario-task.json", "-scenario-retired.json"))])
+    for path in [operations, project, *(operations / (saved["id"] + suffix) for suffix in
+            (".lock", "-intent.json", "-result.json", "-process.json", "-process-end.json", "-stdout", "-stderr",
+             "-worker-stderr", "-worker-request.json", "-scenario-task.json", "-scenario-retired.json"))]:
+        workflow.guard_path(path, value)
     journal.guard_operation(str(contract), operations, saved["id"], project)
     observed = journal.inspect(operations, saved["id"])
     if observed.get("status") == "running":
         raise BlockingIOError("Scenario worker is still running")
     if observed.get("status") != "absent":
         raise ValueError("Retired scenario worker has an intent")
-    return [str(path) for path in paths]
+    result = [str(path) for path in paths]
+    launch = workflow.guarded_load(paths[2], value)
+    if isinstance(launch, dict) and "worker_binding_sha256" in launch:
+        binding = operations / (saved["id"] + "-worker-binding.json")
+        workflow.guard_path(binding, value)
+        result.append(str(binding))
+    return result
 
 
 def prior_retirements(project, contract, value, saved, *, historical=False, deadline=None):
@@ -150,7 +167,12 @@ def operation_artifacts(contract, value, identifier):
     result = operations / (identifier + "-result.json")
     process = [operations / (identifier + suffix) for suffix in ("-process.json", "-process-end.json")]
     request = operations / (identifier + "-worker-request.json")
-    runtime.guard(contract, [*required, result, *process, request])
+    binding = operations / (identifier + "-worker-binding.json")
+    handoff = operations / (identifier + "-handoff-complete.json")
+    failed_handoff = operations / (identifier + "-handoff-failure.json")
+    runtime.guard(contract, [*required, result, *process, request, binding, handoff, failed_handoff])
+    for path in (*required, result, *process, request, binding, handoff, failed_handoff):
+        workflow.guard_path(path, value)
     if workflow.guarded_exists(result, value):
         required.append(result)
         required.extend(path for path in process if workflow.guarded_exists(path, value))
@@ -158,6 +180,40 @@ def operation_artifacts(contract, value, identifier):
         required.extend(process)
     if workflow.guarded_exists(request, value):
         required.append(request)
+    intent, _ = journal.read(operations / (identifier + "-intent.json"))
+    if isinstance(intent, dict) and "worker_binding_sha256" in intent:
+        workflow.require(workflow.guarded_exists(request, value) and workflow.guarded_exists(binding, value),
+                         "Scenario operation worker binding is missing")
+        request_record, _ = journal.read(request)
+        digest = workflow.guarded_sha(binding, value)
+        binding_record, _ = journal.read(binding)
+        workflow.require(isinstance(binding_record, dict)
+                         and set(binding_record) == {"schema_version", "id", "contract_path", "contract_sha256", "binding_sha256"}
+                         and binding_record.get("schema_version") == 1 and binding_record.get("id") == identifier
+                         and binding_record.get("contract_path") == str(contract)
+                         and all(isinstance(binding_record.get(key), str)
+                                 and re.fullmatch(r"[0-9a-f]{64}", binding_record[key])
+                                 for key in ("contract_sha256", "binding_sha256")),
+                         "Invalid scenario operation controller binding")
+        workflow.require(isinstance(request_record, dict) and intent["worker_binding_sha256"] == digest
+                         and request_record.get("worker_binding_sha256") == digest,
+                         "Scenario operation worker binding changed")
+        required.append(binding)
+    if isinstance(intent, dict) and intent.get("binding_handoff_required") is True:
+        workflow.require(not workflow.guarded_exists(failed_handoff, value), "Scenario operation handoff failed")
+        workflow.require(workflow.guarded_exists(handoff, value), "Scenario operation handoff confirmation is missing")
+        confirmation, _ = journal.read(handoff)
+        workflow.require(isinstance(confirmation, dict) and set(confirmation) ==
+                         {"schema_version", "id", "intent_sha256", "binding_sha256"}
+                         and confirmation.get("schema_version") == 1 and confirmation.get("id") == identifier
+                         and confirmation.get("intent_sha256") == workflow.guarded_sha(operations / (identifier + "-intent.json"), value)
+                         and isinstance(confirmation.get("binding_sha256"), str)
+                         and re.fullmatch(r"[0-9a-f]{64}", confirmation["binding_sha256"]),
+                         "Scenario operation handoff confirmation differs")
+        workflow.require("worker_binding_sha256" in intent
+                         and confirmation["binding_sha256"] == binding_record["binding_sha256"],
+                         "Scenario operation handoff does not bind its worker policy")
+        required.append(handoff)
     return required
 
 
@@ -266,6 +322,7 @@ def validate_finished(project, contract, value, saved, *, historical=False, fres
             or intent.get("stdin_sha256") is not None or intent.get("locks") != expected["locks"]
             or intent.get("policy_contract") != str(contract)):
         raise ValueError("Scenario worker has no authenticated finished result")
+    load("check_handoff_evidence").paths(contract, value, identifier, workflow=workflow)
     output = operations / (identifier + "-stdout")
     directory = contract.parent / "scenario-observations" / saved["repo"] / identifier
     record_path = directory / "observation.json"
@@ -368,7 +425,11 @@ def failed_dependency(contract, value, saved, result):
     if observation["status"] == "available":
         return result
     if observation["status"] in {"running", "uncertain"}:
-        return {**result, "status": observation["status"], "reason": "Observing scenario dependency",
+        reconciliation = observation.get("reconciliation_required") is True
+        return {**result, "status": observation["status"],
+                "reason": observation.get("reason", "Observing scenario dependency") if reconciliation
+                          else "Observing scenario dependency",
+                **({"reconciliation_required": True} if reconciliation else {}),
                 "dependency_observation": observation, "check_id": "scenario.probe"}
     reason = ("Declared scenario dependency is unavailable" if observation["status"] == "unavailable"
               else "Declared scenario dependency could not be verified")
@@ -412,7 +473,10 @@ def advance_initial(project, contract, value, deadline):
             if existing != saved:
                 raise ValueError("Scenario task changed after publication")
         journal.guard_operation(str(contract), operations, identifier, project)
-        observed = journal.inspect(operations, identifier)
+        observed = journal.inspect_current(operations, identifier)
+        if observed.get("binding_status") == "unverified":
+            return {"status": ("blocked" if observed["status"] == "uncertain" else observed["status"]), "stage": "scenario-before", "repo": repo, "phase_id": identifier,
+                    "reason": observed["binding_reason"], "observation": observed}
         if observed["status"] == "absent":
             if workflow.guarded_exists(request_path, value):
                 diagnostic = retirement_paths(contract, identifier)[3]
@@ -423,7 +487,9 @@ def advance_initial(project, contract, value, deadline):
                         retire_unstarted(project, contract, value, saved, deadline)
                         return {"status": "running", "stage": "scenario-before", "repo": repo, "phase_id": identifier}
                 return {"status": "blocked", "stage": "scenario-before", "repo": repo, "phase_id": identifier,
-                        "reason": "Scenario worker did not publish an intent; reconciliation is required"}
+                        "reason": "Scenario worker did not publish an intent; reconciliation is required",
+                        "observation": {"status": "unavailable", "possibly_live": True},
+                        "reconciliation_required": True, "next_action": "observe"}
             worker = journal.start_worker(operations, identifier, saved["argv"], project, locks=saved["locks"],
                                           policy_contract=str(contract), deadline=deadline.isoformat())
             if worker is not None:
@@ -679,7 +745,10 @@ def advance_final(project, contract, value, repo, deadline):
         if existing != saved:
             raise ValueError("Final scenario task changed after publication")
     journal.guard_operation(str(contract), operations, identifier, project)
-    observed = journal.inspect(operations, identifier)
+    observed = journal.inspect_current(operations, identifier)
+    if observed.get("binding_status") == "unverified":
+        return {"status": ("blocked" if observed["status"] == "uncertain" else observed["status"]), "stage": "scenario-after", "repo": repo, "phase_id": identifier,
+                "reason": observed["binding_reason"], "observation": observed}
     if observed["status"] == "absent":
         if workflow.guarded_exists(request_path, value):
             diagnostic = retirement_paths(contract, identifier)[3]
@@ -690,7 +759,9 @@ def advance_final(project, contract, value, repo, deadline):
                     retire_unstarted(project, contract, value, saved, deadline)
                     return {"status": "running", "stage": "scenario-after", "phase_id": identifier}
             return {"status": "blocked", "stage": "scenario-after", "phase_id": identifier,
-                    "reason": "Scenario worker did not publish an intent; reconciliation is required"}
+                    "reason": "Scenario worker did not publish an intent; reconciliation is required",
+                    "observation": {"status": "unavailable", "possibly_live": True},
+                    "reconciliation_required": True, "next_action": "observe"}
         worker = journal.start_worker(operations, identifier, saved["argv"], project, locks=saved["locks"],
                                       policy_contract=str(contract), deadline=deadline.isoformat())
         if worker is not None:

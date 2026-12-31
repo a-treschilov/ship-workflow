@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -22,6 +23,14 @@ def load(name, path=None):
     return module
 
 
+class BootstrapReceiptError(ValueError):
+    """The selected target could not be recorded safely before controller control."""
+
+
+class BootstrapTargetMismatch(ValueError):
+    """The captured target receipt does not match the caller's selection."""
+
+
 planner = load("autonomous_planner")
 preintent_retry = load("bootstrap_preintent_retry")
 state, journal = planner.state, planner.journal
@@ -33,30 +42,178 @@ def supervisor_module(loader):
     return loader("autonomous_supervisor")
 
 
-def controller_result(project, workflow, recorded, policies):
+def guard_helper_imports(policies):
+    """Guard helper trees and every immediate module target before loading."""
+    for directory in (Path(__file__).parent, Path(__file__).parent.parent / "scripts"):
+        state.guard_excluded_paths(directory, policies, scope=True, pinned=bool(policies))
+        if policies:
+            with os.scandir(directory) as entries:
+                names = [entry.name for entry in entries if entry.name.endswith(".py")]
+            for name in names:
+                path = directory / name
+                state.guard_excluded_paths(path, policies, pinned=True)
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    raise ValueError("Symlinked helper modules require reconciliation")
+
+
+def _controller_result(project, workflow, recorded, policies, *, expected_config_sha256=None):
     """Refresh a bootstrap result from its actual controller, without restarting it."""
     contract = Path(recorded.get("contract_path", ""))
     if (not contract.is_absolute() or ".." in contract.parts or contract.name != "contract.json"
             or contract.parent.parent != project / "plans" / ("." + workflow + "-runs")):
         raise ValueError("Bootstrap returned an invalid controller contract")
+    receipt = recorded.get("bootstrap_target_receipt")
+    state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    with journal.open_regular(contract) as handle:
+        raw_contract = handle.read()
+    selected_sha = hashlib.sha256(raw_contract).hexdigest()
+    if receipt is not None and (not isinstance(receipt, dict) or selected_sha != receipt.get("contract_sha256")):
+        raise ValueError("Bootstrap target contract changed")
+    contract_value = json.loads(raw_contract)
+    if not isinstance(contract_value, dict):
+        raise ValueError("Invalid bootstrap target contract")
+    policies = (*policies, *state.read_policy_input(contract_value))
+    state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    with state.controller_binding.scope(contract, policies, selected_sha):
+        return _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha,
+                                        expected_config_sha256=expected_config_sha256)
+
+
+def _controller_result_bound(project, workflow, recorded, policies, contract, receipt, selected_sha, *,
+                             expected_config_sha256=None):
     operations = contract.parent / "operations"
     names = ("supervisor.lock", "supervisor-control.lock", "supervisor-request.lock", "supervisor-guard.lock",
              "supervisor-guard-binding.json", "supervisor-stop.json", "supervisor-status.json",
              "supervisor-config.json", "supervisor-stderr", "scheduler-start.json")
     for path in (contract, operations, *(operations / name for name in names)):
         state.guard_excluded_paths(path, policies, pinned=bool(policies))
-    supervisor = supervisor_module(load)
-    current = supervisor.status(contract)
+    # Supervisor loading transitively imports helpers from both directories.
+    # Reject any excluded subtree before invoking its loader.
+    guard_helper_imports(policies)
+    if journal.file_sha256(contract) != selected_sha:
+        raise ValueError("Bootstrap target contract changed")
+    try:
+        supervisor = supervisor_module(load)
+    except (ImportError, SyntaxError) as error:
+        raise ValueError("Cannot load controller observation helpers: " + str(error)) from error
+    options = {"inherited_policy": policies} if policies else {}
+    if expected_config_sha256 is not None:
+        options["expected_config_sha256"] = expected_config_sha256
+    current = supervisor.status(contract, **options)
     if current.get("status") == "completed":
-        value = supervisor.workflow.contract(str(contract))
-        current = supervisor.schedule.completion_status(contract, value)
+        binding = {"inherited_policy": policies, "expected_sha256": selected_sha}
+        value = supervisor.workflow.contract(str(contract), **binding)
+        completion_binding = {"inherited_policy": policies, "expected_contract_sha256": selected_sha}
+        checked = supervisor.schedule.completion_status(contract, value, **completion_binding)
+        current = ({**current, **checked} if checked.get("status") == "completed" else
+                   {**checked, "last_result": current, "completion_revalidation": True})
+        try:
+            diagnosis = supervisor.load("status_diagnosis")
+            current = diagnosis.attach_budget(current, str(contract), supervisor.workflow, supervisor.journal, supervisor.runtime)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, ImportError, SyntaxError) as error:
+            return {"status": "uncertain", "stage": "bootstrap", "contract_path": str(contract),
+                    "reason": "Controller diagnosis requires reconciliation: " + str(error),
+                    "reconciliation_required": True, "last_result": current, "controller_observation": current,
+                    "controller_observation_error": str(error), "controller_contract_sha256": selected_sha,
+                    **{key: recorded[key] for key in ("bootstrap_target_receipt", "bootstrap_response", "preparation_status")
+                       if key in recorded}}
+    if journal.file_sha256(contract) != selected_sha:
+        raise ValueError("Bootstrap target contract changed during observation")
     result = {**current, "contract_path": str(contract)}
+    response = recorded.get("bootstrap_response")
+    if (isinstance(response, dict) and response.get("status") == "completed"
+            and current.get("status") != "completed"):
+        result = {"status": "running" if current.get("status") in {"running", "stopping"} else "uncertain",
+                  "stage": "bootstrap", "contract_path": str(contract), "reconciliation_required": True,
+                  "reason": "Completed bootstrap response conflicts with controller observation", "controller_observation": current}
+    elif current.get("status") == "not-started" and receipt is not None and response is None:
+        result = {"status": "uncertain", "stage": "bootstrap", "contract_path": str(contract), "reconciliation_required": True,
+                  "reason": "Bootstrap ended without a final response before controller start was observed",
+                  "controller_observation": current}
+    elif (current.get("status") == "not-started" and isinstance(response, dict)
+          and response.get("status") in {"running", "completed"}):
+        result = {"status": "uncertain", "stage": "bootstrap", "contract_path": str(contract), "reconciliation_required": True,
+                  "reason": "Bootstrap response conflicts with controller observation", "controller_observation": current}
+    elif (current.get("status") == "not-started" and isinstance(response, dict)
+            and response.get("status") not in {"not-started", "running", "completed"}):
+        result = {**response, "contract_path": str(contract), "controller_observation": current}
     if "preparation_status" in recorded:
         result["preparation_status"] = recorded["preparation_status"]
+    for key in ("bootstrap_target_receipt", "bootstrap_response"):
+        if key in recorded:
+            result[key] = recorded[key]
+    if isinstance(response, dict) and response.get("status") == "running" and receipt is not None:
+        config_sha = response.get("controller_config_sha256")
+        if config_sha is not None:
+            if (not isinstance(config_sha, str) or re.fullmatch(r"[0-9a-f]{64}", config_sha) is None
+                    or response.get("contract_path") != str(contract)):
+                raise ValueError("Bootstrap response has an invalid controller configuration binding")
+            config_path = operations / "supervisor-config.json"
+            state.guard_excluded_paths(config_path, policies, pinned=bool(policies))
+            configuration, actual = journal.read(config_path)
+            if (actual != config_sha or not isinstance(configuration, dict)
+                    or configuration.get("contract_path") != str(contract)
+                    or configuration.get("contract_sha256") != selected_sha):
+                raise ValueError("Bootstrap controller configuration differs from its start response")
+            result["controller_config_sha256"] = config_sha
+            result["controller_config_sha256_source"] = "bootstrap-response"
+    result["controller_contract_sha256"] = selected_sha
     return result
 
 
-def recovered_result(directory, identifier, observation):
+def require_selected_receipt(receipt, expected_target):
+    """Check a caller-selected target before opening its contract."""
+    if expected_target is None:
+        return
+    if (not isinstance(receipt, dict) or receipt.get("event") != "bootstrap-target"
+            or receipt.get("contract_path") != expected_target[0]
+            or receipt.get("contract_sha256") != expected_target[1]):
+        raise BootstrapTargetMismatch("Bootstrap target receipt does not match the caller selection")
+
+
+def controller_result(project, workflow, recorded, policies, *, expected_target=None, expected_config_sha256=None):
+    try:
+        require_selected_receipt(recorded.get("bootstrap_target_receipt"), expected_target)
+        if expected_target is not None and recorded.get("contract_path") != expected_target[0]:
+            raise ValueError("Bootstrap response does not match the caller selection")
+        if expected_config_sha256 is not None and expected_target is None:
+            raise ValueError("An independently selected target is required for the controller configuration hash")
+        return _controller_result(project, workflow, recorded, policies, expected_config_sha256=expected_config_sha256)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "uncertain", "stage": "bootstrap", "contract_path": recorded.get("contract_path"),
+                "reason": "Controller observation requires reconciliation: " + str(error),
+                "reconciliation_required": True, "bootstrap_observation": recorded,
+                "controller_observation_error": str(error)}
+
+
+def decode_result(raw, config, policies, *, expected_target=None):
+    """Decode only output whose bytes the caller has already authenticated."""
+    state.guard_excluded_paths(Path(__file__).with_name("bootstrap_receipt.py"), policies, pinned=bool(policies))
+    parsed = load("bootstrap_receipt").decode(raw, config)
+    receipt, response = parsed["receipt"], parsed["response"]
+    require_selected_receipt(receipt, expected_target)
+    if receipt is None:
+        return response
+    contract = Path(receipt["contract_path"])
+    state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+    if journal.file_sha256(contract) != receipt["contract_sha256"]:
+        raise ValueError("Bootstrap target contract changed")
+    if response is None or response.get("contract_path") is None:
+        result = {"status": "target-selected", "contract_path": str(contract),
+                  "preparation_status": receipt["preparation_status"]}
+        if response is not None:
+            result["bootstrap_response"] = response
+    else:
+        result = {**response}
+        if result.get("preparation_status") not in (None, receipt["preparation_status"]):
+            raise ValueError("Bootstrap preparation differs from target receipt")
+        result["preparation_status"] = receipt["preparation_status"]
+        result["bootstrap_response"] = response
+    result["bootstrap_target_receipt"] = receipt
+    return result
+
+
+def recovered_result(directory, identifier, observation, config, policies, *, expected_target=None):
     """Recover a complete bootstrap response after a confirmed process exit."""
     process = observation.get("process", {})
     if observation.get("status") != "uncertain" or process.get("status") != "exited":
@@ -70,8 +227,10 @@ def recovered_result(directory, identifier, observation):
             or journal.file_sha256(directory / (identifier + "-stderr")) != expected_stderr):
         raise ValueError("Bootstrap output changed after process exit")
     try:
-        result = json.loads(output)
-    except (ValueError, UnicodeError):
+        result = decode_result(output, config, policies, **({"expected_target": expected_target} if expected_target is not None else {}))
+    except BootstrapTargetMismatch:
+        raise
+    except (OSError, ValueError, TypeError, UnicodeError):
         return None
     if not isinstance(result, dict) or not isinstance(result.get("status"), str):
         return None
@@ -119,15 +278,15 @@ def later_attempt_exists(directory, number, policies):
     return False
 
 
-def original_request_matches(project, config, observed, locks):
-    """Check an operation against its reconstructible original bootstrap request."""
+def original_request_config(project, config, observed, locks):
+    """Recover the configuration actually bound to the operation request."""
     intent = observed.get("intent")
     if not isinstance(intent, dict):
-        return False
+        return None
     argv, original_deadline = intent.get("argv"), intent.get("deadline")
     if (not isinstance(argv, list) or len(argv) != 5 or not isinstance(argv[0], str)
             or not Path(argv[0]).is_absolute() or argv[1:] != ["-I", "-B", str(Path(__file__).resolve()), "--worker"]):
-        return False
+        return None
     try:
         parsed = journal.parse_deadline(original_deadline)
         candidates = []
@@ -137,23 +296,28 @@ def original_request_matches(project, config, observed, locks):
         else:
             candidates.append({**config, "bootstrap_deadline_at": original_deadline})
             candidates.append({**candidates[-1], "bootstrap_started_at": (parsed - timedelta(days=1)).isoformat()})
-        matched = False
         for candidate in candidates:
             payload = json.dumps(candidate, sort_keys=True, ensure_ascii=True)
             try:
                 journal.require_same_request(intent, argv, project, payload, locks, None, original_deadline)
             except ValueError:
                 continue
-            matched = True
-            break
-        return matched
+            return candidate
+        return None
     except (ValueError, TypeError, AttributeError, OverflowError):
-        return False
+        return None
 
 
-def controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies):
+def original_request_matches(project, config, observed, locks):
+    return original_request_config(project, config, observed, locks) is not None
+
+
+def controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, *, expected_target=None,
+                                    expected_config_sha256=None):
     """Use a completed response only when its original bootstrap request can be reconstructed."""
-    if not original_request_matches(project, config, observed, locks):
+    target_args = {"expected_target": expected_target} if expected_target is not None else {}
+    original_config = original_request_config(project, config, observed, locks)
+    if original_config is None:
         return None
     try:
         if observed.get("status") == "finished":
@@ -164,21 +328,39 @@ def controller_from_invalid_binding(project, directory, config, identifier, obse
                 raw = handle.read()
             if hashlib.sha256(raw).hexdigest() != result.get("stdout_sha256"):
                 return None
-            recorded = json.loads(raw)
+            recorded = decode_result(raw, original_config, policies, **target_args)
         elif observed.get("status") == "uncertain" and observed.get("process", {}).get("status") == "exited":
-            recorded = recovered_result(directory, identifier, observed)
+            recorded = recovered_result(directory, identifier, observed, original_config, policies, **target_args)
         else:
             return None
         if not isinstance(recorded, dict) or not isinstance(recorded.get("contract_path"), str):
             return None
-        return controller_result(project, config["workflow"], recorded, policies)
+        options = dict(target_args)
+        if expected_config_sha256 is not None:
+            options["expected_config_sha256"] = expected_config_sha256
+        return controller_result(project, config["workflow"], recorded, policies, **options)
+    except BootstrapTargetMismatch:
+        raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
 
 
-def status(project_root, bootstrap_dir, repositories, read_policy):
+def status(project_root, bootstrap_dir, repositories, read_policy, *, expected_target=None, expected_config_sha256=None):
     """Observe an existing bootstrap without rereading or creating its source input."""
     project, directory = Path(project_root), Path(bootstrap_dir)
+    target_args = {"expected_target": expected_target} if expected_target is not None else {}
+    controller_args = dict(target_args)
+    if expected_config_sha256 is not None:
+        if (expected_target is None or not isinstance(expected_config_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected_config_sha256) is None):
+            raise ValueError("Invalid caller-selected controller configuration hash")
+        controller_args["expected_config_sha256"] = expected_config_sha256
+    if expected_target is not None:
+        if (not isinstance(expected_target, tuple) or len(expected_target) != 2
+                or not isinstance(expected_target[0], str) or not Path(expected_target[0]).is_absolute()
+                or ".." in Path(expected_target[0]).parts or Path(expected_target[0]).name != "contract.json"
+                or not isinstance(expected_target[1], str) or not re.fullmatch(r"[0-9a-f]{64}", expected_target[1])):
+            raise ValueError("Invalid caller-selected bootstrap target")
     if (not project.is_absolute() or not directory.is_absolute() or ".." in project.parts or ".." in directory.parts
             or directory.parent != project / "plans/.bootstrap-operations"
             or not re.fullmatch(r"[0-9a-f]{64}", directory.name)):
@@ -303,11 +485,24 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
             if failed:
                 unresolved.append({"operation": identifier, "observation": observed,
                                    "error": "Failed bootstrap may have started a controller"})
-            current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies)
+            try:
+                current = controller_from_invalid_binding(project, directory, config, identifier, observed, locks, policies, **controller_args)
+            except BootstrapTargetMismatch as error:
+                unresolved.append({"operation": identifier, "observation": observed, "error": str(error)})
+                continue
             if current is not None:
                 controller_observations.append({"operation": identifier, "controller": current})
-                if recovered_controller is not None and current != recovered_controller:
-                    conflicting = True
+                if current.get("reconciliation_required"):
+                    unresolved.append({"operation": identifier, "error": current.get("reason", "Controller observation requires reconciliation"),
+                                       "observation": observed})
+                if recovered_controller is not None:
+                    left, right = recovered_controller.get("contract_path"), current.get("contract_path")
+                    if ((isinstance(left, str) and isinstance(right, str) and left != right)
+                            or (not isinstance(left, str) or not isinstance(right, str)) and current != recovered_controller
+                            or current.get("status") != recovered_controller.get("status")
+                            or (current.get("status") == "blocked"
+                                and current.get("reason") != recovered_controller.get("reason"))):
+                        conflicting = True
                 recovered_controller = current
             elif observed.get("status") != "absent" and not failed:
                 unresolved.append({"operation": identifier, "observation": observed})
@@ -330,7 +525,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                     "reason": "Conflicting bootstrap controller observations",
                     "controller_observations": controller_observations,
                     "unresolved_operations": unresolved,
-                    "reconciliation_required": active_controller is None,
+                    "reconciliation_required": not active_controller or active_controller.get("status") not in {"running", "stopping"},
                     **audit_fields, **deadline_field}
         if unresolved and active_controller is not None:
             return {**active_controller, "bootstrap_dir": str(directory), "unresolved_operations": unresolved,
@@ -353,6 +548,9 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                 "reason": "Bootstrap binding or controller state requires reconciliation",
                 **audit_fields, "reconciliation_required": True, **deadline_field}
 
+    protocol = config.get("target_receipt_protocol")
+    if protocol is not None and (type(protocol) is not int or protocol != 1):
+        return reconcile_invalid_binding({"operation": "bootstrap-config", "error": "Unsupported bootstrap target receipt protocol"})
     try:
         deadline_time = journal.parse_deadline(deadline)
         started = config.get("bootstrap_started_at")
@@ -480,7 +678,12 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                         continue
                 except (OSError, ValueError, TypeError) as error:
                     return reconcile_invalid_binding({"operation": identifier, "error": str(error)}, binding_invalid=False)
-                result = recovered_result(directory, identifier, observed)
+                try:
+                    result = recovered_result(directory, identifier, observed, config, policies, **target_args)
+                except (OSError, ValueError, TypeError) as error:
+                    return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                            "phase_id": identifier, "reason": "Bootstrap output requires reconciliation: " + str(error),
+                            "reconciliation_required": True, "observation": observed, **deadline_field}
                 if result is None:
                     return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
                             "reason": "Exited bootstrap has no complete response; controller may have started",
@@ -489,7 +692,7 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                     return {"status": "blocked", "stage": "bootstrap", "bootstrap_dir": str(directory),
                             "reason": "Bootstrap exit status is unavailable", "observation": observed,
                             "recovered_response": result, **deadline_field}
-                result = controller_result(project, config["workflow"], result, policies)
+                result = controller_result(project, config["workflow"], result, policies, **controller_args)
                 return {**result, "bootstrap_dir": str(directory)}
             try:
                 if later_attempt_exists(directory, number, policies):
@@ -505,15 +708,20 @@ def status(project_root, bootstrap_dir, repositories, read_policy):
                 return reconcile_invalid_binding(binding_invalid=False)
         except (OSError, ValueError, TypeError):
             return reconcile_invalid_binding()
-        with journal.open_regular(directory / (identifier + "-stdout")) as handle:
-            raw = handle.read()
-        if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
-            raise ValueError("Bootstrap result changed after observation")
-        result = json.loads(raw)
+        try:
+            with journal.open_regular(directory / (identifier + "-stdout")) as handle:
+                raw = handle.read()
+            if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
+                raise ValueError("Bootstrap result changed after observation")
+            result = decode_result(raw, config, policies, **target_args)
+        except (OSError, ValueError, TypeError) as error:
+            return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
+                    "phase_id": identifier, "reason": "Bootstrap output requires reconciliation: " + str(error),
+                    "reconciliation_required": True, "observation": observed, **deadline_field}
         if not isinstance(result, dict) or not isinstance(result.get("status"), str):
             raise ValueError("Invalid bootstrap result")
         if result.get("contract_path") is not None:
-            result = controller_result(project, config["workflow"], result, policies)
+            result = controller_result(project, config["workflow"], result, policies, **controller_args)
         return {**result, "bootstrap_dir": str(directory), **(deadline_field if not result.get("contract_path") else {})}
     if earlier_exited is not None:
         return reconcile_invalid_binding(binding_invalid=False)
@@ -647,6 +855,7 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
               "request": request, "authorization": authorization, "approved_at": approved_at,
               "repositories": repositories, "read_policy": read_policy, "plan_path": plan_path,
               "context_sha256": state.digest(context), "host": host, "executable": executable,
+              "target_receipt_protocol": 1,
               "bootstrap_started_at": started.isoformat(), "bootstrap_deadline_at": (started + timedelta(days=1)).isoformat()}
     config_path = directory / "bootstrap-config.json"
     try:
@@ -668,6 +877,9 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
             raise ValueError("Existing bootstrap authorization time is invalid")
         config = existing
     started_text, deadline = config.get("bootstrap_started_at"), config.get("bootstrap_deadline_at")
+    protocol = config.get("target_receipt_protocol")
+    if protocol is not None and (type(protocol) is not int or protocol != 1):
+        return status(project, directory, config["repositories"], config["read_policy"])
     if started_text is not None or deadline is not None:
         try:
             start_time, end_time = journal.parse_deadline(started_text), journal.parse_deadline(deadline)
@@ -779,7 +991,10 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
                         continue
                 except (OSError, ValueError, TypeError):
                     return status(project, directory, config["repositories"], config["read_policy"])
-                result = recovered_result(directory, identifier, observed)
+                try:
+                    result = recovered_result(directory, identifier, observed, config, policies)
+                except (OSError, ValueError, TypeError):
+                    return status(project, directory, config["repositories"], config["read_policy"])
                 if result is None:
                     return {"status": "uncertain", "stage": "bootstrap", "bootstrap_dir": str(directory),
                             "reason": "Exited bootstrap has no complete response; controller may have started",
@@ -797,11 +1012,14 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
             return status(project, directory, config["repositories"], config["read_policy"])
         if later_attempt_exists(directory, attempt, policies):
             return status(project, directory, config["repositories"], config["read_policy"])
-        with journal.open_regular(directory / (identifier + "-stdout")) as handle:
-            raw = handle.read()
-        if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
-            raise ValueError("Bootstrap result changed after observation")
-        result = json.loads(raw)
+        try:
+            with journal.open_regular(directory / (identifier + "-stdout")) as handle:
+                raw = handle.read()
+            if hashlib.sha256(raw).hexdigest() != observed["result"].get("stdout_sha256"):
+                raise ValueError("Bootstrap result changed after observation")
+            result = decode_result(raw, config, policies)
+        except (OSError, ValueError, TypeError):
+            return status(project, directory, config["repositories"], config["read_policy"])
         if not isinstance(result, dict) or not isinstance(result.get("status"), str):
             raise ValueError("Invalid bootstrap result")
         if result.get("contract_path") is not None:
@@ -811,6 +1029,17 @@ def advance(project_root, workflow, run_dir, request, authorization, approved_at
     if earlier_exited is not None:
         return status(project, directory, config["repositories"], config["read_policy"])
     return {"status": "blocked", "bootstrap_dir": str(directory), "reason": "Bootstrap technical retry limit reached"}
+
+
+def retains_read_policy(required, declared):
+    """Accept exclusions covered by an equal or broader declared protected path."""
+    combined = (*required, *declared)
+    def protected(policies):
+        return [state.guard_excluded_paths(Path(root), combined, pinned=bool(combined)) / exclusion
+                for root, exclusions in policies for exclusion in exclusions]
+    accepted = protected(declared)
+    return all(any(item == cover or item.is_relative_to(cover) for cover in accepted)
+               for item in protected(required))
 
 
 def worker(config):
@@ -829,6 +1058,49 @@ def worker(config):
     revision = 0
     feedback = None
     technical_used = 0
+    protocol = config.get("target_receipt_protocol")
+    if protocol is not None and (type(protocol) is not int or protocol != 1):
+        return {"status": "blocked", "stage": "bootstrap", "reason": "Unsupported bootstrap target receipt protocol"}
+    selected = None
+
+    def publish_target(prepared):
+        nonlocal selected
+        try:
+            roots = {item["id"]: item["path"] for item in config["repositories"]}
+            policy = {"repo_paths": roots, "read_excludes": config["read_policy"]["read_excludes"]}
+            if config["read_policy"]["inherited_read_policy"] is not None:
+                policy["inherited_read_policy"] = config["read_policy"]["inherited_read_policy"]
+            policies = state.read_policy_input(policy)
+            state.guard_excluded_paths(Path(__file__).with_name("bootstrap_receipt.py"), policies, pinned=bool(policies))
+            receipt = load("bootstrap_receipt")
+            contract = Path(prepared["contract_path"])
+            state.guard_excluded_paths(contract, policies, pinned=bool(policies))
+            with journal.open_regular(contract) as handle:
+                contract_bytes = handle.read()
+            digest = hashlib.sha256(contract_bytes).hexdigest()
+            if digest != prepared.get("contract_sha256"):
+                raise ValueError("Prepared contract changed before recording the target")
+            contract_policies = state.read_policy_input(json.loads(contract_bytes))
+            if not retains_read_policy(policies, contract_policies):
+                raise ValueError("Selected contract does not retain the bootstrap read policy")
+            record = {"schema_version": 1, "event": "bootstrap-target", "config_sha256": receipt.config_digest(config),
+                      "contract_path": str(contract), "contract_sha256": digest,
+                      "preparation_status": prepared["status"]}
+            receipt.validate_receipt(record, config)
+            if selected is not None:
+                if selected != record:
+                    raise ValueError("Bootstrap selected a different target after recording it")
+                return (*policies, *contract_policies)
+            if protocol == 1:
+                data = json.dumps(record, sort_keys=True, ensure_ascii=True) + "\n"
+                if sys.stdout.write(data) != len(data):
+                    raise OSError("Incomplete bootstrap target receipt write")
+                sys.stdout.flush()
+            selected = record
+            return (*policies, *contract_policies)
+        except Exception as error:
+            raise BootstrapReceiptError(str(error)) from error
+
     while True:
         try:
             deadline = journal.parse_deadline(config.get("bootstrap_deadline_at"))
@@ -842,7 +1114,7 @@ def worker(config):
                        "--proposal-retry-limit", str(3 - technical_used)]
             if feedback is not None:
                 attempt += ["--proposal-feedback", json.dumps(feedback, ensure_ascii=True, sort_keys=True)]
-            result = runner.main(attempt)
+            result = runner.main(attempt, prepared_callback=publish_target)
             if result.get("stage") == "proposal" and result.get("status") == "revise":
                 used = result.get("technical_retries_used")
                 if type(used) is not int or used < 0 or used > 3 - technical_used:
@@ -857,6 +1129,8 @@ def worker(config):
             if result.get("stage") not in {"proposal", "slicer"} or result.get("status") not in {"running", "uncertain"}:
                 return result
             time.sleep(.5)
+        except BootstrapReceiptError as error:
+            return {"status": "blocked", "stage": "bootstrap", "reason": str(error)}
         except Exception as error:
             try:
                 recovery = load("bootstrap_recovery")

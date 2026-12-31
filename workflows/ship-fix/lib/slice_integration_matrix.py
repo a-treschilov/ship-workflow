@@ -142,7 +142,9 @@ def from_gate(contract_path, value, repo, gate_path, at, *, workflow):
                 or accepted.get("schedule_sha256") != plan["schedule_sha256"]):
             raise ValueError("Slice gate does not bind the accepted state: " + identifier)
         options = {"upto_state": str(state_path)} if _historical_gate_boundary.get() else {}
-        workflow.audit_slice_history(str(contract), repo, identifier, strict=True, cache=cache, **options)
+        workflow.audit_slice_history(str(contract), repo, identifier, strict=True, cache=cache,
+                                     inherited_policy=workflow.read_policy(value),
+                                     expected_sha256=value.get("_expected_contract_sha256"), **options)
         matrix_path = str(workflow.run_local_path(value, accepted.get("matrix_path"), file=True))
         matrix_hash = workflow.guarded_sha(matrix_path, value)
         if accepted.get("artifact_hashes", {}).get(matrix_path) != matrix_hash:

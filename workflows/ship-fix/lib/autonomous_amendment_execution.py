@@ -55,7 +55,11 @@ def select_attempt(project, contract, value, repo, previous, state_hash, entry, 
         _, _, argv_file, argv = parameters(contract, repo, state_hash, entry, attempt,
                                            task["protection"] if task else None)
         runtime.guard(contract, [operations, directory, argv_file])
-        observation = journal.inspect(operations, identifier)
+        observation = journal.inspect_current(operations, identifier)
+        if observation.get("binding_status") == "unverified":
+            return attempt, {"status": "running" if observation["status"] == "running" else "blocked",
+                             "phase_id": identifier, "reason": observation["binding_reason"],
+                             "observation": observation}
         status = observation.get("status")
         if status == "running":
             return attempt, None
@@ -203,7 +207,7 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
     state_path = events[-1][1]
     state_hash = workflow.guarded_sha(state_path, value)
     operations = contract.parent / "operations"
-    evidence = {}
+    evidence, bound_operations = {}, {}
     for entry in proposal["checks"]:
         locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
         runtime.guard(contract, [Path(item["path"]) for item in locks])
@@ -231,7 +235,7 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
                 "criterion_id": entry["criterion_id"], "attempt": attempt, "protection": checkpoint,
                 "cwd": str(project), "argv": argv, "locks": locks}
         probe.review.review.publish_once(task_path, task)
-        observation = journal.inspect(operations, identifier)
+        observation = journal.inspect_current(operations, identifier)
         if observation["status"] == "absent":
             try:
                 worker = journal.start_worker(operations, identifier, argv, project, locks=locks, policy_contract=str(contract))
@@ -244,7 +248,11 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
                 threading.Thread(target=worker.wait, daemon=True).start()
             return {"status": "running", "phase_id": identifier, "worker_pid": worker.pid if worker else None}
         if observation["status"] in {"running", "uncertain"}:
-            return {"status": observation["status"], "phase_id": identifier}
+            return {"status": ("blocked" if observation.get("binding_status") == "unverified"
+                               and observation["status"] == "uncertain" else observation["status"]),
+                    "phase_id": identifier,
+                    **({"reason": observation["binding_reason"], "observation": observation}
+                       if observation.get("binding_status") == "unverified" else {})}
         intent = observation.get("intent", {})
         if (intent.get("argv") != argv or intent.get("cwd") != str(project) or intent.get("stdin_sha256") is not None
                 or intent.get("locks") != locks or intent.get("policy_contract") != str(contract)):
@@ -263,6 +271,9 @@ def advance(project_root, contract_path, repo, host, executable, *, verify_model
         if not probe.phase.artifact_exists(output):
             probe.review.review.record_evidence(project, contract, repo, directory / "evidence-input.json", output)
         evidence[entry["criterion_id"]] = str(output)
+        if intent.get("binding_handoff_required") is True:
+            bound_operations[entry["criterion_id"]] = identifier
     selection = load("autonomous_amendment_evidence")
-    selection_path = selection.publish(contract, value, repo, state_path, evidence, workflow=workflow, journal=journal)
+    selection_path = selection.publish(contract, value, repo, state_path, evidence, workflow=workflow, journal=journal,
+                                       operations=bound_operations)
     return {"status": "ready", "selection_path": selection_path, "evidence": evidence}

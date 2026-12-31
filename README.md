@@ -68,6 +68,8 @@ verify the inventory; special filesystem objects are observed by type and identi
 Slice scope enumeration excludes Git metadata and real workflow-history directories, while retaining symlinks at
 reserved history paths as observable source entries.
 Controller status retains the scope-reconciliation budget and any unregistered paths when a retry limit is reached.
+When a slice author or repair launch is retired before intent and its technical budget is exhausted, status also
+points to the recorded retirement and worker diagnostic, with the supporting evidence for that decision.
 When the setup planner requests slicing, the autonomous bootstrap consults an independent read-only slicer before
 creating the run. The controller validates a sequential schedule against every mandatory criterion, records the
 observed slicer operation and its exact inputs, and retries invalid recommendations within the proposal revision
@@ -144,6 +146,20 @@ An opted-in contract can also declare a dependency observation for an empirical 
 An unavailable dependency is reported with a blocker ID; after a concrete correction, `ship_run.py recover`
 records and observes it under a separate run-wide allowance before the original check is retried. The retry must
 still pass and its recovery evidence is retained in the run history.
+Requests join a reservation for the same blocker when its result is published after ledger observation begins,
+retaining its original reason. If the lock holder cannot be identified and an unsuccessful
+result already exists, the request reports uncertainty without spending another attempt.
+If lock identity is lost during publication, the response reports unknown exact budget usage and an audited
+lower bound until the history can be inspected. A missing recovery lock or its identity anchor requires reconciliation;
+older observations remain available for read-only audit.
+The bound command accepts the original contract and controller configuration hashes, repository mapping and read
+policy retained by the supervising host. It checks the diagnosed blocker and controller serialization before
+recording or observing the correction. The legacy form remains available for compatible unbound history without
+controller evidence; its inherited-policy limitations are described in the protocol.
+Recovery of a repository check requires a confirmed result for its failed operation; an unverified worker result
+requires reconciliation before a new observation or retry.
+While a recovery request is being recorded, status reports that the recovery budget is being updated and asks the
+host to observe again; a previously recorded completion remains uncertain until that audit can be performed.
 Concurrent controller starts or resumes join an observed controller; if its control operation is still being
 published, the command reports `uncertain` and preserves the last result for a subsequent status check.
 An exhausted initial-author launch can report the live host-executable condition alongside its retirement evidence;
@@ -152,11 +168,15 @@ unavailable observation can be followed by `ship_run.py recover` after the activ
 the available observation permits one author retry in the same run and retains the original budgets and evidence.
 An exhausted repository reviewer can use the same observed host correction within the shared recovery allowance;
 its new independent review must still complete and seal the recovery evidence.
+If the selected executable is missing before a new author or reviewer dispatch has a recorded pre-intent retirement,
+status identifies the executable and asks for evidence inspection. Correcting it alone does not currently authorize
+same-run continuation; the controller requires reconciliation.
 The same opt-in observation is available for an initial or final fix scenario; the scenario itself must still
 demonstrate the expected symptom or success.
 For a failed check after slice integration, an independent observer can identify a uniquely owned source path
-and affected dependent slices. The current controller reports that attribution and blocks until the scoped
-slice repair path is available and the exit of descendants of earlier writers and checks can be verified.
+and affected dependent slices after confirming the failed operation's result. The controller reserves the existing
+gate-fix budget, routes the scoped repair to the original author and repeats affected checks and reviews. It waits
+for confirmed completion of earlier operations; an unbound or uncertain operation requires reconciliation.
 Unexpected controller exceptions are recorded and retried up to `autonomy.technical_retries` for the same
 observed lifecycle state, including across controller restarts. A new durable state gets its own bounded allowance;
 source drift alone does not reset it. A reported blocker remains a blocker, and only the normal evidence checks
@@ -190,6 +210,15 @@ Publication requires filesystem support for exclusive renames and atomic index e
 witness remains in run history, or beside the archived plan if run-local placement is unavailable.
 `auto-status` observes the saved bootstrap directory using its original repository mapping and read policy,
 without reopening the plan or starting a worker.
+An active host that independently retained the selected contract path and SHA-256 can supply both
+`--target-contract` and `--target-sha256` to check the bootstrap receipt against that selection before diagnosis.
+Retain the `controller_config_sha256` returned by `start` or exposed from a verified bootstrap start response;
+pass it as `--controller-config-sha256` to allow a bound reobservation of a sealed failed empirical preflight or
+an unavailable dependency of a failed repository check. The
+host must also retain the original policy and observe the helper-loading restrictions in the protocol.
+New bootstraps record their selected run before controller start, so an authenticated receipt can locate the
+controller after a worker exits even if its final response was lost. Status observes the controller independently;
+an incomplete or conflicting record still requires inspection.
 The non-resetting 24-hour deadline starts with preparation and carries through the lifecycle run.
 An invalid proposed contract can be revised up to three times before a run is created; revisions retain the
 original input and share the technical retry budget.
@@ -223,12 +252,48 @@ python3 -I -B .agents/workflows/ship-fix/scripts/ship_run.py resume --contract /
 ```
 
 `stop` requests a graceful controller stop; a guarded operation already in progress continues and is reconciled
-on resume. These commands operate on an existing contract; the default `/ship` and `/fix` entry points use
+on resume when the original binding can be verified. The direct resume command cannot authenticate the original
+inherited policy of a saved worker observation. These commands operate on an
+existing contract; the default `/ship` and `/fix` entry points use
 `auto` to start or rejoin the bootstrap and controller.
+If controller status is unreadable or invalid, or is missing while its configuration exists, direct start requires
+reconciliation unless the launch fence confirms the first launch was cancelled or failed before dispatch. When
+status is missing, start and status check for integrated-slice attribution names in operations and telemetry under the
+available read policy; matching or inaccessible evidence requires reconciliation without opening the operation.
+Without the original policy they cannot verify every kind of worker; retain the run and reconcile its evidence before starting it.
+Direct status, resume and recovery reject a `contract.json` that is already a symlink; stop retains its previous behavior.
+Missing controller or guard locks alongside surviving controller evidence require reconciliation; the control
+commands do not recreate those missing locks. Start and status also require reconciliation for a missing saved
+control lock. `stop_request_may_exist` indicates that a stop request may already exist, including one published by
+an earlier call, and must be inspected.
+A confirmed controller spawn failure consumes the existing controller retry budget; an ambiguous launch remains
+unresolved until its operation can be reconciled.
+A saved worker observation, including a terminal label, or a running operation with no observation also blocks
+direct restart until its original operation can be reconciled under the original binding.
+For bound `status`, `resume`, `recover` and `recover-preflight`, provide all of `--contract-sha256`, `--controller-config-sha256`,
+`--repositories` and `--read-policy` from the supervising host's independently retained inputs. The bound recovery
+checks that the controller and guard are inactive, preserves the existing deadline and budget, and joins a matching
+recorded correction. Its reason is an account of the correction; the check must actually pass on a later recheck.
+When controller evidence exists, unbound `recover-preflight` requires reconciliation. Legacy recovery without
+controller evidence retains its existing interface. Bound `resume` accepts the same four inputs after a recorded
+preflight correction, a confirmed unavailable pre-review/gates dependency correction, or a corrected retired initial-author or reviewer
+host launch; it revalidates the original operation and correction before restarting the same controller. It can also
+resume observation of an orderly stopped integrated-slice attribution without starting a replacement worker when the
+original policy has no read exclusions. Uncertain or interrupted dispatches remain subject to reconciliation.
+Bound resume can reobserve an initial whole-repository author or reviewer after a stop or interrupted dispatch and
+reconcile a confirmed handoff under the original selection and deadline. Missing or unverified operation evidence
+remains uncertain; it does not authorize a replacement worker.
+Unbound controller commands cannot accept an inherited read policy before opening the contract.
+The host must guard the `ship_run.py` entry point before Python opens it; see the
+[protocol](workflows/ship-fix/PROTOCOL.md) for the helper-loading and trusted-namespace limits.
 `status` and `auto-status` include a `diagnosis` with the last observed stage, operation, evidence, recorded
 budget counters and next action. For a running controller the diagnosis reflects its last recorded result.
+Slice and whole-repository pre-review and gate diagnostics count validated technical retries separately from dependency
+recoveries. During attribution, the failed check's budget is labelled separately in the diagnosis and evidence.
 If the recovery budget cannot be audited, inspect the evidence before resuming; running operations still require
-observation, and a budget audit error alone does not change a completed run's `none` action.
+observation. Both status paths report a recorded completion as uncertain when its required budget or deadline
+audit fails, retaining the recorded status and evidence. A live or unconfirmed operation also prevents a settled
+completion until its own result is verified.
 An unresolved recovery request is shown with its recorded operation. Observe a live or unconfirmed operation;
 inspect another blocker's pending request before starting a new recovery.
 An expired or invalid recorded deadline requires evidence inspection instead of another start, resume or recovery;

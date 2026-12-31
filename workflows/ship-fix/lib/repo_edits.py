@@ -62,7 +62,8 @@ def apply_edit_transition(context, *, access, edit_actions):
     policy = value.get("telemetry_policy", {}).get("repair_phase_required", False)
     identity_correction = request.get("author_identity_recovery_path") is not None
     inherited_seals = previous.get("artifact_hashes", {})
-    recovery_path = request.get("slice_repair_recovery_path") or request.get("slice_plan_gap_recovery_path")
+    recovery_path = (request.get("slice_repair_recovery_path") or request.get("slice_plan_gap_recovery_path")
+                     or request.get("slice_failed_check_recovery_path"))
     EDITS = edit_actions
     sealed = []
     data.pop("review_acceptance_path", None)
@@ -191,17 +192,19 @@ def apply_edit_transition(context, *, access, edit_actions):
                                                      {**request, "at": data["at"]}, final)
         data["review_fix_count"] += 1
     if action == "gate-fix":
-        require(
-            lineage.summary(data["gate_fix_count"])["remaining_attempts"] > 0, "Gate-fix budget exhausted"
-        )
-        if request.get("gate_repair_task_path") is not None or value.get("telemetry_policy", {}).get("agent_gate_repair_required"):
+        if request.get("slice_failed_check_recovery_path"):
+            require(recovery_path == request["slice_failed_check_recovery_path"], "Failed-check recovery differs")
+        elif request.get("gate_repair_task_path") is not None or value.get("telemetry_policy", {}).get("agent_gate_repair_required"):
+            require(lineage.summary(data["gate_fix_count"])["remaining_attempts"] > 0, "Gate-fix budget exhausted")
             require(before in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"} and not recovery_path,
                     "Bound gate repair requires a whole-repository implementation or reviewed state")
             sealed += access.agent_gate_repair_proof(contract_path, value, repo, events[-1][1], previous,
                                                      {**request, "at": data["at"]}, final)
         else:
+            require(lineage.summary(data["gate_fix_count"])["remaining_attempts"] > 0, "Gate-fix budget exhausted")
             sealed += gate_failure_proof(value, repo, request.get("gate_failure_path"), previous)
-        data["gate_fix_count"] += 1
+        if not request.get("slice_failed_check_recovery_path"):
+            data["gate_fix_count"] += 1
     for key in ("gate_evidence_paths", "assessment_path"):
         data.pop(key, None)
     if request.get("repo_repair_recovery_path"):

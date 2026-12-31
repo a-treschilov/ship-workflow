@@ -28,9 +28,12 @@ class GatePreintentRetryTests(AutonomousGateTests):
             return None
         with patch.object(gates.journal, "start_worker", side_effect=fail):
             first = gates.advance(self.project, self.contract, "api")
+            recorded = gates.advance(self.project, self.contract, "api")
+        self.assertEqual((1, 1), (recorded["technical_retries_used"], recorded["technical_retries_limit"]))
         failed = self.finish()
         self.assertTrue(failed["phase_id"].endswith("-retry-1"), failed)
         self.assertEqual("Declared check dependency is unavailable", failed["reason"])
+        self.assertEqual((1, 1), (failed["technical_retries_used"], failed["technical_retries_limit"]))
         marker.touch()
         ledger = gates.load("recovery_ledger")
         until = time.monotonic() + 30
@@ -43,6 +46,7 @@ class GatePreintentRetryTests(AutonomousGateTests):
         result = self.finish()
         self.assertEqual("gates-passed", result["status"], result)
         self.assertTrue(result["phase_id"].endswith("-retry-2"), result)
+        self.assertEqual((1, 1), (result["technical_retries_used"], result["technical_retries_limit"]))
         state = workflow.history(self.run / "api")[-1][2]
         self.assertIn(str(self.run / "operations" / (first["phase_id"] + "-worker-stderr")), state["artifact_hashes"])
         self.assertIn(recovery["result_path"], state["artifact_hashes"])

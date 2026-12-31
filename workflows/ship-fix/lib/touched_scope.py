@@ -89,13 +89,13 @@ def read(state, scope, repo, root, baseline, policies):
     return result
 
 
-def write_record(state, journal, kind, path, record, policies):
+def write_record(state, journal, kind, path, record, policies, *, before_link=None):
     target = journal["directory"] / kind / (state.digest(path) + ".json")
     state.guard_excluded_paths(target, policies, pinned=True)
     if state.guarded_exists(target, policies):
         state.require(load_json(state, target, policies) == record, "Touched journal record changed")
     else:
-        state.write_once(target, record, pinned=True)
+        state.write_once(target, record, pinned=True, before_link=before_link)
 
 
 def observations(state, journal, root, baseline, policies):
@@ -135,7 +135,7 @@ def repository_journals(state, directory, repo, root, baseline, policies):
     return result
 
 
-def publish(state, scope, paths):
+def publish(state, scope, paths, *, before_replace=None):
     scope = Path(scope)
     with state.open_directory(scope.parent) as directory:
         name = ".ship-touched-" + secrets.token_hex(16)
@@ -146,6 +146,8 @@ def publish(state, scope, paths):
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            if before_replace is not None:
+                before_replace()
             os.replace(name, scope.name, src_dir_fd=directory, dst_dir_fd=directory)
             os.fsync(directory)
         finally:

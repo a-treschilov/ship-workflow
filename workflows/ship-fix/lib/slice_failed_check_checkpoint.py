@@ -79,6 +79,8 @@ def publish(contract_path, repo, slice_id, *, attribution=None):
     reservation = load("slice_failed_check_reservation")
     reserved = reservation.pending(contract, repo, attribution=attribution)
     workflow.require(reserved is not None, "Failed-check repair has no reserved attempt")
+    workflow.require(reserved["authorization"].get("kind") == "autonomous-slice-failed-check-v2",
+                     "Historical failed-check authorization cannot authorize a new writer")
     workflow.require(slice_id in reserved["authorization"]["execution_order"], "Slice is not selected for failed-check repair")
     locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
     deadline = journal.autonomous_deadline(str(contract))
@@ -259,6 +261,8 @@ def verify_current(contract_path, repo, slice_id, path, expected_sha, *, attribu
     reserved = load("slice_failed_check_reservation").pending(contract, repo, attribution=attribution)
     workflow.require(reserved is not None and reserved["path"] == saved["reservation_path"]
                      and reserved["sha256"] == saved["reservation_sha256"], "Failed-check reservation is not current")
+    workflow.require(reserved["authorization"].get("kind") == "autonomous-slice-failed-check-v2",
+                     "Historical failed-check authorization cannot authorize a new writer")
     expected = derive(contract, value, repo, slice_id, reserved, saved["start_manifest"], workflow=workflow)
     expected["at"] = saved["at"]
     workflow.require(saved == expected, "Failed-check checkpoint differs from the current source")

@@ -1,7 +1,8 @@
 """Executable v2 lifecycle fixtures, without agents, Docker or product repositories."""
 
 import copy
-from datetime import datetime, timezone
+import fcntl
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -18,6 +19,87 @@ from unittest.mock import patch
 from lifecycle_fixtures import LifecycleFixture, SCRIPT, state, workflow
 
 class WorkflowHistoryTests(LifecycleFixture, unittest.TestCase):
+    def test_transition_rechecks_publication_guard_before_creating_state(self):
+        request = self.save("transition-request.json", {"status": "initialized", "source_manifest": self.initial,
+                            "scope_path": self.scope, "baseline_dir": str(self.base)})
+        output = self.run / "api" / "state-1.json"
+        def expired():
+            raise TimeoutError("Original deadline reached")
+        with self.assertRaisesRegex(TimeoutError, "Original deadline"):
+            workflow.transition(self.contract, "api", request, str(output), before_link=expired)
+        self.assertFalse(output.exists())
+        workflow.transition(self.contract, "api", request, str(output))
+        self.assertEqual("initialized", workflow.history(self.run / "api")[-1][2]["status"])
+
+    def test_deadline_guarded_transition_requires_original_binding(self):
+        request = self.save("transition-request.json", {"status": "initialized", "source_manifest": self.initial,
+                            "scope_path": self.scope, "baseline_dir": str(self.base)})
+        output = self.run / "api" / "state-1.json"
+        command = [sys.executable, "-I", "-B", str(SCRIPT), "transition", "--contract", self.contract,
+                   "--repo", "api", "--file", request, "--out", str(output), "--autonomous-deadline"]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("requires the selected controller binding", result.stderr)
+        self.assertFalse(output.exists())
+
+    def deadline_guarded_transition(self, *, expired, lock_contended=False):
+        seconds = 1 if expired or lock_contended else 3600
+        self.c["autonomy"] = {"approved_by": "user", "user_authorization": "Run autonomously",
+            "approved_at": "2026-01-01T00:00:00Z", "review_fix_limit": 8, "slice_review_fix_limit": 5,
+            "gate_fix_limit": 3, "technical_retries": 1, "deadline_seconds": seconds}
+        self.save("contract.json", self.c)
+        started = datetime.now(timezone.utc) - (timedelta(seconds=.1) if lock_contended else timedelta(minutes=1))
+        run_path = self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix",
+                                          "repos": ["api"], "started_at": started.isoformat(), "description": "Fix"})
+        operations = self.run / "operations"
+        operations.mkdir(exist_ok=True)
+        scheduler = {"schema_version": 1, "run_id": self.run.name, "contract_path": self.contract,
+                     "contract_sha256": workflow.sha(self.contract), "run_sha256": workflow.sha(run_path),
+                     "started_at": started.isoformat(), "deadline_at": (started + timedelta(seconds=seconds)).isoformat()}
+        (operations / "scheduler-start.json").write_text(json.dumps(scheduler))
+        request = self.save("transition-request.json", {"status": "initialized", "source_manifest": self.initial,
+                            "scope_path": self.scope, "baseline_dir": str(self.base)})
+        output = self.run / "api" / "state-1.json"
+        binding = {"contract_path": self.contract, "contract_sha256": workflow.sha(self.contract), "inherited_policy": []}
+        command = [sys.executable, "-I", "-B", str(SCRIPT), "transition", "--contract", self.contract,
+                   "--repo", "api", "--file", request, "--out", str(output), "--autonomous-deadline",
+                   "--access-binding-stdin"]
+        if lock_contended:
+            descriptor = os.open(self.run, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = subprocess.run(command, input=json.dumps(binding), capture_output=True, text=True, timeout=10)
+            finally:
+                os.close(descriptor)
+        else:
+            result = subprocess.run(command, input=json.dumps(binding), capture_output=True, text=True)
+        return result, output, binding
+
+    def test_deadline_guarded_transition_refuses_expired_original_deadline(self):
+        result, output, binding = self.deadline_guarded_transition(expired=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("deadline", result.stderr.lower())
+        self.assertFalse(output.exists())
+        phase = self.run / "telemetry" / "author-start.json"
+        command = [sys.executable, "-I", "-B", str(SCRIPT), "phase", "--contract", self.contract,
+                   "--phase-id", "author", "--phase", "implement", "--event", "phase-start", "--repo", "api",
+                   "--out", str(phase), "--autonomous-deadline", "--access-binding-stdin"]
+        result = subprocess.run(command, input=json.dumps(binding), capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("deadline", result.stderr.lower())
+        self.assertFalse(phase.exists())
+
+    def test_deadline_guarded_transition_accepts_original_unexpired_deadline(self):
+        result, output, _ = self.deadline_guarded_transition(expired=False)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("initialized", json.loads(output.read_text())["status"])
+
+    def test_deadline_guarded_transition_does_not_wait_past_run_deadline(self):
+        result, output, _ = self.deadline_guarded_transition(expired=False, lock_contended=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("deadline", result.stderr.lower())
+        self.assertFalse(output.exists())
+
     def test_completion_audits_the_snapshot_it_certifies(self):
         self.ready()
         self.implement()

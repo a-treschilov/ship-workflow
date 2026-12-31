@@ -15,22 +15,27 @@ def load(name):
 
 
 def dependency_gate_repaired(rows, checkpoint_path):
-    """Only a recorded gate-fix transition can add a dependent slice's edits."""
-    return any(event.get("status") == "edited-unverified" and event.get("action") == "gate-fix"
+    """Only a recorded gate or review repair can add a dependent slice's edits."""
+    return any(event.get("status") == "edited-unverified" and event.get("action") in {"gate-fix", "review-fix"}
                and event.get("integration_path") == checkpoint_path for _, _, event in rows)
 
 
-def prepare(contract_path, repo, authorization_path, authorization_sha, final, *, workflow):
+def prepare(contract_path, repo, authorization_path, authorization_sha, final, *, workflow, failed_check=False):
     """Derive recovery from actual reaccepted slices without certifying the checker gaps."""
     contract = Path(contract_path)
     value = workflow.contract(str(contract))
-    auth = load("slice_plan_gap_authorization").verify_historical(contract, repo, authorization_path,
-                                                                   authorization_sha, workflow=workflow)
+    auth = (load("slice_failed_check_authorization").verify_historical(contract, repo, authorization_path, authorization_sha)
+            if failed_check else load("slice_plan_gap_authorization").verify_historical(
+                contract, repo, authorization_path, authorization_sha, workflow=workflow))
     events = workflow.history(contract.parent / repo, value)
-    workflow.require(events and events[-1][2].get("status") == "gates-passed", "Plan-gap repository state changed")
-    reserved = load("slice_plan_gap_reservation").pending(contract, repo, workflow=workflow)
-    workflow.require(reserved and reserved["record"]["authorization_path"] == str(authorization_path)
-                     and reserved["record"]["authorization_sha256"] == authorization_sha,
+    workflow.require(events and (failed_check or events[-1][2].get("status") == "gates-passed"),
+                     "Slice recovery repository state changed")
+    reserved = (load("slice_failed_check_reservation").pending(contract, repo) if failed_check else
+                load("slice_plan_gap_reservation").pending(contract, repo, workflow=workflow))
+    reference = (reserved["reference"] if failed_check and reserved else
+                 {"path": reserved["record"]["authorization_path"], "sha256": reserved["record"]["authorization_sha256"]}
+                 if reserved else None)
+    workflow.require(reserved and reference == {"path": str(authorization_path), "sha256": authorization_sha},
                      "Slice plan-gap recovery lacks its reserved pass")
     original = workflow.manifest(value, repo, auth["start_manifest_path"])
     workflow.require(workflow.guarded_sha(auth["start_manifest_path"], value) == auth["start_manifest_sha256"]
@@ -54,7 +59,7 @@ def prepare(contract_path, repo, authorization_path, authorization_sha, final, *
                              "Plan-gap slice was not reaccepted")
             checkpoint_path = event["integration_path"]
             checkpoint_sha = workflow.guarded_sha(checkpoint_path, value)
-            checkpoint = load("slice_plan_gap_checkpoint").verify_historical(contract, repo, identifier, checkpoint_path,
+            checkpoint = load("slice_failed_check_checkpoint" if failed_check else "slice_plan_gap_checkpoint").verify_historical(contract, repo, identifier, checkpoint_path,
                 checkpoint_sha, workflow=workflow)
             workflow.require(checkpoint["authorization_path"] == str(authorization_path)
                              and checkpoint["authorization_sha256"] == authorization_sha
@@ -77,37 +82,46 @@ def prepare(contract_path, repo, authorization_path, authorization_sha, final, *
         bindings[identifier] = binding
     changed = names.changed(original, final, missing=workflow.state.MISSING)
     workflow.require(changed <= owned, "Plan-gap recovery contains changes outside reaccepted contributing slices")
+    authority = ({"attribution": {"path": auth["attribution_path"], "sha256": auth["attribution_sha256"]},
+                  "failed_phase": auth["failed_phase"]} if failed_check else
+                 {"assessment": {"path": auth["assessment_path"], "sha256": auth["assessment_sha256"]},
+                  "criterion_slices": auth["criterion_slices"]})
     return {"authorization": {"path": str(authorization_path), "sha256": authorization_sha},
             "reservation": {"path": reserved["path"], "sha256": reserved["sha256"]},
-            "assessment": {"path": auth["assessment_path"], "sha256": auth["assessment_sha256"]},
-            "criterion_slices": auth["criterion_slices"], "slices": bindings, "changed_paths": sorted(changed)}
+            **authority, "slices": bindings, "changed_paths": sorted(changed)}
 
 
-def advance(project_root, contract_path, repo, authorization_path, authorization_sha, *, workflow, journal, helper):
+def advance(project_root, contract_path, repo, authorization_path, authorization_sha, *, workflow, journal, helper,
+            failed_check=False):
     """Publish a new slice gate and one unverified plan-gap transition."""
     project, contract = Path(project_root), Path(contract_path)
     value = workflow.contract(str(contract))
-    auth = load("slice_plan_gap_authorization").verify_historical(contract, repo, authorization_path, authorization_sha,
-                                                                   workflow=workflow)
+    auth = (load("slice_failed_check_authorization").verify_historical(contract, repo, authorization_path, authorization_sha)
+            if failed_check else load("slice_plan_gap_authorization").verify_historical(
+                contract, repo, authorization_path, authorization_sha, workflow=workflow))
+    field = "slice_failed_check_recovery_path" if failed_check else "slice_plan_gap_recovery_path"
     locks = workflow.repo_handoffs.consumer_locks(value, repo, workflow=workflow, journal=journal)
     deadline = journal.autonomous_deadline(str(contract))
     with ExitStack() as stack:
         for descriptor in journal.acquire_repository_locks(locks, deadline=deadline.isoformat() if deadline else None):
             stack.callback(os.close, descriptor)
         events = workflow.history(contract.parent / repo, value)
-        if events and events[-1][2].get("status") == "edited-unverified" and events[-1][2].get("slice_plan_gap_recovery_path"):
+        if events and events[-1][2].get("status") == "edited-unverified" and events[-1][2].get(field):
             state_path, completed = events[-1][1:]
-            saved = workflow.guarded_load(completed["slice_plan_gap_recovery_path"], value)
+            saved = workflow.guarded_load(completed[field], value)
             workflow.require(saved.get("authorization") == {"path": str(authorization_path), "sha256": authorization_sha},
                              "Existing plan-gap recovery belongs to another assessment")
             workflow.validate_history(str(contract), repo)
             scope = sorted(set(completed.get("scope", [])) | set(completed.get("source_scope", [])))
             workflow.fresh(value, repo, completed["source_manifest"], scope, completed.get("excludes", []))
             return {"status": "edited-unverified", "state_path": str(state_path),
-                    "recovery_path": completed["slice_plan_gap_recovery_path"]}
-        reserved = load("slice_plan_gap_reservation").pending(contract, repo, workflow=workflow)
-        workflow.require(events and reserved and reserved["record"]["authorization_path"] == str(authorization_path)
-                         and reserved["record"]["authorization_sha256"] == authorization_sha,
+                    "recovery_path": completed[field]}
+        reserved = (load("slice_failed_check_reservation").pending(contract, repo) if failed_check else
+                    load("slice_plan_gap_reservation").pending(contract, repo, workflow=workflow))
+        reference = (reserved["reference"] if failed_check and reserved else
+                     {"path": reserved["record"]["authorization_path"], "sha256": reserved["record"]["authorization_sha256"]}
+                     if reserved else None)
+        workflow.require(events and reserved and reference == {"path": str(authorization_path), "sha256": authorization_sha},
                          "Plan-gap repository state changed")
         previous = events[-1][2]
         histories = {identifier: workflow.history(contract.parent / repo / "slices" / identifier, value)
@@ -118,8 +132,9 @@ def advance(project_root, contract_path, repo, authorization_path, authorization
         scope = sorted(touched | set(previous.get("scope", [])) | set(previous.get("source_scope", [])))
         captured = workflow.state.capture(value["repo_paths"][repo], scope, previous.get("excludes", []),
                                            workflow.repo_read_excludes(value, repo), policies=workflow.read_policy(value))
-        selected = prepare(contract, repo, authorization_path, authorization_sha, captured, workflow=workflow)
-        directory = contract.parent / repo / "plan-gap-recoveries" / auth["previous_state_sha256"]
+        selected = prepare(contract, repo, authorization_path, authorization_sha, captured, workflow=workflow,
+                           failed_check=failed_check)
+        directory = contract.parent / repo / ("failed-check-recoveries" if failed_check else "plan-gap-recoveries") / auth["previous_state_sha256"]
         source, gate, scope_path, recovery_path, request_path = (directory / name for name in (
             "source.json", "slice-gate.json", "scope.json", "recovery.json", "transition-request.json"))
         for path in (directory, source, gate, scope_path, recovery_path, request_path):
@@ -136,7 +151,7 @@ def advance(project_root, contract_path, repo, authorization_path, authorization
                                                      events[0][2]["source_manifest"], str(source))
         publish(gate, expected_gate)
         expanded_scope = sorted(set(previous.get("scope", [])) | touched)
-        record = {"schema_version": workflow.VERSION, "kind": "autonomous-slice-plan-gap-recovery-v1",
+        record = {"schema_version": workflow.VERSION, "kind": ("autonomous-slice-failed-check-recovery-v1" if failed_check else "autonomous-slice-plan-gap-recovery-v1"),
                   "run_id": value["run_id"], "repo": repo,
                   "previous_state": {"path": str(events[-1][1]), "sha256": workflow.guarded_sha(events[-1][1], value)},
                   "slice_gate": {"path": str(gate), "sha256": workflow.guarded_sha(gate, value)}, **selected}
@@ -144,8 +159,8 @@ def advance(project_root, contract_path, repo, authorization_path, authorization
             publish(scope_path, expanded_scope)
             record["scope"] = {"path": str(scope_path), "sha256": workflow.guarded_sha(scope_path, value)}
         publish(recovery_path, record)
-        transition = {"status": "edited-unverified", "action": "plan-gap", "source_manifest": str(source),
-                      "slice_plan_gap_recovery_path": str(recovery_path)}
+        transition = {"status": "edited-unverified", "action": "gate-fix" if failed_check else "plan-gap",
+                      "source_manifest": str(source), field: str(recovery_path)}
         if "scope" in record:
             transition["scope_path"] = str(scope_path)
         publish(request_path, transition)
@@ -155,40 +170,55 @@ def advance(project_root, contract_path, repo, authorization_path, authorization
 
 
 def verify(contract_path, value, repo, events, recovery_path, source_path, final, historical_seals=None, *,
-           verified=None, workflow):
+           verified=None, workflow, failed_check=False):
     """Replay the reaccepted slice gate and preserve the original unmet assessment."""
     contract = Path(contract_path)
     run = workflow.guarded_resolve(contract.parent.absolute(), value)
-    workflow.require(events and events[-1][2].get("status") == "gates-passed" and repo in value.get("slice_schedules", {}),
+    workflow.require(events and (failed_check or events[-1][2].get("status") == "gates-passed")
+                     and repo in value.get("slice_schedules", {}),
                      "Slice plan-gap recovery requires passed gates")
     previous_path, previous = events[-1][1:]
     path = workflow.guarded_resolve(Path(recovery_path).absolute(), value)
     workflow.require(path.is_relative_to(run), "Slice plan-gap recovery must be run-local")
     record = workflow.guarded_load(path, value)
     required = {"schema_version", "kind", "run_id", "repo", "previous_state", "slice_gate", "authorization",
-                "reservation", "assessment", "criterion_slices", "slices", "changed_paths"}
+                "reservation", "slices", "changed_paths"} | ({"attribution", "failed_phase"} if failed_check else
+                                                               {"assessment", "criterion_slices"})
+    expected_kind = "autonomous-slice-failed-check-recovery-v1" if failed_check else "autonomous-slice-plan-gap-recovery-v1"
     workflow.require(isinstance(record, dict) and set(record) in (required, required | {"scope"})
-                     and record.get("schema_version") == workflow.VERSION and record.get("kind") == "autonomous-slice-plan-gap-recovery-v1"
+                     and record.get("schema_version") == workflow.VERSION and record.get("kind") == expected_kind
                      and record.get("run_id") == value["run_id"] and record.get("repo") == repo,
                      "Invalid slice plan-gap recovery")
     refs = {key: workflow.recovery_reference(run, record[key], key, value)
-            for key in ("previous_state", "slice_gate", "authorization", "reservation", "assessment")}
+            for key in ("previous_state", "slice_gate", "authorization", "reservation",
+                        "attribution" if failed_check else "assessment")}
     workflow.require(refs["previous_state"] == str(previous_path), "Plan-gap recovery predecessor changed")
     slice_cache = workflow.historical_slice_cache()
     if slice_cache is None:
         slice_cache = {}
-    auth = load("slice_plan_gap_authorization").verify_historical(contract, repo, refs["authorization"],
-        record["authorization"]["sha256"], workflow=workflow, slice_cache=slice_cache)
-    reservation = load("slice_plan_gap_reservation").pending(contract, repo, workflow=workflow, events=events)
+    auth = (load("slice_failed_check_authorization").verify_historical(contract, repo, refs["authorization"],
+                record["authorization"]["sha256"]) if failed_check else
+            load("slice_plan_gap_authorization").verify_historical(contract, repo, refs["authorization"],
+                record["authorization"]["sha256"], workflow=workflow, slice_cache=slice_cache))
+    reservation = (load("slice_failed_check_reservation").verify_historical(contract, repo, refs["reservation"],
+                       record["reservation"]["sha256"]) if failed_check else
+                   load("slice_plan_gap_reservation").pending(contract, repo, workflow=workflow, events=events))
     workflow.require(reservation and reservation["path"] == refs["reservation"]
                      and reservation["sha256"] == record["reservation"]["sha256"],
                      "Plan-gap recovery reservation changed")
-    workflow.require(reservation["record"]["authorization_path"] == refs["authorization"]
-                     and reservation["record"]["authorization_sha256"] == record["authorization"]["sha256"]
-                     and auth["previous_state_path"] == reservation["record"]["state_path"]
-                     and auth["assessment_path"] == refs["assessment"]
-                     and auth["assessment_sha256"] == record["assessment"]["sha256"]
-                     and record["criterion_slices"] == auth["criterion_slices"], "Plan-gap recovery authority changed")
+    if failed_check:
+        workflow.require(reservation["reference"] == record["authorization"]
+                         and previous.get("slice_failed_check_reservation") == reservation["reference"]
+                         and auth["attribution_path"] == refs["attribution"]
+                         and auth["attribution_sha256"] == record["attribution"]["sha256"]
+                         and record["failed_phase"] == auth["failed_phase"], "Failed-check recovery authority changed")
+    else:
+        workflow.require(reservation["record"]["authorization_path"] == refs["authorization"]
+                         and reservation["record"]["authorization_sha256"] == record["authorization"]["sha256"]
+                         and auth["previous_state_path"] == reservation["record"]["state_path"]
+                         and auth["assessment_path"] == refs["assessment"]
+                         and auth["assessment_sha256"] == record["assessment"]["sha256"]
+                         and record["criterion_slices"] == auth["criterion_slices"], "Plan-gap recovery authority changed")
     declaration = value["slice_schedules"][repo]
     schedule_path = declaration["path"]
     schedule, plan = workflow.checked_slice_schedule(value, repo, schedule_path)
@@ -240,7 +270,7 @@ def verify(contract_path, value, repo, events, recovery_path, source_path, final
             checkpoint_path = workflow.recovery_reference(run, binding["checkpoint"], "plan-gap checkpoint", value)
             workflow.require(old_ref_path == str(old_path) and accepted_ref == str(accepted_path)
                              and str(accepted_path) != str(old_path), "Plan-gap slice was not reaccepted")
-            checkpoint = load("slice_plan_gap_checkpoint").verify_historical(contract, repo, identifier, checkpoint_path,
+            checkpoint = load("slice_failed_check_checkpoint" if failed_check else "slice_plan_gap_checkpoint").verify_historical(contract, repo, identifier, checkpoint_path,
                 binding["checkpoint"]["sha256"], workflow=workflow, slice_cache=slice_cache)
             workflow.require(checkpoint["authorization_path"] == refs["authorization"]
                              and checkpoint["authorization_sha256"] == record["authorization"]["sha256"]

@@ -52,7 +52,7 @@ class DigestAccess(NamedTuple):
     with_read_policy: Any
 
 
-def digest(contract_path, repo, verbose=False, *, access):
+def digest(contract_path, repo, verbose=False, *, access, inherited_policy=(), expected_sha256=None):
     """Read-only status and proof digest for one repo; never writes run artifacts."""
     GateFixLineage = access.GateFixLineage
     REVIEW_FIX_BUDGET = access.REVIEW_FIX_BUDGET
@@ -94,15 +94,28 @@ def digest(contract_path, repo, verbose=False, *, access):
     state = access.state
     timestamp = access.timestamp
     with_read_policy = access.with_read_policy
+    contract_display = (state.guard_excluded_paths(Path(contract_path), inherited_policy, pinned=True)
+                        if inherited_policy else Path(contract_path).resolve())
     summary = {"repo": repo, "run_id": None, "status": "ok", "current_status": None,
                "next_transitions": [], "remaining_findings": [],
-               "artifacts": {"contract": str(Path(contract_path).resolve()),
+               "artifacts": {"contract": str(contract_display),
                              "state": None, "review": None, "assessment": None,
                              "telemetry_count": 0, "sealed_count": 0},
                "checks": {}, "review_budget": None, "gate_fix_budget": None}
     errors = {}
     try:
-        raw = state.load(absolute_file(contract_path))
+        if inherited_policy or expected_sha256 is not None:
+            path = state.guard_excluded_paths(Path(contract_path), inherited_policy, pinned=bool(inherited_policy))
+            if not inherited_policy:
+                path = path.resolve()
+            with state.capture_open(path) as handle:
+                content = handle.read()
+            require(expected_sha256 is None or hashlib.sha256(content).hexdigest() == expected_sha256,
+                    "Contract changed before digest")
+            raw = json.loads(content)
+            raw = with_read_policy(raw, inherited_policy)
+        else:
+            raw = state.load(absolute_file(contract_path))
         closure_path = guard_path(Path(contract_path).absolute().parent / "setup-replacement.json", raw)
         if guarded_exists(closure_path, raw):
             closure = guarded_load(closure_path, raw)
@@ -117,7 +130,8 @@ def digest(contract_path, repo, verbose=False, *, access):
                            setup_replacements=replacements[:1])
             summary["checks"]["replacement"] = "passed"
             return summary
-        value = contract(contract_path)
+        value = (contract(contract_path, inherited_policy=inherited_policy, expected_sha256=expected_sha256)
+                 if inherited_policy or expected_sha256 is not None else contract(contract_path))
         summary["run_id"] = value["run_id"]
         if value.get("_setup_replacements"):
             summary["setup_replacements"] = value["_setup_replacements"]
@@ -219,7 +233,10 @@ def digest(contract_path, repo, verbose=False, *, access):
         budget_summary = {"limit": limit, "used": used,
                           "remaining": max(0, limit - used), "grants": len(grants)}
         reservation = pending_repo_recovery(contract_path, value, repo, events)
-        slice_reservation = access.pending_slice_repo_recovery(contract_path, repo)
+        slice_reservation = (access.pending_slice_repo_recovery(contract_path, repo, inherited_policy=inherited_policy,
+                                                                 expected_sha256=expected_sha256)
+                             if inherited_policy or expected_sha256 is not None
+                             else access.pending_slice_repo_recovery(contract_path, repo))
         require(not (reservation and slice_reservation), "Competing repo repair reservations")
         if reservation:
             budget_summary.update(repo_recovery_reservation_status(contract_path, value, reservation))

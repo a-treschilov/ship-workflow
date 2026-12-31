@@ -39,19 +39,28 @@ journal = agent.operation_journal
 HELPER = ".agents/workflows/ship-fix/scripts/ship_state.py"
 
 
-def publish_once(path, value):
+def publish_once(path, value, *, before_link=None):
     try:
-        journal.publish(path, value)
+        journal.publish(path, value, before_link=before_link)
     except FileExistsError:
         existing, _ = journal.read(path)
         if existing != value:
             raise ValueError(f"Existing review artifact differs: {path.name}")
 
 
-def record_evidence(project, contract, repo, source, output):
+def record_evidence(project, contract, repo, source, output, *, autonomous_deadline=False):
     argv = [sys.executable, "-I", "-B", HELPER, "record-evidence", "--contract", str(contract), "--repo", repo,
             "--from-file", str(source), "--out", str(output)]
-    completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace")
+    options = {}
+    if autonomous_deadline:
+        argv.append("--autonomous-deadline")
+    binding = agent.runtime_access.state.controller_binding.current()
+    if binding is not None:
+        if binding["contract_sha256"] is None:
+            raise ValueError("Evidence helper needs a selected contract hash")
+        argv.append("--access-binding-stdin")
+        options["input"] = json.dumps(binding)
+    completed = subprocess.run(argv, cwd=project, capture_output=True, text=True, errors="replace", **options)
     if completed.returncode:
         existing = (f"[Errno {errno.EEXIST}] {os.strerror(errno.EEXIST)}" in completed.stderr
                     and (" -> " + repr(output.name)) in completed.stderr)
@@ -64,7 +73,7 @@ def record_evidence(project, contract, repo, source, output):
             raise ValueError("Existing reviewer evidence differs from the requested evidence")
 
 
-def materialize(project_root, contract_path, phase_id):
+def materialize(project_root, contract_path, phase_id, *, before_link=None, lock_deadline=None):
     """Turn an identified read-only reviewer response into validated run-local artifacts."""
     journal.validate_identifier(phase_id)
     project, contract = Path(project_root), Path(contract_path)
@@ -132,7 +141,7 @@ def materialize(project_root, contract_path, phase_id):
     with workflow.state.open_directory(output_dir, create=True):
         pass
     locks = agent.phase_locks(contract, value, {"repo": repo}, "reviewer")
-    fds = journal.acquire_repository_locks(locks)
+    fds = journal.acquire_repository_locks(locks, deadline=lock_deadline)
     try:
         latest = workflow.history(directory, value)
         if (not latest or latest[-1][1] != previous_path
@@ -145,14 +154,15 @@ def materialize(project_root, contract_path, phase_id):
             evidence_input = output_dir / ("evidence-input-" + identifier + ".json")
             evidence_output = output_dir / ("evidence-" + identifier + ".json")
             agent.runtime_access.guard(contract, [inspection, evidence_input, evidence_output])
-            publish_once(inspection, {"assertion": entry["assertion"], "sites": entry["sites"]})
+            publish_once(inspection, {"assertion": entry["assertion"], "sites": entry["sites"]}, before_link=before_link)
             record = response.evidence_record(entry, manifest_path, output_dir)
-            publish_once(evidence_input, record)
-            record_evidence(project, contract, repo, evidence_input, evidence_output)
+            publish_once(evidence_input, record, before_link=before_link)
+            record_evidence(project, contract, repo, evidence_input, evidence_output,
+                            autonomous_deadline=before_link is not None)
         draft = output_dir / "review-draft.json"
         output = output_dir / "review.json"
         agent.runtime_access.guard(contract, [draft, output])
-        publish_once(draft, review)
+        publish_once(draft, review, before_link=before_link)
         prior = [event[2]["review_path"] for event in events if event[2].get("status") in {"needs-fix", "reviewed"}
                  and not event[2].get("budget_grant_applied") and not event[2].get("deferral_applied")
                  and not event[2].get("fix_requirement_amendment_applied") and not event[2].get("is_continuation")]
@@ -176,7 +186,7 @@ def materialize(project_root, contract_path, phase_id):
         latest = workflow.history(directory, value)
         if not latest or latest[-1][1] != previous_path or workflow.guarded_sha(latest[-1][1], value) != previous_sha256:
             raise ValueError("Reviewer state changed during materialization")
-        publish_once(output, review)
+        publish_once(output, review, before_link=before_link)
     finally:
         for fd in reversed(fds):
             os.close(fd)

@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import copy
 from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 from functools import lru_cache
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import secrets
 import shlex
 import stat
 import subprocess
+import time
 from types import SimpleNamespace
 
 import importlib.util
@@ -21,6 +23,32 @@ import importlib.util
 _spec = importlib.util.spec_from_file_location("workflow_state_helpers", Path(__file__).with_name("ship_state.py"))
 state = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(state)
+
+_helper_access_binding = None
+_nested_access_binding = ContextVar("ship_nested_access_binding", default=None)
+
+
+def configure_helper_binding(binding):
+    """Retain the supervising controller's policy inside this helper process."""
+    global _helper_access_binding
+    state.configure_helper_binding(binding)
+    require(_helper_access_binding is None or _helper_access_binding == state._helper_access_binding,
+            "Helper access binding cannot change")
+    _helper_access_binding = state._helper_access_binding
+
+
+def helper_contract_binding(path, inherited_policy, expected_sha256):
+    policies, expected_sha256 = state.controller_binding.merge(path, inherited_policy, expected_sha256)
+    for binding in (_helper_access_binding, _nested_access_binding.get()):
+        if binding is None:
+            continue
+        policies = tuple(dict.fromkeys((*binding["inherited_policy"], *policies)))
+        if Path(path).absolute() == Path(binding["contract_path"]):
+            selected = binding["contract_sha256"]
+            if selected is not None:
+                require(expected_sha256 in (None, selected), "Conflicting helper contract hash")
+                expected_sha256 = selected
+    return policies, expected_sha256
 _spec = importlib.util.spec_from_file_location("workflow_store", Path(__file__).with_name("ship_store.py"))
 store = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(store)
@@ -611,6 +639,7 @@ def repo_transition_access():
         scope_input=scope_input,
         slice_repair_recovery=slice_repair_recovery,
         slice_plan_gap_recovery=slice_plan_gap_recovery,
+        slice_failed_check_recovery=slice_failed_check_recovery,
         slicer=slicer,
         source_names=source_names,
         stale_binding=stale_binding,
@@ -680,6 +709,7 @@ def slice_transition_access():
         slice_pre_review_retry_proof=slice_pre_review_retry_proof,
         slice_repo_repair_proof=slice_repo_repair_proof,
         slice_plan_gap_proof=slice_plan_gap_proof,
+        slice_failed_check_proof=slice_failed_check_proof,
         slice_only_review_base=slice_only_review_base,
         slicer=slicer,
         source_names=source_names,
@@ -831,6 +861,7 @@ def history_audit_access():
         scope_amendment=scope_amendment,
         slice_repair_recovery=slice_repair_recovery,
         slice_plan_gap_recovery=slice_plan_gap_recovery,
+        slice_failed_check_recovery=slice_failed_check_recovery,
         slicer=slicer,
         state=state,
         validate_repo_finding_freshness=validate_repo_finding_freshness,
@@ -994,6 +1025,9 @@ def slice_coordination_access():
         verify_autonomous_plan_gap_authorization=verify_autonomous_plan_gap_authorization,
         verify_slice_plan_gap_checkpoint=verify_slice_plan_gap_checkpoint,
         verify_slice_plan_gap_edits=verify_slice_plan_gap_edits,
+        verify_failed_check_authorization=verify_failed_check_authorization,
+        verify_failed_check_checkpoint=verify_failed_check_checkpoint,
+        verify_failed_check_edits=verify_failed_check_edits,
     )
 
 
@@ -1200,7 +1234,7 @@ def json_bytes(value):
     return (json.dumps(value, indent=2, ensure_ascii=True, sort_keys=True) + "\n").encode()
 
 
-def publish_once(path, payload, value, *, temporary_path=None):
+def publish_once(path, payload, value, *, temporary_path=None, before_link=None):
     policies = read_policy(value)
     path = state.guard_excluded_paths(path.absolute(), policies, pinned=bool(policies))
     temporary = state.guard_excluded_paths(temporary_path or path.parent / (".setup-replacement-" + secrets.token_hex(16)),
@@ -1208,10 +1242,10 @@ def publish_once(path, payload, value, *, temporary_path=None):
     require(temporary.parent == path.parent, "Temporary file must share the destination directory")
     parent_path = guarded_resolve(path.parent, value)
     state.publish_once(parent_path / path.name, lambda handle: handle.write(payload), pinned=True,
-                       temporary_path=parent_path / temporary.name, sync=True)
+                       temporary_path=parent_path / temporary.name, sync=True, before_link=before_link)
 
 
-def mark_work_started(contract_path, repo=None):
+def mark_work_started(contract_path, repo=None, *, before_link=None, deadline=None):
     """Record that an external helper may perform work after releasing the run lock."""
     initial = state.load(contract_path)
     require(isinstance(initial, dict), "Invalid contract")
@@ -1220,7 +1254,17 @@ def mark_work_started(contract_path, repo=None):
     with ExitStack() as stack:
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            while True:
+                if datetime.now(timezone.utc) >= deadline:
+                    raise TimeoutError("Original autonomous deadline reached while waiting for run lock")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(.05)
         stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
         value = guarded_load(contract_path, initial)
         require(value == initial, "Contract changed while acquiring the run lock")
@@ -1233,7 +1277,8 @@ def mark_work_started(contract_path, repo=None):
                                             pinned=bool(read_policy(value)))
         if not guarded_exists(marker, value):
             publish_once(marker, json_bytes({"schema_version": VERSION, "run_id": value.get("run_id", root.name),
-                                             "contract_sha256": guarded_sha(contract_path, value)}), value)
+                                             "contract_sha256": guarded_sha(contract_path, value)}), value,
+                         before_link=before_link)
 
 
 @contextmanager
@@ -1365,8 +1410,9 @@ def bind_amended_dependencies(value, repo, record, criterion):
     return amendments.bind_amended_dependencies(value, repo, record, criterion, access=amendments_access())
 
 
-def amended_execution_binding(value, repo, record, criterion, *, historical=False):
-    return amendments.amended_execution_binding(value, repo, record, criterion, historical=historical, access=amendments_access())
+def amended_execution_binding(value, repo, record, criterion, *, historical=False, snapshots=None):
+    return amendments.amended_execution_binding(value, repo, record, criterion, historical=historical,
+                                                 access=amendments_access(), snapshots=snapshots)
 
 
 def amended_static_binding(value, repo, record, criterion, *, historical=False):
@@ -1433,8 +1479,9 @@ def continuity_declarations(value, *, historical=False):
     return continuity_service().continuity_declarations(value, historical=historical)
 
 
-def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(), excluded_related_runs=(), related_inputs=None, lineage_cache=None, slicer_draft=False, bootstrap_source=None):
-    return contract_validation.contract(path, draft=draft, pending_replacement=pending_replacement, inherited_policy=inherited_policy, excluded_related_runs=excluded_related_runs, related_inputs=related_inputs, lineage_cache=lineage_cache, slicer_draft=slicer_draft, bootstrap_source=bootstrap_source, access=contract_validation_access())
+def contract(path, *, draft=None, pending_replacement=None, inherited_policy=(), excluded_related_runs=(), related_inputs=None, lineage_cache=None, slicer_draft=False, bootstrap_source=None, expected_sha256=None):
+    inherited_policy, expected_sha256 = helper_contract_binding(path, inherited_policy, expected_sha256)
+    return contract_validation.contract(path, draft=draft, pending_replacement=pending_replacement, inherited_policy=inherited_policy, excluded_related_runs=excluded_related_runs, related_inputs=related_inputs, lineage_cache=lineage_cache, slicer_draft=slicer_draft, bootstrap_source=bootstrap_source, expected_sha256=expected_sha256, access=contract_validation_access())
 
 
 def check_command(entry):
@@ -1671,9 +1718,10 @@ def evidence_proof_service():
 
 
 def proof(value, repo, path, final, identifier, producer=None, expected_status="passed", *, historical_seals=None,
-          delivery=UNSPECIFIED_DELIVERY):
+          delivery=UNSPECIFIED_DELIVERY, record_snapshot=None, execution_snapshots=None):
     return evidence_proof_service().proof(value, repo, path, final, identifier, producer, expected_status,
-                                          historical_seals=historical_seals, delivery=delivery)
+                                          historical_seals=historical_seals, delivery=delivery,
+                                          record_snapshot=record_snapshot, execution_snapshots=execution_snapshots)
 
 
 def gate_failure_proof(value, repo, path, previous, *, historical_seals=None):
@@ -1902,7 +1950,8 @@ def check_retry_proof(contract_path, value, repo, previous_path, binding, eviden
             "Check evidence does not bind the successful retry")
     module = _load_internal("preflight_preintent_retry" if kind == "pre-review" else "gate_preintent_retry")
     journal = agent_implementation_proof_module.agent.operation_journal
-    facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha)
+    facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha, guarded_load=guarded_load,
+                             read_policy=read_policy)
     recovered = binding.get("recovery_requests", {})
     require(isinstance(recovered, dict) and set(recovered) <= set(expected)
             and ("recovery_requests" not in binding or bool(recovered)), "Invalid check recovery binding")
@@ -1948,7 +1997,8 @@ def slice_pre_review_retry_proof(contract_path, value, repo, slice_id, previous_
             "Slice check evidence does not bind the successful retry")
     module = _load_internal("preflight_preintent_retry")
     journal = agent_implementation_proof_module.agent.operation_journal
-    facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha)
+    facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha, guarded_load=guarded_load,
+                             read_policy=read_policy)
     found, paths = [], []
     for number in range(int(match.group(1))):
         identifier = base if number == 0 else base + "-retry-" + str(number)
@@ -2012,7 +2062,8 @@ def preflight(value, repo, path, initial, *, verify_autonomous_operation=True):
                 if guarded_exists(marker, value):
                     ids.append(identifier)
                     sealed += module.validate(contract_path, value, repo, identifier, state_hash,
-                                              workflow=SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha),
+                                              workflow=SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha,
+                                                                       guarded_load=guarded_load, read_policy=read_policy),
                                               journal=agent_implementation_proof_module.agent.operation_journal, live=False)
             require(ids and retry["retired_phases"] == ids, "Preflight retry history changed")
             sealed.append(str(state_path))
@@ -2037,7 +2088,8 @@ def preflight(value, repo, path, initial, *, verify_autonomous_operation=True):
             require(all(Path(item).parent == output for item in result.get("evidence_paths", [])),
                     "Preflight evidence does not bind the successful recovery")
             module = _load_internal("preflight_recovery")
-            facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha, guarded_exists=guarded_exists)
+            facade = SimpleNamespace(guard_path=guard_path, guarded_sha=guarded_sha, guarded_exists=guarded_exists,
+                                     guarded_load=guarded_load, read_policy=read_policy)
             journal = agent_implementation_proof_module.agent.operation_journal
             for number in range(1, count + 1):
                 sealed += module.validate(value["_contract_path"], value, repo, state_path, state_hash, number,
@@ -2125,14 +2177,15 @@ def implementation_proof_access():
     return agent_implementation_proof_module.Access(
         agent_operation_seals=agent_operation_seals, event_manifest=event_manifest, gate_failure_proof=gate_failure_proof,
         gap_assessment_proof=gap_assessment_proof,
-        guard_path=guard_path, in_scope=in_scope, guarded_resolve=guarded_resolve, guarded_sha=guarded_sha,
+        guard_path=guard_path, in_scope=in_scope, guarded_load=guarded_load,
+        guarded_resolve=guarded_resolve, guarded_sha=guarded_sha,
         repo_read_excludes=repo_read_excludes, require=require, state=state, timestamp=timestamp)
 
 
-def gap_assessment_proof(contract_path, value, repo, path, result, previous_path, previous, final):
+def gap_assessment_proof(contract_path, value, repo, path, result, previous_path, previous, final, *, live=True):
     audit_value = {**value, "_contract_path": str(contract_path)}
     return agent_assessment_proof_module.validate(audit_value, repo, path, result, previous_path, previous, final,
-                                                  access=agent_review_proof_access())
+                                                  access=agent_review_proof_access(), live=live)
 
 
 def implementation_proof(contract_path, value, repo, previous_path, previous, request, final, *, historical=False):
@@ -2182,7 +2235,9 @@ def slice_repair_proof(contract_path, value, repo, slice_id, previous_path, prev
              "guard_path", "guarded_load", "agent_operation_seals", "guarded_resolve", "selected_slice",
              "scope_input", "repo_read_excludes", "non_git_inventory", "historical_gate_boundary_active",
              "historical_gate_boundary", "validate_history_historical", "pending_slice_repo_recovery",
-             "pending_slice_plan_gap", "verify_slice_repo_reservation_historical", "verify_slice_plan_gap_reservation_historical")
+             "pending_slice_plan_gap", "verify_slice_repo_reservation_historical", "verify_slice_plan_gap_reservation_historical",
+             "helper_contract_binding", "read_policy", "with_read_policy", "pending_slice_failed_check",
+             "verify_failed_check_checkpoint", "verify_failed_check_reservation_historical")
     access = SimpleNamespace(**{name: globals()[name] for name in names})
     return agent_slice_repair_proof_module.validate(contract_path, value, repo, slice_id, previous_path, previous,
                                                      request, final, workflow=access, slice_cache=slice_cache)
@@ -2191,11 +2246,12 @@ def slice_repair_proof(contract_path, value, repo, slice_id, previous_path, prev
 def slice_repo_recovery_access():
     names = ("GateFixLineage", "VERSION", "agent_operation_seals", "audit_autonomy_scope", "audit_slice_history", "bound",
              "checked_slice_schedule", "contract", "finding_proof", "fresh", "guard_path", "guarded_exists",
-             "guarded_load", "guarded_resolve", "guarded_sha", "historical_gate_boundary", "historical_slice_cache", "history",
+             "guarded_load", "guarded_resolve", "guarded_sha", "helper_contract_binding", "historical_gate_boundary", "historical_slice_cache", "history",
              "history_snapshot", "in_scope", "manifest", "non_git_inventory", "prepare_run_artifact", "repo_handoffs",
              "repo_read_excludes", "read_policy", "require", "review_budget", "review_budget_status", "scope_input",
              "slice_capture_paths", "source_names", "state", "timestamp", "validate_history", "validate_history_historical",
-             "validate_slice_source_scope", "validate_git_slice_baselines")
+             "validate_slice_source_scope", "validate_git_slice_baselines", "pending_slice_failed_check",
+             "verify_failed_check_reservation_historical", "verify_failed_check_checkpoint", "with_read_policy")
     return SimpleNamespace(**{name: globals()[name] for name in names})
 
 
@@ -2204,11 +2260,36 @@ def verify_autonomous_integration_authorization(contract_path, repo, path, expec
                                                                       workflow=slice_repo_recovery_access())
 
 
-def pending_slice_repo_recovery(contract_path, repo):
-    value = contract(contract_path)
+def pending_slice_repo_recovery(contract_path, repo, *, inherited_policy=(), expected_sha256=None):
+    value = contract(contract_path, inherited_policy=inherited_policy, expected_sha256=expected_sha256)
     if repo not in value.get("slice_schedules", {}):
         return None
-    return slice_repo_repair_reservation_module.pending(contract_path, repo, workflow=slice_repo_recovery_access())
+    access = slice_repo_recovery_access()
+    def bound_contract(path, **kwargs):
+        nested_policy = kwargs.pop("inherited_policy", ())
+        kwargs["inherited_policy"] = (*inherited_policy, *nested_policy)
+        if Path(path) == Path(contract_path) and expected_sha256 is not None:
+            nested_sha = kwargs.pop("expected_sha256", expected_sha256)
+            require(nested_sha == expected_sha256, "Conflicting expected contract hash")
+            kwargs["expected_sha256"] = expected_sha256
+        return contract(path, **kwargs)
+    access.contract = bound_contract
+    def bound_slice_history(path, target_repo, slice_id, **kwargs):
+        nested_policy = kwargs.pop("inherited_policy", ())
+        kwargs["inherited_policy"] = (*inherited_policy, *nested_policy)
+        if Path(path) == Path(contract_path) and expected_sha256 is not None:
+            nested_sha = kwargs.pop("expected_sha256", expected_sha256)
+            require(nested_sha == expected_sha256, "Conflicting expected contract hash")
+            kwargs["expected_sha256"] = expected_sha256
+        return audit_slice_history(path, target_repo, slice_id, **kwargs)
+    access.audit_slice_history = bound_slice_history
+    binding = {"contract_path": str(Path(contract_path).absolute()), "contract_sha256": expected_sha256,
+               "inherited_policy": tuple(inherited_policy)}
+    token = _nested_access_binding.set(binding)
+    try:
+        return slice_repo_repair_reservation_module.pending(contract_path, repo, workflow=access)
+    finally:
+        _nested_access_binding.reset(token)
 
 
 def pending_slice_plan_gap(contract_path, repo):
@@ -2228,6 +2309,9 @@ def pending_slice_failed_check(contract_path, repo):
     rows = history(Path(contract_path).parent / repo, value)
     if not any(row[2].get("slice_failed_check_reservation") is not None for row in rows):
         return None
+    if rows[-1][2].get("status") in TERMINAL:
+        return None
+    require(not read_policy(value), "Failed-check reservation with read exclusions requires reconciliation")
     return _load_internal("slice_failed_check_reservation").pending(contract_path, repo)
 
 
@@ -2239,7 +2323,7 @@ def failed_check_boundary(contract_path, *, deadline=None):
 
 def slice_plan_gap_access():
     access = slice_repo_recovery_access()
-    for name in ("agent_assessment_proof", "historical_agent_assessment_proof", "check_seals", "criteria_for", "event_manifest", "fresh_non_git_inventory",
+    for name in ("_load_internal", "agent_assessment_proof", "historical_agent_assessment_proof", "check_seals", "criteria_for", "event_manifest", "fresh_non_git_inventory",
                  "gate_slice_histories", "guarded_names", "prepare_slice_gate", "recovery_reference"):
         setattr(access, name, globals()[name])
     return access
@@ -2269,10 +2353,40 @@ def verify_slice_plan_gap_edits(contract_path, value, repo, slice_id, previous_p
     return details["allowed_paths"], seals
 
 
+def verify_failed_check_authorization(contract_path, repo, path, expected_sha):
+    return _load_internal("slice_failed_check_authorization").verify_historical(contract_path, repo, path, expected_sha)
+
+
+def verify_failed_check_checkpoint(contract_path, repo, slice_id, path, expected_sha):
+    return _load_internal("slice_failed_check_checkpoint").verify_historical(
+        contract_path, repo, slice_id, path, expected_sha, workflow=slice_plan_gap_access())
+
+
+def slice_failed_check_proof(contract_path, value, repo, slice_id, previous_path, previous, request, final, *,
+                             slice_cache=None, details=None):
+    return _load_internal("agent_slice_failed_check_proof").validate(
+        contract_path, value, repo, slice_id, previous_path, previous, request, final,
+        workflow=slice_plan_gap_access(), slice_cache=slice_cache, details=details)
+
+
+def verify_failed_check_edits(contract_path, value, repo, slice_id, previous_path, previous, request, final):
+    details = {}
+    bound_request = {**request, "at": request.get("at") or datetime.now(timezone.utc).isoformat()}
+    seals = slice_failed_check_proof(contract_path, value, repo, slice_id, previous_path, previous, bound_request, final,
+                                     slice_cache=historical_slice_cache(), details=details)
+    return details["allowed_paths"], seals
+
+
 def slice_plan_gap_recovery(contract_path, value, repo, events, recovery_path, source_path, final,
                             historical_seals=None, *, verified=None):
     return _load_internal("slice_plan_gap_recovery").verify(contract_path, value, repo, events, recovery_path, source_path,
         final, historical_seals, verified=verified, workflow=slice_plan_gap_access())
+
+
+def slice_failed_check_recovery(contract_path, value, repo, events, recovery_path, source_path, final,
+                                historical_seals=None, *, verified=None):
+    return _load_internal("slice_plan_gap_recovery").verify(contract_path, value, repo, events, recovery_path, source_path,
+        final, historical_seals, verified=verified, workflow=slice_plan_gap_access(), failed_check=True)
 
 
 def verify_slice_repo_reservation_historical(contract_path, repo, path, expected_sha, state_path):
@@ -2290,6 +2404,10 @@ def verify_slice_plan_gap_reservation_historical(contract_path, repo, path, expe
     require(result and result["path"] == str(path) and result["sha256"] == expected_sha,
             "Plan-gap repair reservation differs from its history")
     return result
+
+
+def verify_failed_check_reservation_historical(contract_path, repo, path, expected_sha):
+    return _load_internal("slice_failed_check_reservation").verify_historical(contract_path, repo, path, expected_sha)
 
 
 def pending_slice_reservation_marker(contract_path, value, repo, events):
@@ -2388,6 +2506,16 @@ def audit_slice_repair(contract_path, value, repo, slice_id, events, index, *, c
             require(all(seals.get(path) == guarded_sha(path, value) for path in paths),
                     "Slice repo repair evidence is not sealed")
             return
+        if authorization.get("kind") == "autonomous-slice-failed-check-v2":
+            require(index > 0 and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
+                    "Slice failed-check repair lacks autonomous author policy")
+            previous_path, previous = events[index - 1][1:]
+            paths = slice_failed_check_proof(contract_path, value, repo, slice_id, previous_path, previous, event,
+                                             event_manifest(value, repo, event), slice_cache=cache)
+            seals = event.get("artifact_hashes", {})
+            require(all(seals.get(path) == guarded_sha(path, value) for path in paths),
+                    "Slice failed-check repair evidence is not sealed")
+            return
     if (event.get("status") == "edited-unverified" and event.get("action") == "gate-fix"):
         require(index > 0 and value.get("autonomy") is not None
                 and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
@@ -2415,11 +2543,11 @@ def audit_slice_repair(contract_path, value, repo, slice_id, events, index, *, c
 def slice_gate_repair_proof(contract_path, value, repo, slice_id, previous_path, previous, request, final, *, slice_cache=None):
     names = ("agent_operation_seals", "audit_slice_history", "capture_policy", "check_paths", "check_seals",
              "checked_slice_schedule", "event_manifest", "fresh", "guard_path", "guarded_exists", "guarded_load",
-             "guarded_resolve", "guarded_sha", "history", "history_snapshot", "in_scope", "manifest", "non_git_inventory", "proof",
+             "guarded_resolve", "guarded_sha", "helper_contract_binding", "history", "history_snapshot", "in_scope", "manifest", "non_git_inventory", "proof",
              "read_policy", "repo_handoffs", "repo_read_excludes", "require", "scope_input", "selected_slice",
              "slice_capture_paths", "source_names", "state", "timestamp", "validate_history", "historical_gate_boundary_active",
              "historical_gate_boundary", "validate_history_historical",
-             "verify_slice_plan_gap_checkpoint")
+             "verify_slice_plan_gap_checkpoint", "verify_failed_check_checkpoint", "with_read_policy")
     access = SimpleNamespace(**{name: globals()[name] for name in names})
     return agent_slice_gate_proof_module.validate(contract_path, value, repo, slice_id, previous_path, previous,
         request, final, workflow=access, slice_cache=slice_cache)
@@ -2430,9 +2558,9 @@ def agent_repair_proof(contract_path, value, repo, previous_path, previous, requ
                                                final, access=implementation_proof_access())
 
 
-def agent_gate_repair_proof(contract_path, value, repo, previous_path, previous, request, final):
+def agent_gate_repair_proof(contract_path, value, repo, previous_path, previous, request, final, *, historical=False):
     return agent_gate_repair_proof_module.validate(contract_path, value, repo, previous_path, previous, request,
-                                                    final, access=implementation_proof_access())
+                                                    final, access=implementation_proof_access(), historical=historical)
 
 
 def audit_agent_repair(contract_path, value, repo, events, index):
@@ -2477,6 +2605,12 @@ def audit_agent_gate_repair(contract_path, value, repo, events, index):
                 and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
                 "Historical slice plan-gap lacks its bound repair policy")
         return
+    if action == "gate-fix" and event.get("slice_failed_check_recovery_path") is not None:
+        require(index > 0 and value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
+                "Historical failed-check recovery lacks its bound slice author policy")
+        # The repository history audit verifies the recovery and its sealed
+        # slice-author operations after the common event checks.
+        return
     field = "plan_gap_task_path" if action == "plan-gap" else "gate_repair_task_path"
     flag = "agent_plan_gap_required" if action == "plan-gap" else "agent_gate_repair_required"
     if event.get(field) is None:
@@ -2493,7 +2627,7 @@ def audit_agent_gate_repair(contract_path, value, repo, events, index):
         audit_value["criteria"] = list(value["criteria"]) + [criterion for record in effective
                                                              for criterion in record["criteria"]]
     paths = agent_gate_repair_proof(contract_path, audit_value, repo, previous_path, previous, event,
-                                    event_manifest(audit_value, repo, event))
+                                    event_manifest(audit_value, repo, event), historical=True)
     seals = event.get("artifact_hashes", {})
     require(all(seals.get(path) == guarded_sha(path, value) for path in paths),
             "Historical gate repair operation is not sealed")
@@ -2504,7 +2638,7 @@ def slice_integration_proof(contract_path, value, repo, request):
     require(value.get("telemetry_policy", {}).get("agent_slice_implementation_required") is True,
             "Sliced integration lacks operation-bound slice authors")
     names = ("run_local_path", "guarded_load", "bound", "check_seals", "checked_slice_schedule", "timestamp",
-             "history", "guarded_sha", "audit_slice_history")
+             "history", "guarded_sha", "audit_slice_history", "read_policy")
     access = SimpleNamespace(**{name: globals()[name] for name in names})
     expected, sealed = slice_integration_matrix.from_gate(contract_path, value, repo, request.get("slice_gate_path"),
                                                          request.get("at"), workflow=access)
@@ -2603,15 +2737,15 @@ def historical_agent_assessment_proof(value, repo, path, result, final, expected
     require(len(matches) == 1, "Historical checker predecessor is missing")
     previous, record = matches[0]
     return agent_assessment_proof_module.validate(value, repo, path, result, previous, record, final,
-                                                   access=agent_review_proof_access())
+                                                   access=agent_review_proof_access(), live=False)
 
 
-def agent_matrix_refresh_proof(contract_path, value, repo, previous_path, previous, matrix_path, identifier, final, *, event_at=None):
+def agent_matrix_refresh_proof(contract_path, value, repo, previous_path, previous, matrix_path, identifier, final, *, event_at=None, live=True):
     access = SimpleNamespace(require=require, absolute_file=absolute_file, guarded_load=guarded_load, guarded_exists=guarded_exists,
                              guarded_sha=guarded_sha, timestamp=timestamp, repo_read_excludes=repo_read_excludes,
                              state=state, agent_operation_seals=agent_operation_seals, guard_path=guard_path)
     return agent_matrix_refresh_proof_module.validate(contract_path, value, repo, previous_path, previous,
-                                                      matrix_path, identifier, final, workflow=access, event_at=event_at)
+                                                      matrix_path, identifier, final, workflow=access, event_at=event_at, live=live)
 
 
 def audit_agent_matrix_refresh(contract_path, value, repo, events, index):
@@ -2635,7 +2769,7 @@ def audit_agent_matrix_refresh(contract_path, value, repo, events, index):
                               + [criterion for record in effective for criterion in record["criteria"]]}
     paths = agent_matrix_refresh_proof(contract_path, historical, repo, previous_path, previous,
                                        event.get("matrix_path"), identifier, event_manifest(historical, repo, event),
-                                       event_at=event["at"])
+                                       event_at=event["at"], live=False)
     seals = event.get("artifact_hashes", {})
     require(all(seals.get(path) == guarded_sha(path, historical) for path in paths),
             "Historical matrix refresh operation is not sealed")
@@ -2666,7 +2800,7 @@ def audit_agent_assessment(contract_path, value, repo, events, index):
             for record in audit_value["_fix_amendments"] for criterion in record["criteria"]]
     paths = agent_assessment_proof_module.validate(audit_value, repo, path, result, previous_path, previous,
                                                     event_manifest(value, repo, event),
-                                                    access=agent_review_proof_access())
+                                                    access=agent_review_proof_access(), live=False)
     seals = event.get("artifact_hashes", {})
     require(all(seals.get(item) == guarded_sha(item, value) for item in paths),
             "Historical checker operation is not sealed")
@@ -2932,7 +3066,9 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
             "Gate-fix state is outside its repo history")
     previous = events[index - 1][2] if index else {}
     reservation = (index > 0 and event.get("status") == previous.get("status")
-                   and event.get("status") in {"ready", "gates-passed"}
+                   and (event.get("status") in {"ready", "gates-passed"} or
+                        (event.get("status") in {"implemented", "edited-unverified", "reviewed", "reviewed-with-findings"}
+                         and previous.get("slice_failed_check_reservation") is not None))
                    and event.get("slice_gate_reservation") is not None
                    and event.get("slice_gate_reservation") != previous.get("slice_gate_reservation"))
     failed_check_reservation = (index > 0 and event.get("status") == previous.get("status")
@@ -2957,7 +3093,8 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         effective_policy = read_policy(lineage.value)
         require(not effective_policy, "Failed-check authorization cannot yet audit inherited read exclusions")
         guard_path(Path(__file__).resolve().parent.parent / "lib" / "slice_failed_check_authorization.py", lineage.value)
-        auth = _load_internal("slice_failed_check_authorization").verify_historical(
+        authorizer = _load_internal("slice_failed_check_authorization")
+        auth = authorizer.verify_historical(
             contract_seal[0], lineage.repo, reference["path"], reference["sha256"],
             inherited_policy=effective_policy)
         previous_path = events[index - 1][1]
@@ -2976,6 +3113,21 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
                 and seals.get(auth["attribution_path"]) == auth["attribution_sha256"]
                 and all(seals.get(name) == digest for name, digest in proof["artifact_hashes"].items()),
                 "Failed-check reservation does not seal its evidence")
+        if auth.get("kind") == "autonomous-slice-failed-check-v2":
+            boundary, intent = authorizer.publication_paths(Path(contract_seal[0]).parent / "operations", reference["path"])
+            guard_path(boundary, lineage.value)
+            guard_path(intent, lineage.value)
+            require(seals.get(str(boundary)) == guarded_sha(boundary, lineage.value)
+                    and seals.get(str(intent)) == guarded_sha(intent, lineage.value),
+                    "Failed-check reservation does not seal publication evidence")
+            for name in ("slice_failed_check_reservation", "operation_journal", "agent_operation"):
+                guard_path(Path(__file__).resolve().parent.parent / "lib" / (name + ".py"), lineage.value)
+            settlement_module = _load_internal("slice_failed_check_reservation")
+            observed = settlement_module.require_settled_writers(
+                Path(contract_seal[0]), lineage.value, lineage.repo, workflow=slice_plan_gap_access(),
+                journal=_load_internal("operation_journal"), agent=_load_internal("agent_operation"),
+                expected_hashes=dict(seals), as_of=timestamp(event["at"]))
+            require(observed == settlement, "Failed-check reservation settlement differs from its history")
         require(timestamp(previous["at"]) <= timestamp(auth["at"]) <= timestamp(event["at"]),
                 "Failed-check reservation predates its authorization")
         for slice_id, original in auth["starting_slices"].items():
@@ -2996,11 +3148,6 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         reference = event["slice_gate_reservation"]
         require(isinstance(reference, dict) and set(reference) == {"path", "sha256", "slice_id", "slice_state_path", "slice_state_sha256"},
                 "Invalid slice gate reservation")
-        if event.get("status") == "gates-passed":
-            gap = _load_internal("slice_plan_gap_reservation").pending(contract_seal[0], lineage.repo,
-                                                                         workflow=slice_plan_gap_access(), events=events[:index])
-            require(gap is not None and reference["slice_id"] in gap["authorization"]["execution_order"],
-                    "Slice gate reservation lacks plan-gap authority")
         require(not any(row[2].get("slice_gate_reservation", {}).get("path") == reference["path"]
                         for row in events[:index] if isinstance(row[2].get("slice_gate_reservation"), dict)),
                 "Slice gate failure was already reserved")
@@ -3013,6 +3160,37 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         record = failure.verify_historical(contract_seal[0], lineage.value, lineage.repo, reference["slice_id"],
                  reference["path"], reference["sha256"], reference["slice_state_path"], workflow=checks.workflow, checks=checks)
         require(record["state_sha256"] == reference["slice_state_sha256"], "Slice gate reservation state differs")
+        dependency = record.get("dependency_checkpoint")
+        previous_slice = guarded_load(record["state_path"], lineage.value)
+        integration_path = dependency["path"] if dependency else previous_slice.get("integration_path")
+        checkpoint = guarded_load(integration_path, lineage.value) if integration_path else None
+        failed_check = isinstance(checkpoint, dict) and checkpoint.get("kind") == "autonomous-slice-failed-check-checkpoint-v1"
+        if failed_check:
+            if not dependency:
+                policies, _ = helper_contract_binding(contract_seal[0], read_policy(lineage.value),
+                                                       lineage.value.get("_expected_contract_sha256"))
+                require(not policies, "Failed-check gate repair requires unrestricted read policy")
+                checkpoint_sha = previous_slice.get("artifact_hashes", {}).get(integration_path)
+                require(isinstance(checkpoint_sha, str) and guarded_sha(integration_path, lineage.value) == checkpoint_sha,
+                        "Slice gate predecessor does not seal its integration checkpoint")
+                checkpoint = verify_failed_check_checkpoint(contract_seal[0], lineage.repo, reference["slice_id"],
+                                                            integration_path, checkpoint_sha)
+            reserved = [row for row in events[:index] if str(row[1]) == checkpoint["reservation_path"]]
+            ref = previous.get("slice_failed_check_reservation")
+            require(len(reserved) == 1 and isinstance(ref, dict)
+                    and reserved[0][2].get("slice_failed_check_reservation") == ref
+                    and guarded_sha(reserved[0][1], lineage.value) == checkpoint["reservation_sha256"]
+                    and ref == {"path": checkpoint["authorization_path"], "sha256": checkpoint["authorization_sha256"]}
+                    and not any(row[2].get("slice_failed_check_reservation") == ref
+                                and row[2].get("slice_failed_check_recovery_path") for row in events[:index]),
+                    "Slice gate reservation lacks current failed-check authority")
+        elif event.get("status") not in {"ready", "gates-passed"}:
+            require(False, "Slice gate reservation lacks current failed-check authority")
+        elif event.get("status") == "gates-passed":
+            gap = _load_internal("slice_plan_gap_reservation").pending(contract_seal[0], lineage.repo,
+                                                                         workflow=slice_plan_gap_access(), events=events[:index])
+            require(gap is not None and reference["slice_id"] in gap["authorization"]["execution_order"],
+                    "Slice gate reservation lacks plan-gap authority")
         seals = event.get("artifact_hashes", {})
         require(seals.get(reference["path"]) == reference["sha256"]
                 and all(seals.get(path) == digest for path, digest in record["artifact_hashes"].items()),
@@ -3030,7 +3208,9 @@ def check_gate_budget_event(events, index, contract_seal, lineage, expect_budget
         require(slice_audit["state_path"] == reference["slice_state_path"]
                 and slice_audit["state_sha256"] == reference["slice_state_sha256"],
                 "Slice gate reservation does not bind audited slice history")
-    repair = (event["status"] == "edited-unverified" and event.get("action") == "gate-fix" and not failed_check_reservation
+    repair = (event["status"] == "edited-unverified" and event.get("action") == "gate-fix"
+              and not failed_check_reservation and not reservation
+              and not event.get("slice_failed_check_recovery_path")
               and not event.get("fix_requirement_amendment_applied"))
     if repair:
         require(index > 0, "Gate fix needs a preceding lifecycle state")
@@ -3125,7 +3305,8 @@ def historical_budget_used(grants):
 
 
 def audit_slice_history(contract_path, repo, slice_id, *, inherited_policy=(), visited_contracts=(), strict=False,
-                        cache=None, upto_state=None):
+                        cache=None, upto_state=None, expected_sha256=None):
+    inherited_policy, expected_sha256 = helper_contract_binding(contract_path, inherited_policy, expected_sha256)
     access = slice_history.SliceHistoryAccess(
         absolute_file=absolute_file,
         audit_agent_review=audit_agent_review,
@@ -3156,7 +3337,7 @@ def audit_slice_history(contract_path, repo, slice_id, *, inherited_policy=(), v
             cache = {}
     with slice_integration_matrix.historical_cache_scope(cache):
         return slice_history.audit_slice_history(contract_path, repo, slice_id, inherited_policy=inherited_policy,
-            visited_contracts=visited_contracts, strict=strict, cache=cache, upto_state=upto_state,
+            visited_contracts=visited_contracts, strict=strict, cache=cache, upto_state=upto_state, expected_sha256=expected_sha256,
             access=access, state=state, slicer=slicer, version=VERSION,
             transitions=SLICE_TRANSITIONS, review_limit=SLICE_REVIEW_FIX_BUDGET)
 
@@ -3368,9 +3549,11 @@ def accept_review_findings(contract_path, value, repo, events, request, final, s
                                                    access=review_decision_access())
 
 
-def transition(contract_path, repo, request_path, out):
-    with failed_check_boundary(contract_path):
-        return repo_transition_module.transition(contract_path, repo, request_path, out, access=repo_transition_access())
+def transition(contract_path, repo, request_path, out, *, before_link=None, lock_deadline=None):
+    options = {"deadline": lock_deadline} if lock_deadline is not None else {}
+    with failed_check_boundary(contract_path, **options):
+        return repo_transition_module.transition(contract_path, repo, request_path, out, access=repo_transition_access(),
+                                                 before_link=before_link)
 
 
 def require_run_local(value, root, paths):
@@ -3667,8 +3850,9 @@ def gate_budget_certificate(contract_path, value, repo, events, *, lineage_cache
         require=require, version=VERSION)
 
 
-def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, _snapshot=None):
-    return history_audit.validate_history(contract_path, repo, visited_contracts, read_excludes, inherited_policy=inherited_policy, lineage_cache=lineage_cache, lineage_out=lineage_out, verified_out=verified_out, _candidate=_candidate, _snapshot=_snapshot, access=history_audit_access())
+def validate_history(contract_path, repo, visited_contracts=None, read_excludes=(), *, inherited_policy=(), lineage_cache=None, lineage_out=None, verified_out=None, _candidate=None, _snapshot=None, expected_sha256=None):
+    inherited_policy, expected_sha256 = helper_contract_binding(contract_path, inherited_policy, expected_sha256)
+    return history_audit.validate_history(contract_path, repo, visited_contracts, read_excludes, inherited_policy=inherited_policy, lineage_cache=lineage_cache, lineage_out=lineage_out, verified_out=verified_out, _candidate=_candidate, _snapshot=_snapshot, expected_sha256=expected_sha256, access=history_audit_access())
 
 
 def validate_history_historical(contract_path, repo, snapshot):
@@ -3976,10 +4160,10 @@ def successor_review_packet(value, repo, contract_path, scope, baseline_dir, fin
     return review_packet_module.successor_review_packet(value, repo, contract_path, scope, baseline_dir, final, review_result, access=successor_review_packet_access())
 
 
-def record_evidence(contract_path, repo, request_path, out):
+def record_evidence(contract_path, repo, request_path, out, *, before_link=None):
     value = contract(contract_path)
     record = guarded_load(absolute_file(request_path, value), value)
-    return record_evidence_record(contract_path, repo, record, out)
+    return record_evidence_record(contract_path, repo, record, out, before_link=before_link)
 
 
 def prepare_evidence_record(contract_path, repo, record):
@@ -4012,10 +4196,10 @@ def prepare_evidence_record(contract_path, repo, record):
     return evidence_record.prepare_evidence_record(contract_path, repo, record, access)
 
 
-def record_evidence_record(contract_path, repo, record, out):
+def record_evidence_record(contract_path, repo, record, out, *, before_link=None):
     return evidence_record.record_evidence_record(
         contract_path, repo, record, out, prepare_evidence_record=prepare_evidence_record, contract=contract,
-        guarded_resolve=guarded_resolve, require=require, state=state)
+        guarded_resolve=guarded_resolve, require=require, state=state, before_link=before_link)
 
 
 def resolve_batch_record(entry, value=None):
@@ -4044,7 +4228,8 @@ def phase_from_flags(contract_path, out, *, phase_id, phase, event, repo=None, s
                      tool_use_id=None, repair_recovery_path=None, recovery_phase_id=None, finding_id=None,
                      agent_operation_path=None, review_source_policy=None,
                      gate_reservation_state_path=None, gate_reservation_state_sha256=None,
-                     integration_checkpoint_path=None, integration_checkpoint_sha256=None, checker_evidence_paths=None):
+                     integration_checkpoint_path=None, integration_checkpoint_sha256=None, checker_evidence_paths=None,
+                     before_link=None, lock_deadline=None):
     record = {"phase_id": phase_id, "phase": phase, "event": event, "repo": repo,
               "at": at or datetime.now(timezone.utc).isoformat()}
     for key, value in (("status", status), ("end_reason", end_reason), ("agent_id", agent_id),
@@ -4067,10 +4252,11 @@ def phase_from_flags(contract_path, out, *, phase_id, phase, event, repo=None, s
     if checker_evidence_paths is not None:
         require(phase == "checker" and event == "phase-start", "Checker evidence is only valid at checker start")
         record["checker_evidence_paths"] = checker_evidence_paths
-    return phase_from_record(contract_path, record, out)
+    return phase_from_record(contract_path, record, out, before_link=before_link, lock_deadline=lock_deadline)
 
 
-def phase_from_record(contract_path, record, out):
+def phase_from_record(contract_path, record, out, *, before_link=None, lock_deadline=None,
+                      use_environment_session=True):
     access = phase_events.PhaseAccess(
         bound=bound,
         check_related_budgets=check_related_budgets,
@@ -4100,7 +4286,8 @@ def phase_from_record(contract_path, record, out):
     recorder = phase_events.PhaseRecorder(state, _artifact_access, slicer, VERSION, END_REASONS, access,
                                          agent_implementation_proof_module.agent.operation_journal, repo_handoffs,
                                          failed_check_boundary)
-    return recorder.phase_from_record(contract_path, record, out)
+    return recorder.phase_from_record(contract_path, record, out, before_link=before_link, lock_deadline=lock_deadline,
+                                      use_environment_session=use_environment_session)
 
 
 def digest_access():
@@ -4151,8 +4338,9 @@ def digest_access():
     )
 
 
-def digest(contract_path, repo, verbose=False):
-    return digest_module.digest(contract_path, repo, verbose, access=digest_access())
+def digest(contract_path, repo, verbose=False, *, inherited_policy=(), expected_sha256=None):
+    return digest_module.digest(contract_path, repo, verbose, access=digest_access(),
+                                inherited_policy=inherited_policy, expected_sha256=expected_sha256)
 
 
 def digest_all_repos(contract_path, verbose=False):

@@ -138,7 +138,11 @@ class InstallerTests(unittest.TestCase):
         result = subprocess.run(['python3', '-I', '-B', str(runner), 'status', '--contract', str(contract)],
                                 cwd=self.project, capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual('not-started', json.loads(result.stdout)['status'])
+        status = json.loads(result.stdout)
+        self.assertEqual('uncertain', status['status'], result.stdout)
+        self.assertTrue(status['reconciliation_required'])
+        self.assertIn('contract.json', status['reason'])
+        self.assertEqual('inspect-evidence', status['diagnosis']['next_action'])
 
     def test_installed_helpers_execute_from_canonical_and_host_paths(self):
         result = self.install()

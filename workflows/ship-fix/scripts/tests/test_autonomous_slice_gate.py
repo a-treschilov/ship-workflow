@@ -4,6 +4,7 @@ import importlib.util
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from test_agent_review import SliceAgentReviewTests, workflow
 
@@ -59,6 +60,21 @@ class AutonomousSliceGateTests(SliceAgentReviewTests):
         Path(self.run / "matrix-a.json").write_text("{}")
         with self.assertRaises(ValueError):
             integration.from_gate(self.contract, value, "api", captured["gate_path"], now, workflow=workflow)
+
+    def test_integration_audit_keeps_selected_contract_hash(self):
+        self.prepare_accepted()
+        captured = gate.advance(self.project, self.contract, "api")
+        expected = workflow.sha(self.contract)
+        value = workflow.contract(self.contract, expected_sha256=expected)
+        original_audit = workflow.audit_slice_history
+        def substitute(*args, **kwargs):
+            path = Path(self.contract)
+            path.write_bytes(path.read_bytes() + b" ")
+            return original_audit(*args, **kwargs)
+        with patch.object(workflow, "audit_slice_history", side_effect=substitute):
+            with self.assertRaisesRegex(ValueError, "Historical slice contract changed before audit"):
+                integration.from_gate(self.contract, value, "api", captured["gate_path"],
+                                      datetime.now(timezone.utc).isoformat(), workflow=workflow)
 
     def test_gate_preserves_unchanged_files_from_the_initial_repository_scope(self):
         (self.repo / "unchanged.txt").write_text("leave as is\n")

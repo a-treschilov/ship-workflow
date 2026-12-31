@@ -100,6 +100,9 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/autonomous_check_protection.py` | Preserve permitted pre-existing repository files before an autonomous amendment check and detect their changes | Replace user files automatically or read excluded paths |
 | `lib/preintent_retirement.py`, `lib/agent_preintent_retry.py` | Retire confirmed pre-intent worker failures under the dispatch lock for amendment checks, matrix refresh, repository and slice review, and checker operations | Decide whether a failure is retryable or certify work |
 | `lib/bootstrap_preintent_retry.py` | Bind a failed bootstrap launch to the original configuration, deadline and diagnostic before bounded retry | Restart an uncertain bootstrap worker or create a replacement run |
+| `lib/bootstrap_receipt.py` | Frame and validate a request-bound bootstrap target locator in captured output | Prove controller start or completion, or accept conflicting evidence |
+| `lib/controller_binding.py` | Carry the selected contract hash and inherited read policy through a controller step; temporarily add read restrictions without changing the selected worker binding | Replace durable operation evidence or authorize an uncertain retry |
+| `lib/worker_lock_identity.py` | Retain and verify the original operation-lock identity for new bound preflight workers | Prove descendant exit or retrofit an identity to historical work |
 | `lib/preflight_preintent_retry.py` | Bind retired preflight, repository and slice pre-review launches to their state, phase and diagnostic before bounded retry | Treat the failed launch as passing check evidence |
 | `lib/preflight_recovery.py` | Bind separately authorized preflight rechecks to the initialized state and earlier failed operations or retired launches | Assert that a reported correction or failed check passed |
 | `lib/recovery_probe.py`, `lib/scenario_recovery_probe.py`, `lib/recovery_ledger.py` | Observe declared check or scenario dependencies and serialize bounded, source-bound recovery requests | Treat a correction or an uncertain probe as a passing check |
@@ -115,10 +118,10 @@ interrupted update and retains confirmed paths after later restoration.
 | `lib/slice_gate_failure.py`, `lib/slice_gate_reservation.py`, `lib/slice_gate_retry.py`, `lib/agent_slice_gate_proof.py` | Bind failed slice checks, reserve shared gate-fix budget and audit the original author's repair, retry chain and recognized non-Git adoptions | Treat incomplete checks or unfamiliar work as verified |
 | `lib/autonomous_slice_repo_repair.py`, `lib/slice_repo_repair_*.py`, `lib/agent_slice_repo_repair_proof.py` | Route whole-repo findings to slice owners, reserve one repo pass, bind original authors and evidence, recheck dependents and reconstruct the recovery | Invent authorizations or accept unowned or unverified work |
 | `lib/slice_failed_check_attribution.py`, `lib/slice_failed_check_result.py`, `lib/slice_failed_check_routing.py`, `lib/slice_failed_check_proof.py` | Independently observe failed whole-repo checks and audit uniquely owned paths and dependent slices | Authorize a writer or certify a failed check |
-| `lib/slice_failed_check_authorization.py`, `lib/slice_failed_check_reservation.py` | Bind attributed paths to original authors and audit historical reservations; refuse new reservations until descendant containment is proven | Dispatch an author, recheck dependencies or complete repair |
+| `lib/slice_failed_check_authorization.py`, `lib/slice_failed_check_reservation.py` | Bind attributed paths to original authors, reserve gate-fix budget and audit historical settlement evidence | Dispatch an author, recheck dependencies or complete repair |
 | `lib/slice_failed_check_checkpoint.py` | Bind a selected slice's turn to accepted siblings, original author and captured source | Dispatch an author or accept the repair |
-| `lib/slice_failed_check_dispatch.py` | Derive the original author's task and independently attributed repair prompt | Start an author operation or verify its result |
-| `lib/slice_failed_check_phase.py` | Validate the proposed first author phase against the current checkpoint and original author | Publish a phase, authorize retries or start an operation |
+| `lib/slice_failed_check_dispatch.py`, `lib/autonomous_slice_failed_check.py` | Dispatch the original author's scoped repair and recheck affected slices | Authorize an unconfirmed operation or bypass repair budgets |
+| `lib/slice_failed_check_phase.py`, `lib/slice_failed_check_retry.py`, `lib/agent_slice_failed_check_proof.py` | Validate the original author, confirmed pre-intent retry evidence and historical repair proof | Authorize an uncertain retry or bypass settlement evidence |
 | `lib/author_host_diagnostic.py` | Report a live host-executable condition against an exhausted, retired initial-author or repository-reviewer launch | Publish immutable recovery evidence, establish causation or authorize a retry |
 | `lib/author_recovery_probe.py`, `lib/author_recovery_proof.py` | Journal and audit a bounded correction of that executable in the original run | Establish why launch failed or certify implementation |
 | `lib/reviewer_recovery_probe.py`, `lib/reviewer_recovery_proof.py` | Bind an exhausted repository reviewer's host correction and extra retries to the shared recovery ledger | Treat a correction as an independent review |
@@ -191,6 +194,17 @@ detached supervisor and cannot operate after the supervising host has stopped. O
 blocker reasons from observed completed reviewer and supported repair responses; the stored status does not
 substitute for the original operation evidence.
 Controller status also retains the scheduler's lifecycle stage and available operation observations.
+For new bound preflight workers, the request and intent seal the original lock identity. An active host can retain
+the start configuration hash and use it with the original contract selection and policy to reobserve an empirical
+failure or record a bounded preflight correction. The worker, repository, gate and run locks are retained through
+recovery publication; missing identities remain uncertain. Bound resume revalidates a recorded preflight, unavailable pre-review/gates dependency, or retired initial-author or reviewer host correction
+before restarting the original controller; it does not prove that uncooperative writers cannot replace files between filesystem operations.
+For integrated-slice attribution, the active controller records the selected operation before dispatch and before
+each observation. The guard checks surviving attribution artifacts under the original policy before settling an
+interrupted controller; a confirmed observer can restore its missing phase end after revalidating its original binding,
+while uncertain evidence remains blocked without a new technical retry. Bound resume can rejoin an orderly stopped
+attribution observation when the original policy has no read exclusions. The direct start path still cannot safely
+inspect a missing status or resume that observation without a trusted original policy.
 
 Check runners support a JSON summary of selected checks, phase status and artifact references. Analyzer wait
 metrics use identified Codex wait results and real root requests within the session observation window.

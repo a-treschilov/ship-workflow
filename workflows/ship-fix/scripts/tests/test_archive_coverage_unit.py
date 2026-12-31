@@ -4,7 +4,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 path = Path(__file__).resolve().parents[2] / "lib/archive_coverage.py"
@@ -14,9 +14,25 @@ spec.loader.exec_module(coverage)
 review_spec = importlib.util.spec_from_file_location("archive_review_unit", path.with_name("autonomous_archive_review.py"))
 archive_review = importlib.util.module_from_spec(review_spec)
 review_spec.loader.exec_module(archive_review)
+publish_spec = importlib.util.spec_from_file_location("archive_publication_unit", path.with_name("autonomous_archive_publication.py"))
+archive_publication = importlib.util.module_from_spec(publish_spec)
+publish_spec.loader.exec_module(archive_publication)
 
 
 class ArchiveCoverageUnitTests(unittest.TestCase):
+    def test_archive_journal_handoff_keeps_selected_policy_and_hash(self):
+        base = Mock()
+        contract = "/run/contract.json"
+        policy, digest = (("/repository", ("private",)),), "a" * 64
+        bound = archive_publication.BoundJournal(base, contract, policy, digest)
+        bound.autonomous_deadline(contract)
+        base.autonomous_deadline.assert_called_once_with(contract, inherited_policy=policy,
+                                                         expected_contract_sha256=digest)
+        bound.publish(Path("/run/archive/record.json"), {}, policy_contract=contract)
+        base.publish.assert_called_once_with(Path("/run/archive/record.json"), {}, policy_contract=contract,
+                                             inherited_policy=policy, expected_contract_sha256=digest)
+        with self.assertRaisesRegex(ValueError, "selected"):
+            bound.publish(Path("/run/archive/record.json"), {}, policy_contract="/other/contract.json")
     def setUp(self):
         self.plan = "First requirement: add a feature.\nSecond requirement: migrate data.\n"
         self.plan_hash, self.certificate_hash = hashlib.sha256(self.plan.encode()).hexdigest(), "b" * 64

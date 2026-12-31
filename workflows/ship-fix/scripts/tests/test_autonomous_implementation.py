@@ -1,6 +1,7 @@
 """Exercise initial implementation against real lifecycle and artifact helpers."""
 
 import fcntl
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -85,6 +86,233 @@ class AutonomousImplementationTests(LifecycleFixture, unittest.TestCase):
             time.sleep(.02)
             result = implementation.advance(*args, verify_models=False)
         return result
+
+    def bind_observer(self):
+        binding = workflow.state.controller_binding.scope(self.contract, (), workflow.sha(self.contract))
+        binding.__enter__()
+        self.addCleanup(binding.__exit__, None, None, None)
+
+    def prepare_observer_deadline(self):
+        started = datetime.now(timezone.utc) - timedelta(minutes=1)
+        run_path = self.save("run.json", {"schema_version": 2, "run_id": self.run.name, "workflow": "fix",
+                                          "repos": ["api"], "started_at": started.isoformat(),
+                                          "description": "Fix the original scenario"})
+        self.save("operations/scheduler-start.json", {"schema_version": 1, "run_id": self.run.name,
+            "contract_path": self.contract, "contract_sha256": workflow.sha(self.contract),
+            "run_sha256": workflow.sha(run_path), "started_at": started.isoformat(),
+            "deadline_at": (started + timedelta(seconds=self.c["autonomy"]["deadline_seconds"])).isoformat()})
+
+    def test_observe_author_never_dispatches_a_missing_operation(self):
+        self.prepare_observer_deadline()
+        self.ready()
+        state = workflow.history(self.run / "api")[-1][1]
+        identifier = "auto-implement-" + workflow.sha(state)
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        lock = self.run / "operations" / "implementation-step.lock"
+        self.assertFalse(lock.exists())
+        unbound = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+        self.assertEqual("uncertain", unbound["status"], unbound)
+        self.assertFalse(lock.exists())
+        self.bind_observer()
+        missing_lock = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+        self.assertEqual("uncertain", missing_lock["status"], missing_lock)
+        self.assertFalse(lock.exists())
+        lock.parent.mkdir(exist_ok=True)
+        lock.touch()
+        with lock.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            self.assertEqual("uncertain", busy["status"], busy)
+            self.assertEqual("observe", busy["next_action"])
+        with patch.object(implementation.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            result = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            self.assertEqual("uncertain", result["status"], result)
+            self.assertTrue(result["reconciliation_required"])
+            with self.assertRaisesRegex(ValueError, "differs from the current"):
+                implementation.advance(*args, verify_models=False, observe_phase_id=identifier + "-retry-1")
+        self.assertFalse((self.run / "operations" / (identifier + "-task.json")).exists())
+        self.assertFalse((self.run / "tasks" / (identifier + ".json")).exists())
+
+    def test_author_dispatch_callback_precedes_worker_creation(self):
+        self.ready()
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        captured = []
+        def interrupted(identifier):
+            captured.append(identifier)
+            raise RuntimeError("simulated controller interruption")
+        with patch.object(implementation.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            with self.assertRaisesRegex(RuntimeError, "controller interruption"):
+                implementation.advance(*args, verify_models=False, before_dispatch=interrupted)
+        self.assertEqual(1, len(captured))
+        self.assertFalse((self.run / "operations" / (captured[0] + "-task.json")).exists())
+
+    def test_missing_author_executable_does_not_record_a_dispatch(self):
+        self.ready()
+        self.executable.unlink()
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        with patch.object(implementation.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            with self.assertRaises(FileNotFoundError) as failure:
+                implementation.advance(*args, verify_models=False, before_dispatch=lambda _: self.fail("dispatch recorded"))
+        self.assertEqual("Selected host executable is missing or not executable", failure.exception.strerror)
+        self.assertEqual("api", failure.exception.repo)
+
+    def test_missing_author_executable_after_preparation_does_not_record_dispatch(self):
+        self.ready()
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        with patch.object(implementation.phase.agent_operation, "prepare", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                implementation.advance(*args, verify_models=False)
+        state = workflow.history(self.run / "api")[-1][1]
+        identifier = "auto-implement-" + workflow.sha(state)
+        self.assertTrue((self.run / "operations" / (identifier + "-dispatch.json")).exists())
+        self.executable.unlink()
+        with self.assertRaises(FileNotFoundError):
+            implementation.advance(*args, verify_models=False, before_dispatch=lambda _: self.fail("dispatch recorded"))
+
+    def test_observe_author_rejoins_live_operation_and_publishes_handoff(self):
+        self.prepare_observer_deadline()
+        self.ready()
+        self.bind_observer()
+        marker, release = self.project / "author-paused", self.project / "author-release"
+        self.addCleanup(release.touch)
+        pause = ('import time\nmarker=pathlib.Path(' + repr(str(marker)) + ')\n'
+                 'release=pathlib.Path(' + repr(str(release)) + ')\nmarker.touch()\n'
+                 'while not release.exists(): time.sleep(.02)\n')
+        self.executable.write_text(author_script().replace('rows = evidence / "rows.json"',
+                                                           pause + 'rows = evidence / "rows.json"'))
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        started = implementation.advance(*args, verify_models=False)
+        identifier = started["phase_id"]
+        deadline = time.monotonic() + 60
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(marker.exists())
+        with patch.object(implementation.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            with patch.object(implementation.phase.agent_operation, "inspect", return_value={"status": "absent"}):
+                absent = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            self.assertEqual("uncertain", absent["status"], absent)
+            self.assertTrue(absent["reconciliation_required"])
+            unverified = {"status": "running", "binding_status": "unverified", "binding_reason": "binding changed"}
+            with patch.object(implementation.phase.agent_operation, "inspect", return_value=unverified):
+                refused = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            self.assertEqual("uncertain", refused["status"], refused)
+            self.assertTrue(refused["reconciliation_required"])
+            observed = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            self.assertEqual("running", observed["status"], observed)
+            release.touch()
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                operation = implementation.phase.agent_operation.inspect(self.run / "operations", identifier)
+                if operation["status"] == "result":
+                    break
+                time.sleep(.05)
+            self.assertEqual("result", operation["status"], operation)
+            original_publish = implementation.journal.publish
+            class ExpiredClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(days=2)
+            def expire_at_checkpoint(path, value, **kwargs):
+                if path.name == "checkpoint.json":
+                    callback = kwargs["before_link"]
+                    def expire():
+                        with patch.object(implementation, "datetime", ExpiredClock):
+                            callback()
+                    kwargs["before_link"] = expire
+                return original_publish(path, value, **kwargs)
+            with patch.object(implementation.journal, "publish", side_effect=expire_at_checkpoint):
+                with self.assertRaisesRegex(TimeoutError, "deadline"):
+                    implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            self.assertFalse((self.run / "api" / "author" / identifier / "checkpoint.json").exists())
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                observed = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+                if observed["status"] not in {"running", "uncertain"}:
+                    break
+                time.sleep(.05)
+        self.assertEqual("implemented", observed["status"], observed)
+        self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
+
+    def test_observe_author_does_not_create_retry_decision_for_another_attempt(self):
+        self.prepare_observer_deadline()
+        self.ready()
+        self.bind_observer()
+        first = ('for event in [{"type":"thread.started","thread_id":"first-writer"},'
+                 '{"type":"item.completed","item":{"type":"agent_message","text":"not json"}},'
+                 '{"type":"turn.completed","usage":{}}]: print(json.dumps(event))\n'
+                 'sys.exit(0)\n')
+        self.executable.write_text(author_script().replace("prompt = sys.stdin.read()\n",
+                                                           "prompt = sys.stdin.read()\n" + first))
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        identifier = implementation.advance(*args, verify_models=False)["phase_id"]
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            observed = implementation.advance(*args, verify_models=False, observe_phase_id=identifier)
+            if observed.get("status") == "retry-ready":
+                break
+            time.sleep(.05)
+        self.assertEqual("retry-ready", observed.get("status"), observed)
+        decision = self.run / "api" / "author" / identifier / "retry-decision.json"
+        self.assertFalse(decision.exists())
+        with patch.object(implementation.journal, "acquire_repository_locks", side_effect=TimeoutError("busy")), \
+             patch.object(implementation.phase, "start", side_effect=AssertionError("unexpected dispatch")):
+            waiting = implementation.advance(*args, verify_models=False, enforce_deadline=True)
+        self.assertEqual("running", waiting["status"], waiting)
+        self.assertIn("repository lock", waiting["reason"])
+        self.assertFalse(decision.exists())
+        with self.assertRaisesRegex(ValueError, "differs from the current"):
+            implementation.advance(*args, verify_models=False, observe_phase_id=identifier + "-retry-1")
+        self.assertFalse(decision.exists())
+
+    def test_artifact_helper_retains_active_policy_for_task_and_scope_check(self):
+        self.ready()
+        private = self.repo / "private"
+        private.mkdir()
+        (private / "secret").write_text("excluded")
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        selected = workflow.sha(self.contract)
+        contract = Path(self.contract)
+        binding = implementation.runtime.state.controller_binding
+        with binding.scope(contract, policy, selected):
+            value = implementation.workflow.contract(contract)
+            previous = implementation.workflow.history(self.run / "api", value)[-1][2]
+            task, _ = implementation.prepare_task(self.project, contract, value, "api", previous, "bound-author")
+            report = implementation.artifact_helper(self.project, "--task", task, "scope-check")
+        self.assertNotIn("private", report)
+        self.assertTrue(task.exists())
+
+    def test_artifact_helper_rejects_replaced_selected_contract(self):
+        self.ready()
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        selected = workflow.sha(self.contract)
+        contract = Path(self.contract)
+        with implementation.runtime.state.controller_binding.scope(contract, policy, selected):
+            contract.write_bytes(contract.read_bytes() + b" ")
+            with self.assertRaisesRegex(ValueError, "Helper contract changed"):
+                implementation.artifact_helper(self.project, "--task", self.run / "missing.json", "scope-check")
+
+    def test_bound_author_phase_seals_worker_binding_with_its_intent(self):
+        self.ready()
+        contract = Path(self.contract)
+        expected = workflow.sha(contract)
+        policy = ((str(self.repo.resolve()), ("private",)),)
+        args = (self.project, self.contract, "api", "codex", str(self.executable))
+        result, until = {"status": "running"}, time.monotonic() + 90
+        while result["status"] in {"running", "uncertain"} and time.monotonic() < until:
+            with implementation.runtime.state.controller_binding.scope(contract, policy, expected):
+                result = implementation.advance(*args, verify_models=False)
+            if result["status"] in {"running", "uncertain"}:
+                time.sleep(.05)
+        self.assertEqual("implemented", result["status"], result)
+        identifier = result["phase_id"]
+        end = json.loads((self.run / "telemetry" / (identifier + "-end.json")).read_text())
+        binding = self.run / "operations" / (identifier + "-worker-binding.json")
+        launch = self.run / "operations" / (identifier + "-worker-request.json")
+        self.assertEqual(workflow.sha(binding), end["agent_operation_artifact_hashes"][str(binding)])
+        self.assertEqual(workflow.sha(launch), end["agent_operation_artifact_hashes"][str(launch)])
+        binding.write_bytes(binding.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            workflow.validate_history(self.contract, "api")
 
     def test_author_handoff_advances_and_is_audited(self):
         self.ready()
@@ -587,15 +815,36 @@ class AutonomousImplementationTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
     def test_interruption_before_checkpoint_does_not_close_or_repeat_author(self):
+        self.exercise_interruption_before_checkpoint(OSError)
+
+    def test_checkpoint_publication_error_does_not_close_or_repeat_author(self):
+        self.exercise_interruption_before_checkpoint(TypeError)
+
+    def test_missing_author_handoff_file_is_blocked(self):
+        self.ready()
+        script = author_script().replace('answer = json.dumps(', 'draft.unlink()\nanswer = json.dumps(', 1)
+        self.executable.write_text(script)
+        result = self.finish()
+        self.assertEqual("blocked", result["status"], result)
+        end = self.run / "telemetry" / (result["phase_id"] + "-end.json")
+        self.assertEqual("blocked", json.loads(end.read_text())["status"])
+
+    def test_interruption_after_checkpoint_publication_reuses_original_author(self):
+        self.exercise_interruption_before_checkpoint(OSError, after_publication=True)
+
+    def exercise_interruption_before_checkpoint(self, error_type, *, after_publication=False):
         self.ready()
         args = (self.project, self.contract, "api", "codex", str(self.executable))
         outcome = implementation.advance(*args, verify_models=False)
+        identifier = outcome["phase_id"]
         original_publish = implementation.publish_once
 
-        def interrupt_checkpoint(contract, path, value):
+        def interrupt_checkpoint(contract, path, value, **kwargs):
             if path.name == "checkpoint.json":
-                raise OSError("controller interrupted")
-            return original_publish(contract, path, value)
+                if after_publication:
+                    original_publish(contract, path, value, **kwargs)
+                raise error_type("controller interrupted")
+            return original_publish(contract, path, value, **kwargs)
 
         deadline = time.monotonic() + 30
         with patch.object(implementation, "publish_once", side_effect=interrupt_checkpoint):
@@ -603,14 +852,20 @@ class AutonomousImplementationTests(LifecycleFixture, unittest.TestCase):
                 time.sleep(.02)
                 try:
                     outcome = implementation.advance(*args, verify_models=False)
-                except OSError as error:
+                except error_type as error:
                     self.assertIn("controller interrupted", str(error))
                     break
             else:
                 self.fail(f"Implementation did not reach checkpoint: {outcome}")
         self.assertFalse(list((self.run / "telemetry").glob("auto-implement-*-end.json")))
+        checkpoint = self.run / "api" / "author" / identifier / "checkpoint.json"
+        saved = checkpoint.read_bytes() if after_publication else None
         outcome = implementation.advance(*args, verify_models=False)
         self.assertEqual("implemented", outcome["status"])
+        self.assertEqual(identifier, outcome["phase_id"])
+        self.assertEqual("writer-id", json.loads((self.run / "telemetry" / (identifier + "-end.json")).read_text())["agent_id"])
+        if after_publication:
+            self.assertEqual(saved, checkpoint.read_bytes())
         self.assertEqual(1, len(list((self.run / "operations").glob("auto-implement-*-task.json"))))
         self.assertEqual("valid", workflow.validate_history(self.contract, "api")["status"])
 
