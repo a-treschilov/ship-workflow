@@ -874,6 +874,13 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(1, len(list((run / "operations").glob("auto-gates-*-intent.json"))))
             self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
             gate_release.touch()
+            # The detached process guard publishes the group exit after the
+            # killed worker is gone. Wait for it before deleting the fixture.
+            process_end = process_files[0].with_name(process_files[0].name.replace("-process.json", "-process-end.json"))
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit and not process_end.exists():
+                time.sleep(.05)
+            self.assertTrue(process_end.exists(), "Gate process group did not exit")
             return
         elif getattr(self, "gate_dependency_recovery", False):
             limit = time.monotonic() + 180
@@ -1938,9 +1945,10 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         for item in launched:
             if item["status"] == "uncertain":
                 self.assertEqual("Supervisor control operation is in progress", item["reason"])
-                self.assertEqual("existing-run", item["preparation_status"])
+                self.assertIn(item["preparation_status"], {"prepared", "existing-run"})
             else:
                 self.assertEqual("running", item["status"], item)
+        self.assertCountEqual(["prepared", "existing-run"], [item["preparation_status"] for item in launched])
         self.assertEqual(1, len({item["contract_path"] for item in launched}))
         contract = launched[0]["contract_path"]
         self.addCleanup(supervisor.stop, contract)
