@@ -1945,9 +1945,10 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
         for item in launched:
             if item["status"] == "uncertain":
                 self.assertEqual("Supervisor control operation is in progress", item["reason"])
-                self.assertEqual("existing-run", item["preparation_status"])
+                self.assertIn(item["preparation_status"], {"prepared", "existing-run"})
             else:
                 self.assertEqual("running", item["status"], item)
+        self.assertCountEqual(["prepared", "existing-run"], [item["preparation_status"] for item in launched])
         self.assertEqual(1, len({item["contract_path"] for item in launched}))
         contract = launched[0]["contract_path"]
         self.addCleanup(supervisor.stop, contract)
