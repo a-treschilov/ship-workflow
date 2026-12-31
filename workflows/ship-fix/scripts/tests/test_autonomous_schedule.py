@@ -844,13 +844,32 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             process_end = json.loads((bootstrap_directory / "bootstrap-1-process-end.json").read_text())
             self.assertEqual(process_end["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
             start_response = json.loads(stdout.splitlines()[-1])
+            operation = process_files[0].name.removesuffix("-process.json")
+            intent = run / "operations" / (operation + "-intent.json")
+            original_intent = intent.read_bytes()
+            config = run / "operations/supervisor-config.json"
+            original_config = config.read_bytes()
             resume = subprocess.run([sys.executable, "-I", "-B", ".agents/workflows/ship-fix/scripts/ship_run.py",
                 "resume", "--contract", contract, "--contract-sha256", workflow.sha(contract),
                 "--controller-config-sha256", start_response["controller_config_sha256"],
                 "--repositories", args[args.index("--repositories") + 1], "--read-policy", args[args.index("--read-policy") + 1]],
                 cwd=self.project, capture_output=True, text=True, timeout=60)
             self.assertEqual(0, resume.returncode, resume.stderr)
-            self.assertEqual("uncertain", json.loads(resume.stdout)["status"], resume.stdout)
+            # A bound resume may start the controller solely to reobserve the original
+            # operation. A lost worker must still settle as uncertain, without a retry.
+            self.assertIn(json.loads(resume.stdout)["status"], {"running", "uncertain"}, resume.stdout)
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit:
+                observed = supervisor.status(contract)
+                if observed.get("status") == "uncertain":
+                    break
+                time.sleep(.05)
+            self.assertEqual("uncertain", observed.get("status"), observed)
+            self.assertEqual("observe", observed.get("next_action"), observed)
+            self.assertEqual(original_intent, intent.read_bytes())
+            self.assertEqual(original_config, config.read_bytes())
+            self.assertFalse((run / "operations" / (operation + "-result.json")).exists())
+            self.assertFalse((run / "operations" / (operation + "-process-end.json")).exists())
             self.assertEqual("x", gate_counter.read_text())
             self.assertEqual(1, len(list((run / "operations").glob("auto-gates-*-intent.json"))))
             self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
