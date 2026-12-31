@@ -855,6 +855,13 @@ class AutonomousScheduleTests(AutonomousScheduleFixture, unittest.TestCase):
             self.assertEqual(1, len(list((run / "operations").glob("auto-gates-*-intent.json"))))
             self.assertFalse(list((run / "operations").glob("same-run-recovery-*-request.json")))
             gate_release.touch()
+            # The detached process guard publishes the group exit after the
+            # killed worker is gone. Wait for it before deleting the fixture.
+            process_end = process_files[0].with_name(process_files[0].name.replace("-process.json", "-process-end.json"))
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit and not process_end.exists():
+                time.sleep(.05)
+            self.assertTrue(process_end.exists(), "Gate process group did not exit")
             return
         elif getattr(self, "gate_dependency_recovery", False):
             limit = time.monotonic() + 180
