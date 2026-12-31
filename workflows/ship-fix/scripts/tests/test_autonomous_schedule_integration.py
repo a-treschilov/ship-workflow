@@ -2078,7 +2078,11 @@ class AutonomousScheduleIntegrationTests(AutonomousScheduleFixture, unittest.Tes
         if excluded.returncode == 0:
             self.assertEqual("uncertain", json.loads(excluded.stdout)["status"], excluded.stdout)
         else:
-            self.assertIn("read_excludes", excluded.stderr)
+            error = json.loads(excluded.stderr)
+            self.assertEqual("error", error["status"])
+            # Linux can reject an unsafe helper-tree traversal with ENOTDIR
+            # before the policy guard emits its read_excludes diagnostic.
+            self.assertTrue("read_excludes" in error["reason"] or "Not a directory" in error["reason"], error)
         self.assertTrue((directory / "supervisor-stop.json").exists())
         status_path = directory / "supervisor-status.json"
         original_status = status_path.read_bytes()
